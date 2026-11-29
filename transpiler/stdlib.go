@@ -229,6 +229,20 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "go2v_cut(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 	case "strconv.Quote":
 		t.ensureQuoteHelper()
+	case "io/fs.Stat", "io/fs.ReadFile", "io/fs.ReadDir":
+		// go:embed: route through the generated Go2vEmbedFS methods; the
+		// first argument is the embed.FS value itself, so no fs.FS interface
+		// conversion is rendered.
+		var m string
+		switch key {
+		case "io/fs.Stat":
+			m = "stat"
+		case "io/fs.ReadFile":
+			m = "read_file"
+		default:
+			m = "read_dir"
+		}
+		return "(" + t.expr(c.Args[0]) + ")." + m + "(" + t.expr(c.Args[1]) + ")", true
 	case "strconv.FormatFloat":
 		t.ensureFloatHelper()
 		if b, ok := t.info.Types[c.Args[1]].Value, true; ok && b != nil {
@@ -341,6 +355,10 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Truncate":       "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":          "$v[0..$v.len]",
 	"bytes.Buffer.Reset":          "$r.clear()",
+	// go:embed: DirEntry values are Go2vEmbedEntry structs (see
+	// go2vEmbedFSHelper in transpiler.go).
+	"io/fs.DirEntry.Name": "$r.name",
+	"embed.FS.ReadFile":   "$r.read_file($0)",
 }
 
 func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
@@ -385,6 +403,8 @@ var stdResultFuncs = map[string]bool{
 	"strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
+	// go:embed support (mapped to Go2vEmbedFS methods)
+	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
 }
 
 // stdZero gives zero values for stdlib types.

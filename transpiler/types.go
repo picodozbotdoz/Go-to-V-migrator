@@ -14,6 +14,14 @@ var stdTypes = map[string]string{
 	"time.Duration":   "i64",
 	"bytes.Buffer":    "strings.Builder",
 	"strings.Reader":  "go2v.StrReader",
+	// go:embed: valid in packages that declare an embed.FS variable, whose
+	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
+	// FileInfo maps to bool because Go2vEmbedFS.stat reports existence.
+	"embed.FS":       "Go2vEmbedFS",
+	"io/fs.FS":       "Go2vEmbedFS",
+	"io/fs.DirEntry": "Go2vEmbedEntry",
+	"io/fs.FileInfo": "bool",
+	"io/fs.FileMode": "u32",
 }
 
 func (t *pkgT) vType(tt types.Type) string {
@@ -243,6 +251,18 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Interface:
 		if z := t.nilIfaceValue(tt); z != "" {
 			return z
+		}
+		// a mapped interface (stdTypes) may resolve to a V builtin: bool for
+		// io/fs.FileInfo (embed stat), for example - use the builtin zero
+		switch vt := t.vType(tt); vt {
+		case "bool":
+			return "false"
+		case "string":
+			return "''"
+		case "f64":
+			return "0.0"
+		case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize":
+			return "0"
 		}
 		t.warn(nil, "zero value of interface type %s is not representable in V", tt)
 		return t.vType(tt) + "(unsafe { nil })"
