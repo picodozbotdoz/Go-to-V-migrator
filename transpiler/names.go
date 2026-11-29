@@ -18,6 +18,7 @@ var vKeywords = map[string]bool{
 	"module": true, "mut": true, "none": true, "or": true, "pub": true, "return": true,
 	"rlock": true, "select": true, "shared": true, "sizeof": true, "spawn": true,
 	"static": true, "struct": true, "true": true, "type": true, "typeof": true,
+	"sql":   true,
 	"union": true, "unsafe": true, "volatile": true, "__global": true, "nil": true,
 	"implements": true, "dump": true, "likely": true, "unlikely": true, "chan": true,
 	"string": true, "it": true, "err": true, "main": false, "voidptr": true, "byte": true,
@@ -113,11 +114,17 @@ func newNamer() *namer {
 func (t *pkgT) assignPackage() {
 	n := t.nm
 	scope := t.pkg.Scope()
+	typeUsed := map[string]bool{}
 	for _, nm := range scope.Names() {
 		obj := scope.Lookup(nm)
 		switch o := obj.(type) {
 		case *types.TypeName:
-			n.names[obj] = pascal(nm)
+			v := pascal(nm)
+			for typeUsed[v] {
+				v += "_"
+			}
+			typeUsed[v] = true
+			n.names[obj] = v
 			if named, ok := o.Type().(*types.Named); ok {
 				t.nameMethods(named)
 				if st, ok := named.Underlying().(*types.Struct); ok {
@@ -134,6 +141,10 @@ func (t *pkgT) assignPackage() {
 			if nm == "main" || nm == "init" {
 				v = nm
 			}
+			if strings.HasPrefix(v, "go2v_g_") {
+				// reserved for cross-module global accessor pairs
+				v += "_"
+			}
 			for n.pkgUsed[v] {
 				v += "_"
 			}
@@ -141,16 +152,51 @@ func (t *pkgT) assignPackage() {
 			n.names[obj] = v
 		}
 	}
+	// embedded fields are named after their type's V name (which may have
+	// been renamed to avoid a clash)
+	for _, nm := range scope.Names() {
+		tn, ok := scope.Lookup(nm).(*types.TypeName)
+		if !ok {
+			continue
+		}
+		st, ok := tn.Type().Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		for i := 0; i < st.NumFields(); i++ {
+			f := st.Field(i)
+			if !f.Embedded() {
+				continue
+			}
+			et := f.Type()
+			if _, isPtr := et.(*types.Pointer); isPtr {
+				// embedded pointer fields are plain reference fields named
+				// like regular fields (see fieldName)
+				if _, done := n.names[f]; !done {
+					n.names[f] = fieldName(f)
+				}
+				continue
+			}
+			if nt, ok := et.(*types.Named); ok {
+				if v, ok := n.names[nt.Obj()]; ok {
+					n.names[f] = v
+				}
+			}
+		}
+	}
 	// anonymous struct fields / fields of local types get named lazily via fieldName.
 }
 
 func fieldName(f *types.Var) string {
 	if f.Embedded() {
+		// Embedded pointer fields are emitted as plain reference fields
+		// (V embeds always hold values), and V field names must be
+		// snake_case, so they take the regular field name.
+		if _, ok := f.Type().(*types.Pointer); ok {
+			return safeIdent(snake(f.Name()))
+		}
 		// V embeds by type name.
 		t := f.Type()
-		if p, ok := t.(*types.Pointer); ok {
-			t = p.Elem()
-		}
 		if nt, ok := t.(*types.Named); ok {
 			return pascal(nt.Obj().Name())
 		}
@@ -201,10 +247,35 @@ func (t *pkgT) nameMethods(named *types.Named) {
 // assignLocals names all locals within a function declaration, uniquely.
 func (t *pkgT) assignLocals(fn ast.Node) {
 	used := map[string]bool{}
+	t.localUsed = used
 	for k := range t.nm.pkgUsed {
 		used[k] = true
 	}
 	ast.Inspect(fn, func(nd ast.Node) bool {
+		// blank named results still need a V variable
+		var ft *ast.FuncType
+		switch f := nd.(type) {
+		case *ast.FuncDecl:
+			ft = f.Type
+		case *ast.FuncLit:
+			ft = f.Type
+		}
+		if ft != nil && ft.Results != nil {
+			for _, fld := range ft.Results.List {
+				for _, nm := range fld.Names {
+					if o := t.info.Defs[nm]; o != nil && nm.Name == "_" {
+						if _, done := t.nm.names[o]; !done {
+							v := "ret_"
+							for i := 2; used[v]; i++ {
+								v = fmt.Sprintf("ret%d_", i)
+							}
+							used[v] = true
+							t.nm.names[o] = v
+						}
+					}
+				}
+			}
+		}
 		if ts, ok := nd.(*ast.TypeSwitchStmt); ok {
 			// the per-clause implicit objects of `switch x := v.(type)` share one name
 			if as, ok := ts.Assign.(*ast.AssignStmt); ok && !t.switchNamed(ts) {
@@ -235,7 +306,10 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 				return true
 			}
 		}
-		if _, done := t.nm.names[obj]; done {
+		if n, done := t.nm.names[obj]; done {
+			if v, ok := obj.(*types.Var); ok && !v.IsField() {
+				used[n] = true
+			}
 			return true
 		}
 		switch o := obj.(type) {
@@ -345,4 +419,16 @@ func (t *pkgT) switchNamed(ts *ast.TypeSwitchStmt) bool {
 		}
 	}
 	return false
+}
+
+// copyName names the local copy of parameter name (V params are immutable).
+func (t *pkgT) copyName(name string) string {
+	v := name + "_"
+	for t.localUsed[v] {
+		v += "_"
+	}
+	if t.localUsed != nil {
+		t.localUsed[v] = true
+	}
+	return v
 }

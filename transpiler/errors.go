@@ -14,18 +14,45 @@ type errPattern struct {
 	errObj types.Object
 }
 
+// errCompare renders mixed `err == concreteErr` comparisons by converting
+// the concrete side to IError (Go permits comparing an error interface with
+// any error implementer; V rejects IError == concrete). The wrap goes through
+// valueExpr, so constants, ErrBox-needing named types and pointers are all
+// handled by the regular error-target conversion. Pure error == error stays
+// on V's native comparison and nil is handled by nilCompare.
+func (t *pkgT) errCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
+	if (x.Op != token.EQL && x.Op != token.NEQ) || isErrorType(lt) == isErrorType(rt) {
+		return "", false
+	}
+	it := lt
+	if isErrorType(rt) {
+		it = rt
+	}
+	concrete := x.Y
+	if isErrorType(rt) {
+		concrete = x.X
+	}
+	st := t.typeOf(concrete)
+	if st == nil || types.IsInterface(st) {
+		return "", false
+	}
+	return t.valueExpr(x.X, it, false) + " " + x.Op.String() + " " + t.valueExpr(x.Y, it, false), true
+}
+
 // isResultCall reports whether e is a call whose Go signature ends in error.
 func (t *pkgT) isResultCall(e ast.Expr) bool {
 	c, ok := ast.Unparen(e).(*ast.CallExpr)
 	if !ok {
 		return false
 	}
-	tv, ok := t.info.Types[c.Fun]
-	if !ok || tv.IsType() {
+	tv, okT := t.info.Types[c.Fun]
+	if !okT || tv.IsType() {
 		return false
 	}
-	sig, ok := tv.Type.Underlying().(*types.Signature)
-	if !ok {
+	// ok2: V 0.5.2 miscompiles comma-ok reuse (x, ok := then y, ok := emits
+	// a duplicate C symbol), so each comma-ok here gets a fresh name
+	sig, ok2 := tv.Type.Underlying().(*types.Signature)
+	if !ok2 {
 		return false
 	}
 	if id, ok := ast.Unparen(c.Fun).(*ast.Ident); ok {
@@ -43,7 +70,20 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 				if t.isShim(pn.Imported().Path()) && !hasTemplate(key) {
 					return true
 				}
-				return stdResultFuncs[key]
+				if stdResultFuncs[key] {
+					return true
+				}
+				// A mapped call without a rewrite template falls through to
+				// the plain mod.fn(...) form; the V counterpart of a
+				// Go error return is a result (an unwritten go/build shim,
+				// a V builtin), so two-value assignments must lower to
+				// or-blocks. Calls WITH a template keep the explicit
+				// stdResultFuncs decision (fmt and errors.New discard
+				// errors on purpose).
+				if t.isMapped(pn.Imported().Path()) && !hasTemplate(key) {
+					return true
+				}
+				return false
 			}
 		}
 		if s := t.info.Selections[sel]; s != nil {
@@ -52,7 +92,16 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 				if t.isShim(named.Obj().Pkg().Path()) && stdMethods[key] == "" {
 					return true
 				}
-				return stdResultFuncs[key]
+				if stdResultFuncs[key] {
+					return true
+				}
+				// mapped method without a rewrite template: same rule as
+				// mapped functions above (go/build.Context.ImportDir and
+				// friends lower to or-blocks, not V tuple assignments)
+				if t.isMapped(named.Obj().Pkg().Path()) && stdMethods[key] == "" && !hasTemplate(key) {
+					return true
+				}
+				return false
 			}
 		}
 	}
@@ -141,6 +190,13 @@ func (t *pkgT) analyzeErrors() {
 		})
 	}
 	for _, c := range cands {
+		if c.ifs.Init != c.assign && t.bodyUsesNewVals(c) {
+			// The error body reads a value variable that `or {}` would
+			// itself define (`v := call() or { ...v... }` is not valid V),
+			// so leave this one unfolded: the err variable becomes a real
+			// V variable via the scan below.
+			continue
+		}
 		okIdents[c.assign.Lhs[len(c.assign.Lhs)-1].(*ast.Ident)] = true
 		okIdents[ast.Unparen(c.ifs.Cond).(*ast.BinaryExpr).X.(*ast.Ident)] = true
 		// references in the body become V's implicit `err`, unless assigned
@@ -162,10 +218,14 @@ func (t *pkgT) analyzeErrors() {
 			return true
 		})
 	}
-	// any other reference to an error variable requires a real V variable
+	// any other reference to an error variable requires a real V variable.
+	// Package-level error variables are included: assignments like
+	// `gerr = eonly()` must keep storing the error, so they take the same
+	// unfolded path as locals (their declaration goes through emitGlobalVar,
+	// which does not consult errVar).
 	for id, obj := range t.info.Uses {
 		if obj != nil && isErrorType(obj.Type()) && !okIdents[id] {
-			if v, ok := obj.(*types.Var); ok && !v.IsField() && obj.Parent() != t.pkg.Scope() && obj.Parent() != types.Universe {
+			if v, ok := obj.(*types.Var); ok && !v.IsField() && obj.Parent() != types.Universe {
 				t.errVar[obj] = true
 			}
 		}
@@ -181,6 +241,38 @@ func (t *pkgT) analyzeErrors() {
 			t.consumed[c.ifs] = true
 		}
 	}
+}
+
+// bodyUsesNewVals reports whether the error branch of c reads any value that
+// the folded assignment would define (`:=`). Inside V's `or {}` block those
+// variables are not in scope yet, so such candidates must stay unfolded.
+func (t *pkgT) bodyUsesNewVals(c *errPattern) bool {
+	vals := c.assign.Lhs[:len(c.assign.Lhs)-1]
+	if len(vals) == 0 {
+		return false
+	}
+	newDefs := map[types.Object]bool{}
+	for _, v := range vals {
+		if id, ok := ast.Unparen(v).(*ast.Ident); ok && t.isNewDef(id) {
+			newDefs[t.info.Defs[id]] = true
+		}
+	}
+	if len(newDefs) == 0 {
+		return false
+	}
+	blocked := false
+	ast.Inspect(c.ifs.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if newDefs[t.info.Uses[id]] {
+			blocked = true
+			return false
+		}
+		return true
+	})
+	return blocked
 }
 
 // terminates reports whether a statement list always leaves the block.

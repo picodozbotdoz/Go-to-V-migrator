@@ -3,6 +3,7 @@ package transpiler
 import (
 	"fmt"
 	"go/ast"
+	"go/token"
 	"go/types"
 	"strings"
 )
@@ -25,7 +26,9 @@ func isEmptyIface(tt types.Type) bool {
 }
 
 // implementerTypes lists translated named types implementing iface; ptr
-// reports whether only the pointer type does.
+// reports whether the entry is the pointer form. Both forms can appear for
+// the same type: V boxes T values and wrapped pointers to different type
+// indexes now, so consumers must handle each form.
 func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr []bool) {
 	vis := t.visiblePkgs()
 	for _, pk := range t.prog.Pkgs {
@@ -45,16 +48,15 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 			if _, isFn := named.Underlying().(*types.Signature); isFn {
 				continue
 			}
-			switch {
-			case iface.Empty():
-				// V cannot tell T from *T inside an interface; guess *T for
-				// structs with pointer-receiver methods.
-				_, isStruct := named.Underlying().(*types.Struct)
-				pm := types.NewMethodSet(types.NewPointer(named)).Len() > types.NewMethodSet(named).Len()
-				ts, ptr = append(ts, named), append(ptr, isStruct && pm)
-			case types.Implements(named, iface):
+			if iface.Empty() {
 				ts, ptr = append(ts, named), append(ptr, false)
-			case types.Implements(types.NewPointer(named), iface):
+				ts, ptr = append(ts, named), append(ptr, true)
+				continue
+			}
+			if types.Implements(named, iface) {
+				ts, ptr = append(ts, named), append(ptr, false)
+			}
+			if types.Implements(types.NewPointer(named), iface) {
 				ts, ptr = append(ts, named), append(ptr, true)
 			}
 		}
@@ -79,7 +81,34 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 		return subj + ".type_idx() == typeof[" + box + "]().idx"
 	}
 	if p, ok := ct.(*types.Pointer); ok {
+		// wrapped pointers carry their own type index. V's own conversions
+		// inside generic bodies still canonicalize pointers to the value
+		// index; for pointer-only implementers such holders are accepted
+		// through the legacy index too (values of T cannot implement the
+		// interface, so the legacy index can only be a pointer). Dual-form
+		// types reserve the canonical index for their values. The error
+		// lane keeps the legacy canonicalized boxing throughout.
+		if name := t.ptrBoxName(p); name != "" && !isErrorType(st) {
+			// when the value form also satisfies the interface it owns the
+			// canonical index, so pointer cases test the wrapper only
+			valueForm := false
+			if it, iok := st.Underlying().(*types.Interface); iok {
+				switch e := p.Elem().(type) {
+				case *types.Named:
+					valueForm = types.Implements(e, it)
+				case *types.Basic:
+					valueForm = types.Implements(e, it)
+				}
+			}
+			if valueForm {
+				return subj + ".type_idx() == typeof[" + name + "]().idx"
+			}
+			return "(" + subj + ".type_idx() == typeof[" + name + "]().idx || " + subj + ".type_idx() == typeof[" + t.vType(p.Elem()) + "]().idx)"
+		}
 		return subj + ".type_idx() == typeof[" + t.vType(p.Elem()) + "]().idx"
+	}
+	if at, ok := ct.(*types.Array); ok {
+		return subj + ".type_idx() == typeof[" + t.arrBoxName(at) + "]().idx"
 	}
 	if it, ok := ct.Underlying().(*types.Interface); ok {
 		if it.Empty() {
@@ -98,13 +127,27 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		return "go2v.unbox2[" + sv + ", " + box + "](" + subj + ").v"
 	}
 	if p, ok := ct.(*types.Pointer); ok {
+		if name := t.ptrBoxName(p); name != "" && !isErrorType(st) {
+			// prefer the wrapper; fall back to V's canonicalized boxing
+			// (values converted inside generic bodies)
+			elem := t.vType(p.Elem())
+			return "if " + subj + ".type_idx() == typeof[" + name + "]().idx { go2v.unbox2[" + sv + ", " + name + "](" + subj + ").p } else { go2v.unref2[" + sv + ", " + elem + "](" + subj + ") }"
+		}
 		return "go2v.unref2[" + sv + ", " + t.vType(p.Elem()) + "](" + subj + ")"
+	}
+	if at, ok := ct.(*types.Array); ok {
+		return "go2v.unbox2[" + sv + ", " + t.arrBoxName(at) + "](" + subj + ").v"
 	}
 	if it, ok := ct.Underlying().(*types.Interface); ok {
 		if it.Empty() || types.Identical(st, ct) {
 			return t.ifaceConv(subj, st, ct)
 		}
 		return t.ifaceHelper(st, ct, it) + "_to(" + subj + ")"
+	}
+	if b, ok := ct.Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+		if _, named := ct.(*types.Named); named {
+			return "go2v.unbox_str[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
+		}
 	}
 	return "go2v.unbox2[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
 }
@@ -127,7 +170,17 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 		}
 		cond := t.ifaceTest("x", st, c)
 		isBody.WriteString("\tif " + cond + " {\n\t\treturn true\n\t}\n")
-		conv.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", cond, iv, t.ifaceExtract("x", st, c)))
+		extract := t.ifaceExtract("x", st, c)
+		if ptr[i] {
+			// the extracted pointer re-boxes into the target interface,
+			// keeping pointer holders distinguishable there too
+			if p, ok := c.(*types.Pointer); ok {
+				if name := t.ptrBoxName(p); name != "" {
+					extract = "unsafe { " + name + "{p: " + extract + "} }"
+				}
+			}
+		}
+		conv.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", cond, iv, extract))
 	}
 	if isErrorType(ct) && isEmptyIface(st) {
 		// V builtin error values (error('...')).
@@ -155,6 +208,8 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 	}
 	var def *ast.CaseClause
 	first := true
+	// Wrapped pointer conversions give T values and *T pointers distinct
+	// type indexes, so mixed `case T` / `case *T` switches are exact.
 	for _, c := range s.Body.List {
 		cc := c.(*ast.CaseClause)
 		if cc.List == nil {
@@ -168,6 +223,9 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 				continue
 			}
 			conds = append(conds, t.ifaceTest(subj, st, t.typeOf(e)))
+		}
+		if len(conds) == 0 {
+			continue
 		}
 		kw := "} else if"
 		if first {
@@ -184,7 +242,7 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 						val = t.ifaceExtract(subj, st, obj.Type())
 					}
 				}
-				t.p("%s", t.defineLine(obj, val))
+				t.p("%s", t.ifaceBindLine(obj, val, val == subj))
 			}
 		}
 		t.stmtList(cc.Body)
@@ -199,7 +257,7 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 		t.ind++
 		if bind != nil {
 			if obj := t.info.Implicits[def]; obj != nil && t.usedIn(obj, def.Body) {
-				t.p("%s", t.defineLine(obj, subj))
+				t.p("%s", t.ifaceBindLine(obj, subj, true))
 			}
 		}
 		t.stmtList(def.Body)
@@ -235,4 +293,141 @@ func (t *pkgT) visiblePkgs() map[*types.Package]bool {
 	}
 	walk(t.pkg)
 	return t.visible
+}
+
+// ifaceBindLine declares a type-switch binding. Bindings that keep the
+// interface type are mut when the interface has mut methods, since fmt
+// verbs call String/Error implicitly.
+func (t *pkgT) ifaceBindLine(obj types.Object, val string, iface bool) string {
+	line := t.defineLine(obj, val)
+	if iface && !strings.HasPrefix(line, "mut ") {
+		if it, ok := obj.Type().Underlying().(*types.Interface); ok {
+			for i := 0; i < it.NumMethods(); i++ {
+				if t.ifaceMethodMut(it.Method(i)) {
+					return "mut " + line
+				}
+			}
+		}
+	}
+	return line
+}
+
+// ifaceCompare renders == / != where an operand is a (non-error) interface:
+// equal dynamic types, then value for basic types and Go-comparable structs
+// (V's == on structs is field-by-field with pointer fields compared by
+// identity, like Go); everything else compares by identity. Structs stored
+// in an interface both as T values and *T pointers are indistinguishable in
+// V and all compare field-wise (documented gap).
+func (t *pkgT) ifaceCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
+	var it types.Type
+	switch {
+	case lt != nil && types.IsInterface(lt) && !isErrorType(lt):
+		it = lt
+	case rt != nil && types.IsInterface(rt) && !isErrorType(rt):
+		it = rt
+	default:
+		return "", false
+	}
+	if _, isTP := it.(*types.TypeParam); isTP {
+		return "", false
+	}
+	name := t.ifaceEqHelper(it)
+	s := name + "(" + t.valueExpr(x.X, it, false) + ", " + t.valueExpr(x.Y, it, false) + ")"
+	if x.Op == token.NEQ {
+		s = "!" + s
+	}
+	return s, true
+}
+
+func (t *pkgT) ifaceEqHelper(it types.Type) string {
+	iv := t.vType(it)
+	name := "go2v_ieq_" + mangle(iv)
+	if _, done := t.helpers[name]; done {
+		return name
+	}
+	t.addHelper(name, "")
+	t.imports["go2v"] = true
+	var b, ptrCases strings.Builder
+	b.WriteString("\tif a.type_idx() != b.type_idx() {\n\t\treturn false\n\t}\n")
+	b.WriteString("\tif " + t.ifaceTest("a", it, nil) + " {\n\t\treturn true\n\t}\n")
+	var vals []types.Type
+	iface := it.Underlying().(*types.Interface)
+	if iface.Empty() {
+		for _, k := range []types.BasicKind{types.Int, types.Int64, types.String, types.Bool, types.Float64, types.Int32, types.Uint8, types.Uint64} {
+			vals = append(vals, types.Typ[k])
+		}
+	}
+	ts, ptr := t.implementerTypes(iface)
+	for i, nt := range ts {
+		if ptr[i] {
+			// pointer holders compare by pointer identity. go2v_pptr_<I>
+			// unwraps wrapped holders and falls back to go2v.ikey for V's
+			// canonicalized holders (pointers converted inside generic
+			// bodies), so mixed forms compare correctly too. Cases are
+			// emitted after the value cases, which own the canonical index
+			// for dual-form types.
+			box := t.ptrBoxName(types.NewPointer(nt))
+			if box == "" {
+				continue
+			}
+			pp := t.pptrHelper(it)
+			cond := "a.type_idx() == typeof[" + box + "]().idx"
+			if !types.Implements(nt, iface) {
+				cond = t.ifaceTest("a", it, types.NewPointer(nt))
+			}
+			ptrCases.WriteString("\tif " + cond + " {\n\t\treturn " + pp + "(a) == " + pp + "(b)\n\t}\n")
+			continue
+		}
+		switch u := nt.Underlying().(type) {
+		case *types.Basic:
+			vals = append(vals, nt)
+		case *types.Struct:
+			if goComparableStruct(u, 0) {
+				// V's == on such structs matches Go field-by-field
+				vals = append(vals, nt)
+			}
+		}
+	}
+	for _, vt := range vals {
+		cond := t.ifaceTest("a", it, vt)
+		b.WriteString("\tif " + cond + " {\n\t\treturn " + t.ifaceExtract("a", it, vt) + " == " + t.ifaceExtract("b", it, vt) + "\n\t}\n")
+	}
+	b.WriteString(ptrCases.String())
+	b.WriteString("\treturn go2v.ikey(a) == go2v.ikey(b)\n")
+	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n" + b.String() + "}\n"
+	return name
+}
+
+// goComparableStruct reports whether every field of u has a type whose Go ==
+// and V == agree (basics, pointers compared by identity, arrays and nested
+// structs of those). Slices, maps, funcs and interfaces make the struct not
+// Go-comparable or compare differently in V, so such structs stay on the
+// identity path.
+func goComparableStruct(u *types.Struct, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	for i := 0; i < u.NumFields(); i++ {
+		if !goComparableType(u.Field(i).Type(), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func goComparableType(tt types.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		return true
+	case *types.Pointer:
+		return true
+	case *types.Array:
+		return goComparableType(u.Elem(), depth+1)
+	case *types.Struct:
+		return goComparableStruct(u, depth+1)
+	}
+	return false
 }

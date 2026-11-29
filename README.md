@@ -21,8 +21,8 @@ reaches V:
 
 | Mode | Which packages | Output |
 |---|---|---|
-| translate | every non-standard package, plus the std allowlist in `transpiler/load.go` (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/build/constraint`, `unicode/utf8`) | a V module translated from the Go source |
-| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`) | the shim, copied verbatim |
+| translate | every non-standard package, plus the std allowlist in `transpiler/load.go` (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/constant`, `go/types`, `go/version`, `go/build/constraint`, `math/big`, `math/bits`, `unicode/utf8` and their internal helpers) | a V module translated from the Go source |
+| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`, `container/heap`, `internal/godebug`, `internal/buildcfg`) | the shim, copied verbatim |
 | mapped | the remaining std packages (`fmt`, `strings`, `strconv`, `os`, ...) | calls rewritten to V builtins by the templates in `stdlib.go` |
 
 Each translated or shimmed package becomes a subdirectory module of the output:
@@ -38,8 +38,27 @@ with `go run`, transpiles it, runs the V output and requires **byte-identical st
 
 ```sh
 V=/path/to/v go test ./transpiler/     # full suite (skips if V is missing)
-V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
+V=/path/to/v scripts/golden.sh calc    # loop named program(s): transpile, run V, diff vs Go
+V=/path/to/v scripts/golden.sh --quick # every program: one build, PASS/FAIL table with timings
+scripts/golden.sh                      # no args: just list the golden program names
+scripts/status.sh                      # quick health check: suite verdict, fail/skip summary, self-host scorecard trend
+scripts/gate.sh [--race]               # pre-merge gate: vet + two forced full-suite runs (+ race run)
+scripts/determinism.sh [--passes N]    # byte-determinism audit across transpile passes
 ```
+
+The `go test` suite runs golden programs **serially** (~1.5-2.5 min). Per-package
+translation state (`refMaps`/`ifaceMethods`) lives on `Program`, so seriality is a
+harness decision now, not a correctness one (`-race` still showed contention around
+`TranspileDir` calls, and `goldenSem` gates V builds to one at a time for memory).
+Each test run gets its own private V cache directory (`VCACHE`), so several `go test`
+processes can run concurrently without corrupting each other's compiled modules.
+
+The golden names encode the area they cover (`strs`, `defers`, `ptrmaps`, ...). Shim
+modules are exercised the same way as translated code: `go_sync` runs both directly
+(`audit_locknames`) and indirectly — the translated `go/types`, `go/constant` and
+`math/big` hold `sync.Mutex`/`sync.Once` fields and lock them. Other shims (`sync/atomic`
+function forms, `slices`, `cmp`, `io`, `bytes`, `path/filepath`, `container/heap`) have no
+dedicated golden yet; calling an API a shim does not provide fails at V compile time.
 
 ## What is covered
 
@@ -48,7 +67,7 @@ V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 | Functions | multiple returns, named results, variadics, recursion, closures | multi-return, `...T`, `fn [captures] ()` |
 | Closures | capture by reference | mutated captures move to a heap box (`Go2vBox[T]`) so Go semantics hold |
 | Control flow | if/else with init, for (3 forms + `range n`), labels, switch (tag, tagless, fallthrough), type switch | `if`, C-style `for`, `match`, if-chains, `match x { T {} }` |
-| Types | structs, methods (value/pointer receivers), embedding, anonymous structs, named slices | structs with `pub mut:`, `(mut r T)` only when the method mutates |
+| Types | structs, methods (value/pointer receivers), embedding incl. embedded pointer types with promoted method sets, anonymous structs, named slices | structs with `pub mut:`, `(mut r T)` only when the method mutates; embedded pointer fields become reference fields plus generated forwarding methods, so promoted calls keep sharing the pointee |
 | Collections | slices (aliasing, append, copy, slicing), arrays, maps (comma-ok, delete, range) | V arrays (`unsafe {}` where Go aliases), fixed arrays, maps |
 | Constants | `iota`, typed/untyped consts, shifts | values computed by `go/types`, typed per use site |
 | Pointers | `&x`, `*p`, `new`, nil checks, linked structures | references, `unsafe { nil }` |
@@ -57,10 +76,12 @@ V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 | defer | function-scoped, args evaluated at defer time, defers in loops | V `defer {}` or a per-function defer stack |
 | fmt | Println/Printf/Sprintf/Errorf with `%v %+v %d %s %q %x %f %t %c %T`, widths, precision | string expressions that reproduce Go's exact output (float `%v` rules, `[a b]`, `map[k:v]` with sorted keys, `{f1 f2}`, Stringer/Error methods) |
 | stdlib | strings, strconv, sort, math, unicode, os basics, strings.Builder | V builtins / modules, small generated helpers |
-| any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers |
-| packages | multi-package programs, Go std packages translated from source | one V module per package (see above) |
+| any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types, interface `==` | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers; `==` compares dynamic type, then value for basics and comparable structs, identity otherwise |
+| generics | generic functions and types (used heavily by the translated `go/types`) | V generic `fn [T]` / `struct [T]` |
+| packages | multi-package programs, Go std packages translated from source (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/constant`, `go/types`, `math/big`, `math/bits`; exercised by the `goparse`, `goscan`, `typecheck`, `constval` goldens) | one V module per package (see above) |
 | type switches | concrete, pointer, interface and `nil` cases | if-chains on V type indexes (`x.type_idx() == typeof[T]().idx`) with generated extraction helpers |
-| pointer / interface map keys | `map[*T]V`, `map[I]V` | `go2v.PMap[K, V]` keyed by pointer identity |
+| pointer / interface map keys | `map[*T]V`, `map[I]V`, `map[struct]V`, nil maps, maps stored in maps | `go2v.PMap[K, V]` keyed by pointer identity or field values, used by reference like a Go map |
+| package variables | initialization order across files, `init()` | typed `__global`s assigned in one module `init()` in Go's InitOrder |
 
 Mutability is inferred: a variable, parameter or receiver is `mut` only when the Go code
 assigns it, mutates through it, takes its address or calls a mutating method on it.
@@ -68,17 +89,73 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 ## Known gaps (tracked for later milestones)
 
 - V `int` is 32-bit; Go `int` maps to V `int`. Use `int64` in Go where 64-bit range matters.
+- Self-reslices (`x = x[:n]`) go through a `go2v_reslice_*` helper that extends with zero
+  elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
+  would panic (`hi > cap`) the helper extends silently.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
-- `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover simple
-  generic functions only. Comparing two interface values with `==` is not supported yet.
-- Inside `any`, V cannot tell `T` from `*T`; type switches and `%T` assume `*T` for structs
-  with pointer-receiver methods.
-- `fmt` verbs on `any` values whose dynamic type is only known at run time are limited.
-- Goroutines/channels/select have a first-pass mapping (`spawn`, `chan`) but are untested (milestone 3).
+- `fmt.Errorf`'s `%w` builds the wrap chain only on the static path; dynamic (non-constant)
+  format strings render `%w` leaf-only like `%v`, and a nil `%w` operand is tolerated.
+  `errors.Unwrap` supports the single `Unwrap() error` form — multi-`%w` wrappers and
+  `Unwrap() []error` types return nil from `errors.Unwrap`, like Go. `errors.As` targets
+  are restricted to variables, fields and index expressions; named-interface and boxed
+  non-struct targets warn and skip, leaving the target untouched like a Go miss.
+- `errors.New` values with equal messages stay distinct under `==` (allocation identity
+  in `go_errors`; pinned by the errs8/errs2 goldens) — message-based identity is fixed.
+- Go's nil-vs-empty slice/map distinction is unrepresentable in V: `== nil` lowers to a
+  length test, except operands provably non-nil (composites, make, conversions) which fold
+  to Go's exact constants; cases the mapping cannot express are excluded (misc_nilslice).
+- `atomic.Value` does not replicate Go's `Store(nil)` or post-first-Store type-change
+  panics: a program bug in Go is silently accepted in V.
+- `recover` returns nil (a warning is printed). Backward `goto` lowers to a labeled-loop
+  wrapper under static safety checks (no jumps into the region, single label, region ends
+  in a return); other shapes warn and keep V's `goto`, which may miscompile — forward
+  `goto` remains unsupported. Generics cover generic functions and types as far as
+  go/types needs them.
+- Pointers entering interfaces box into generated wrappers (`Go2vPtrBox_*`, declared in the
+  pointee's owning package so the type index is program-wide), so `T` and `*T` keep distinct
+  dynamic types: mixed `case T` / `case *T` switches are exact, assertions reject the wrong
+  form in both directions, `%T` spells both, mixed-form `==` is false, and mutation through
+  the interface still hits the original (`iface5_wrap`). Shim/mapped pointees, interfaces,
+  errors, type parameters, and cross-package `*basic` switches keep the legacy representation.
+- Interface `==` compares dynamic type, then value for basic types and Go-comparable structs
+  (field by field, pointer fields by identity). Value and pointer forms of a struct are
+  distinct types now: value holders compare field-wise, pointer holders compare by pointer
+  identity, and mixed-form comparisons are false. Other dynamic values (pointer-only
+  implementers, structs with slice/map/func or interface fields) compare by identity.
+- V aliases share a type index with their underlying type, so a named basic/slice/map
+  type is indistinguishable from its underlying type inside an interface: `%T` of a
+  `NamedInt` prints `int`, and `%v`/`%T` switch arms that would rely on telling them
+  apart are omitted.
+- Fixed arrays box through `Go2vArrBox`, so switches/assertions on them inside `any` are
+  exact — but their `%v`/`%T` still degrade to `?` when the dynamic type is only known at
+  run time, as does `%T` of a pointer-to-basic holder (the run-time formatter knows
+  DynFormatter wrappers and basic types only).
+- `%T` of a V builtin error value inside an `any` prints `?`; Go's
+  `*errors.errorString` dynamic type is not reproducible in V.
+- Interface `==` against a pointer-to-concrete-error compares the pointees; Go compares
+  the pointer identity. (Pure `error == error` and mixed error/concrete comparisons
+  otherwise match Go.)
+- Go `uint` and `uint64` both map to V `u64`, so the two types are not distinguishable
+  at run time inside interfaces (same `%T`/`type_idx`); content-keyed `map[any]V` keys
+  collapse the same way (one entry for `uint(5)` and `uint64(5)` where Go keeps two),
+  as do NaN float keys (NaN != NaN in Go, string-equal in V).
+- `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
+  for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
+- Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
+  golden-tested (`chan_*` single-goroutine plus real concurrency in `chan_sync`).
+  Sends on closed channels panic like Go (`go2v_chsend`); remaining divergences:
+  select send arms need bare-identifier values (hoisted), and select receive arms
+  cannot express comma-ok at all (V parser limitation — probed matrix in
+  `transpiler/chanhelpers.go`).
 
 ## Roadmap
 
 1. **Core transpiler** with golden tests (this milestone).
 2. **Self-hosting**: go2v translates itself and the V build passes the same tests.
-3. **Concurrency, generics, stdlib**: goroutines, channels, select, sync, generics, fmt/strings/os/io/json/net/http.
+   Status: the self-transpile compiles under V (`scripts/selfhost_scorecard.sh`), but
+   the resulting binary still crashes at run time (`scripts/selfhost_loop.sh`: 0/100 goldens).
+3. **Concurrency, stdlib**: goroutines, channels, select (first-pass mapping exists),
+   plus widening the shim/mapped std surface — `sync`, `sync/atomic`, `slices`, `cmp`,
+   `io`, `bytes`, `path/filepath` and `container/heap` shims exist today but cover only
+   the subset their call sites use.
 4. **[picoclaw](https://github.com/sipeed/picoclaw)**: transpile it and run its main flows in V.

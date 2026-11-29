@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"bytes"
 	"fmt"
 	"go/constant"
 	"go/types"
@@ -13,6 +14,16 @@ var stdTypes = map[string]string{
 	"strings.Builder": "strings.Builder",
 	"time.Duration":   "i64",
 	"bytes.Buffer":    "strings.Builder",
+	"strings.Reader":  "go2v.StrReader",
+	// go:embed: valid in packages that declare an embed.FS variable, whose
+	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
+	// FileInfo maps to bool because Go2vEmbedFS.stat reports existence;
+	// DirEntry reduces to its name (read_dir returns sorted names).
+	"embed.FS":       "Go2vEmbedFS",
+	"io/fs.FS":       "Go2vEmbedFS",
+	"io/fs.DirEntry": "string",
+	"io/fs.FileInfo": "os.Stat",
+	"io/fs.FileMode": "u32",
 }
 
 func (t *pkgT) vType(tt types.Type) string {
@@ -24,6 +35,11 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Named:
 		if isErrorType(x) {
 			return "IError"
+		}
+		if pm, ok := t.isPMap(x); ok && x.Obj().Pkg() != nil {
+			// V passes an alias of a reference type by address to methods
+			// of the referenced struct, so named PMaps use the PMap type
+			return t.pmapType(pm)
 		}
 		obj := x.Obj()
 		if obj.Pkg() == nil {
@@ -47,13 +63,24 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		return t.objName(obj) + t.typeArgs(x)
 	case *types.Pointer:
+		if _, isSl := x.Elem().(*types.Slice); isSl {
+			// V rejects &[]T; an alias of []T is accepted
+			el := t.vType(x.Elem())
+			name := "Go2vSlice" + mangle(el)
+			t.addHelper("slicealias_"+name, "pub type "+name+" = "+el+"\n")
+			return "&" + name
+		}
 		return "&" + t.vType(x.Elem())
 	case *types.Slice:
 		return "[]" + t.elemType(x.Elem())
 	case *types.Array:
+		if t.loweredArray(x) {
+			// V slices alias like Go; fixed arrays cannot (see findSlicedArrays)
+			return "[]" + t.elemType(x.Elem())
+		}
 		return fmt.Sprintf("[%d]%s", x.Len(), t.elemType(x.Elem()))
 	case *types.Map:
-		if pm, ok := isPMap(x); ok {
+		if pm, ok := t.isPMap(x); ok {
 			return t.pmapType(pm)
 		}
 		return "map[" + t.vType(x.Key()) + "]" + t.elemType(x.Elem())
@@ -111,6 +138,9 @@ func mangleUpper(s string) string {
 }
 
 // anonType hoists anonymous struct/interface types to named declarations.
+// Interfaces mentioning type parameters of an enclosing generic function
+// hoist as generic interfaces (V: `interface Anon1[T]`), and the returned
+// name carries the parameter list for use inside the generic scope.
 func (t *pkgT) anonType(tt types.Type) string {
 	if t.anon == nil {
 		t.anon = map[string]string{}
@@ -120,9 +150,20 @@ func (t *pkgT) anonType(tt types.Type) string {
 		return n
 	}
 	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
-	t.anon[key] = name
+	var tps string
+	if it, ok := tt.(*types.Interface); ok {
+		if tps = interfaceTParams(it); tps == "" {
+			// a substituted constraint matches an already hoisted generic
+			// anonymous interface: reuse it as an instantiation
+			if inst := t.matchIfaceTemplate(it); inst != "" {
+				t.anon[key] = inst
+				return inst
+			}
+		}
+	}
+	t.anon[key] = name + tps
 	saved, savedInd := t.out, t.ind
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = 0
 	switch u := tt.(type) {
 	case *types.Struct:
@@ -130,7 +171,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.emitStructFields(u)
 		t.p("}")
 	case *types.Interface:
-		t.p("interface %s {", name)
+		t.p("interface %s%s {", name, tps)
 		for i := 0; i < u.NumMethods(); i++ {
 			m := u.Method(i)
 			t.p("\t%s%s", t.objName(m), t.sigString(m.Type().(*types.Signature), false))
@@ -138,10 +179,72 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.p("}")
 		t.p("")
 		t.emitNilStruct("", name, u)
+		if tps != "" {
+			// register as a template: substituted copies become
+			// instantiations instead of fresh declarations
+			tpl := &ifaceTemplate{name: name, tt: u}
+			for _, tp := range orderTParams(u) {
+				tpl.tps = append(tpl.tps, tp)
+			}
+			t.anonTpl = append(t.anonTpl, tpl)
+		}
 	}
 	t.hoisted = append(t.hoisted, t.out.String())
 	t.out, t.ind = saved, savedInd
-	return name
+	return name + tps
+}
+
+// interfaceTParams lists the type parameters mentioned by the interface's
+// method signatures, in first-appearance order, as a V parameter list.
+func interfaceTParams(u *types.Interface) string {
+	order := orderTParams(u)
+	if len(order) == 0 {
+		return ""
+	}
+	var ns []string
+	for _, tp := range order {
+		ns = append(ns, tpName(tp))
+	}
+	return "[" + strings.Join(ns, ", ") + "]"
+}
+
+// orderTParams returns the type parameters mentioned by the interface's
+// method signatures, in first-appearance order.
+func orderTParams(u *types.Interface) []*types.TypeParam {
+	seen := map[*types.TypeParam]bool{}
+	var order []*types.TypeParam
+	var walk func(tt types.Type)
+	walk = func(tt types.Type) {
+		switch x := tt.(type) {
+		case *types.TypeParam:
+			if !seen[x] {
+				seen[x] = true
+				order = append(order, x)
+			}
+		case *types.Pointer:
+			walk(x.Elem())
+		case *types.Slice:
+			walk(x.Elem())
+		case *types.Array:
+			walk(x.Elem())
+		case *types.Map:
+			walk(x.Key())
+			walk(x.Elem())
+		case *types.Chan:
+			walk(x.Elem())
+		case *types.Signature:
+			for i := 0; i < x.Params().Len(); i++ {
+				walk(x.Params().At(i).Type())
+			}
+			for i := 0; i < x.Results().Len(); i++ {
+				walk(x.Results().At(i).Type())
+			}
+		}
+	}
+	for i := 0; i < u.NumMethods(); i++ {
+		walk(u.Method(i).Type())
+	}
+	return order
 }
 
 func basicV(b *types.Basic) string {
@@ -188,6 +291,12 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	if isErrorType(tt) {
 		return "IError(none)"
 	}
+	if tp, ok := tt.(*types.TypeParam); ok {
+		// generic zero: V has no cast form for a type parameter; the
+		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
+		// type params). Covers map reads with comma-ok inside generics.
+		return t.vType(tp) + "{}"
+	}
 	if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil {
 		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {
 			t.needImportsFor(z)
@@ -213,13 +322,16 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return vt + "(" + z + ")"
 	case *types.Pointer:
-		return "&" + t.vType(u.Elem()) + "(unsafe { nil })"
+		return t.vType(tt) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
-		if pm, ok := isPMap(tt); ok {
-			return t.pmapNew(pm)
+		if pm, ok := t.isPMap(tt); ok {
+			return t.pmapNil(pm) // nil map, like Go
 		}
 		return t.vType(tt) + "{}"
 	case *types.Array:
+		if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
+			return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
+		}
 		return t.vType(tt) + "{}"
 	case *types.Struct:
 		return t.vType(tt) + "{}"
@@ -230,6 +342,18 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Interface:
 		if z := t.nilIfaceValue(tt); z != "" {
 			return z
+		}
+		// a mapped interface (stdTypes) may resolve to a V builtin: bool for
+		// io/fs.FileInfo (embed stat), for example - use the builtin zero
+		switch vt := t.vType(tt); vt {
+		case "bool":
+			return "false"
+		case "string":
+			return "''"
+		case "f64":
+			return "0.0"
+		case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize":
+			return "0"
 		}
 		t.warn(nil, "zero value of interface type %s is not representable in V", tt)
 		return t.vType(tt) + "(unsafe { nil })"
@@ -259,6 +383,23 @@ func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 			return vt + "(" + s + ")"
 		}
 		if vt == "int" {
+			if b, ok := tt.(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+				// V int is 32-bit: widen untyped constants that do not fit.
+				if i, ok := constant.Int64Val(v); ok && (i > 1<<31-1 || i < -1<<31) {
+					return "i64(" + s + ")"
+				} else if !ok {
+					if _, ok := constant.Uint64Val(v); ok {
+						return "u64(" + s + ")"
+					}
+					f, _ := constant.Float64Val(v)
+					return "f64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")"
+				}
+			}
+			// typed Go int constants: widen too (Go's int is 64-bit on the
+			// checked platform, V's is 32-bit — comparisons stay valid)
+			if i, ok := constant.Int64Val(v); ok && (i > 1<<31-1 || i < -1<<31) {
+				return "i64(" + s + ")"
+			}
 			return s
 		}
 		if vt == "rune" {

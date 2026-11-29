@@ -35,25 +35,68 @@ var vlib embed.FS
 // translateStd lists standard-library packages translated from source.
 // Everything outside the standard library is always translated.
 var translateStd = map[string]bool{
-	"go/token":            true,
-	"go/scanner":          true,
-	"unicode/utf8":        true,
-	"go/ast":              true,
-	"go/parser":           true,
-	"go/build/constraint": true,
+	"go/token":              true,
+	"go/scanner":            true,
+	"unicode/utf8":          true,
+	"go/ast":                true,
+	"go/parser":             true,
+	"go/build/constraint":   true,
+	"go/constant":           true,
+	"math/bits":             true,
+	"internal/byteorder":    true,
+	"math/big":              true,
+	"go/types":              true,
+	"go/version":            true,
+	"internal/gover":        true,
+	"internal/types/errors": true,
+	"internal/goversion":    true,
+	"container/list":        true,
+	"text/tabwriter":        true,
+	"text/scanner":          true,
+	"path":                  true,
+	"container/ring":        true,
+	"encoding/hex":          true,
+	"bufio":                 true,
+	"encoding/base64":       true,
+	"hash/fnv":              true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
 // built on reflect). Nothing else in their packages depends on them.
 var skipFiles = map[string]bool{
 	"go/ast/print.go": true,
+	// math/rand and encoding support in math/big.
+	"go/types/badlinkname.go": true,
+	"math/big/prime.go":       true,
+	"math/big/floatmarsh.go":  true,
+	"math/big/intmarsh.go":    true,
+	"math/big/ratmarsh.go":    true,
 }
 
-// skipFuncs lists std functions left out of translation because they need
+// skipFuncs lists std functions, methods (pkg.Type.Method) and types left out of translation because they need
 // OS facilities go2v does not map yet. Calling them from translated code
 // fails at V compile time.
 var skipFuncs = map[string]bool{
-	"go/parser.ParseDir": true,
+	"go/parser.ParseDir":       true,
+	"bufio.Writer.WriteString": true, // nil compare on the io.StringWriter shim interface (see nilface)
+	"bufio.Writer.WriteRune":   true, // calls WriteString
+	// fnv's 128-bit variants: New128 returns a pointer to a stack fixed
+	// array, which V cannot heap-allocate (dangles after return)
+	"hash/fnv.New128":   true,
+	"hash/fnv.New128a":  true,
+	"encoding/hex.Dump": true, // bytes.Buffer lacks the Close a WriteCloser needs
+	// fmt.Formatter / fmt.Scanner and math/rand support in math/big.
+	"math/big.Float.Format":          true,
+	"math/big.Float.Scan":            true,
+	"math/big.Int.Format":            true,
+	"math/big.Int.Scan":              true,
+	"math/big.Rat.Scan":              true,
+	"math/big.Int.Rand":              true,
+	"math/big.nat.random":            true,
+	"math/big.writeMultiple":         true,
+	"math/big.byteReader":            true,
+	"math/big.byteReader.ReadByte":   true,
+	"math/big.byteReader.UnreadByte": true,
 }
 
 // Package is one Go package of a program.
@@ -78,11 +121,18 @@ type Program struct {
 	errs   []error
 
 	// state shared by all package translations (keyed by globally unique objects)
-	names     map[types.Object]string
-	mutRecv   map[*types.Func]bool
-	mutParam  map[types.Object]bool
-	copyParm  map[types.Object]bool
-	heapTypes map[types.Object]bool
+	names         map[types.Object]string
+	tOf           map[*types.Package]*pkgT // translator of each translated package (wrapper injection)
+	mutRecv       map[*types.Func]bool
+	mutParam      map[types.Object]bool
+	copyParm      map[types.Object]bool
+	heapTypes     map[types.Object]bool
+	globalFns     map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
+	refMaps       map[string]bool         // map types stored as elements of other maps (pmap.go)
+	ifaceMethods  map[string]bool         // interface method names in the program (pmap.go)
+	anyKeyStructs map[string]*types.Named // struct types used as map[any]V key expressions (pmap.go)
+	anyKeyIfaces  map[string]types.Type   // non-empty interface types of those key expressions (pmap.go)
+	initCounter   int                     // synthesized go2v_init_N names
 }
 
 // Load type-checks the package in dir and everything it imports, from source.
@@ -92,10 +142,14 @@ func Load(dir string) (*Program, error) {
 		return nil, err
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
-		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
-		heapTypes: map[types.Object]bool{}}
+		names: map[types.Object]string{}, tOf: map[*types.Package]*pkgT{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
+		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{},
+		refMaps: map[string]bool{}, ifaceMethods: map[string]bool{},
+		anyKeyStructs: map[string]*types.Named{}, anyKeyIfaces: map[string]types.Type{}}
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
+	// Pure-Go variants of std packages that otherwise use assembly.
+	p.ctxt.BuildTags = append(p.ctxt.BuildTags, "purego", "math_big_pure_go")
 	bp, err := p.ctxt.ImportDir(abs, 0)
 	if err != nil {
 		return nil, err
@@ -113,6 +167,12 @@ func Load(dir string) (*Program, error) {
 
 func isStdPath(path string) bool {
 	return !strings.Contains(strings.SplitN(path, "/", 2)[0], ".")
+}
+
+// tOf returns the translator of a translated package (nil otherwise), so
+// helpers can be injected into their owning package's output.
+func (p *Program) pkgTOf(tp *types.Package) *pkgT {
+	return p.tOf[tp]
 }
 
 func (p *Program) modeOf(bp *build.Package) pkgMode {
@@ -148,7 +208,13 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 	if bp.Goroot {
 		base = stdVMod(bp.ImportPath)
 	} else {
-		base = safeIdent(snake(strings.ReplaceAll(path.Base(bp.ImportPath), "-", "_")))
+		name := path.Base(bp.ImportPath)
+		if name == "." || name == "/" || name == "" {
+			// ImportDir reports the root package as ImportPath "."; name the
+			// module after its directory instead.
+			name = path.Base(bp.Dir)
+		}
+		base = safeIdent(snake(strings.ReplaceAll(name, "-", "_")))
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
 		}

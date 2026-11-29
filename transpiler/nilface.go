@@ -54,9 +54,11 @@ func (t *pkgT) nilIfaceValue(tt types.Type) string {
 	return ""
 }
 
-// emitNilStruct declares the sentinel for interface `name` with method set u.
+// emitNilStruct declares the sentinel for interface `name` with method set
+// u. Generic interfaces (those mentioning type parameters) get a generic
+// sentinel: struct and methods carry the same parameter list.
 func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
-	nm := "Go2vNil" + name
+	nm := "Go2vNil" + name + interfaceTParams(u)
 	t.p("%sstruct %s {}", pub, nm)
 	t.p("")
 	for i := 0; i < u.NumMethods(); i++ {
@@ -65,7 +67,7 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 		if t.ifaceMethodMut(m) {
 			recv = "mut _ " + nm
 		}
-		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), t.sigString(m.Type().(*types.Signature), false))
+		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), t.sigString2(m.Type().(*types.Signature), false, true))
 		t.p("\tpanic('runtime error: invalid memory address or nil pointer dereference')")
 		t.p("}")
 		t.p("")
@@ -84,6 +86,10 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 	if toNil == "" {
 		return toV + "(" + v + ")"
 	}
+	if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() {
+		// V cannot convert between distinct interfaces: enumerate implementers
+		return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+	}
 	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
 	fn := "go2v_" + strings.ToLower(key)
 	t.addHelper(key, "fn "+fn+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
@@ -91,7 +97,9 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 }
 
 // implementerNames lists the V match names of all translated named types
-// implementing interface iface. V cannot match an interface value against
+// implementing interface iface. Both the value and the pointer form of an
+// implementer are listed (pointer holders carry their wrapper's type index,
+// so its name is the wrapper). V cannot match an interface value against
 // another interface type, so such cases enumerate concrete types instead.
 func (t *pkgT) implementerNames(iface types.Type) []string {
 	it := iface.Underlying().(*types.Interface)
@@ -111,8 +119,37 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
 				continue
 			}
+			if it.Empty() {
+				for _, ptr := range []bool{false, true} {
+					var name string
+					if ptr {
+						if box := t.ptrBoxName(types.NewPointer(tn.Type())); box != "" {
+							name = box
+						} else {
+							continue
+						}
+					} else {
+						name = t.matchTypeName(tn.Type())
+					}
+					if !seen[name] {
+						seen[name] = true
+						out = append(out, name)
+					}
+				}
+				continue
+			}
 			if !types.Implements(tn.Type(), it) && !types.Implements(types.NewPointer(tn.Type()), it) {
 				continue
+			}
+			if !types.Implements(tn.Type(), it) {
+				// pointer-only implementer: the wrapper carries the index
+				if box := t.ptrBoxName(types.NewPointer(tn.Type())); box != "" {
+					if !seen[box] {
+						seen[box] = true
+						out = append(out, box)
+					}
+					continue
+				}
 			}
 			name := t.matchTypeName(tn.Type())
 			if !seen[name] {

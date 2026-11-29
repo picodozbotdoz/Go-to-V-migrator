@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -58,6 +59,10 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 					}
 					return t.vType(target) + "(" + lit + ")"
 				}
+				if st := tv.Type; st != nil && !types.IsInterface(st) {
+					// constant error-target conversions (e.g. `var e error = Stat(2)`)
+					return t.toError(t.constLit(tv.Value, tt), st)
+				}
 			}
 			return t.constLit(tv.Value, tt)
 		}
@@ -72,15 +77,34 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 				return t.vType(target) + "(" + t.vType(named) + "IBox{v: " + s + "})"
 			}
 		}
+		if _, isFn := st.Underlying().(*types.Signature); isFn {
+			// V functions cannot implement interfaces
+			t.imports["go2v"] = true
+			return t.vType(target) + "(go2v.FnVal{p: voidptr(" + s + ")})"
+		}
+		// pointers and fixed arrays convert through generated boxes so
+		// their dynamic type is distinguishable from the value form (and
+		// because V cannot box fixed arrays at all)
+		if cvt := t.boxWrap(st, s); cvt != "" {
+			return t.vType(target) + "(" + cvt + ")"
+		}
 		if vt := t.vType(target); !strings.HasPrefix(s, vt+"(") {
+			if _, isID := e.(*ast.Ident); isID {
+				if _, ptr := st.Underlying().(*types.Pointer); !ptr {
+					// boxing a mut local makes V heap-allocate it and
+					// miscompile later updates; box a copy instead
+					t.imports["go2v"] = true
+					s = "go2v.cp(" + s + ")"
+				}
+			}
 			return vt + "(" + s + ")"
 		}
 	}
 	if isErrorType(target) {
 		if st := t.typeOf(e); st != nil && !types.IsInterface(st) {
-			if _, ok := t.errBoxOf(st); ok {
-				return t.toError(s, st)
-			}
+			// any concrete value assigned/passed as `error` must become IError
+			// (toError wraps non-struct named types in their ErrBox itself)
+			return t.toError(s, st)
 		}
 	}
 	if alias {
@@ -104,17 +128,21 @@ func (t *pkgT) nilFor(target types.Type) string {
 	if isErrorType(target) {
 		return "IError(none)"
 	}
-	if pm, ok := isPMap(target); ok {
-		return t.pmapNew(pm)
+	if pm, ok := t.isPMap(target); ok {
+		return t.pmapNil(pm)
 	}
 	switch target.Underlying().(type) {
 	case *types.Slice, *types.Map:
 		return t.vType(target) + "{}"
 	case *types.Pointer:
-		return "unsafe { nil }"
+		return t.vType(target) + "(unsafe { nil })"
 	case *types.Interface:
 		if z := t.nilIfaceValue(target); z != "" {
 			return z
+		}
+	case *types.Signature:
+		if _, named := target.(*types.Named); named {
+			return t.vType(target) + "(unsafe { nil })"
 		}
 	}
 	return "unsafe { nil }"
@@ -143,6 +171,15 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if t.derefdIdent(x.X) {
 			return t.expr(x.X)
 		}
+		if pt, ok := t.typeOf(x.X).(*types.Pointer); ok {
+			if _, isSlice := pt.Elem().Underlying().(*types.Slice); isSlice {
+				if _, named := pt.Elem().(*types.Named); !named {
+					// unnamed []T: V treats a reference to the slice as the
+					// slice itself (len/append/index auto-deref)
+					return t.expr(x.X)
+				}
+			}
+		}
 		return "*" + t.expr(x.X)
 	case *ast.UnaryExpr:
 		return t.unary(x)
@@ -165,12 +202,18 @@ func (t *pkgT) expr(e ast.Expr) string {
 		t.lvalue = false
 		idx := t.expr(x.Index)
 		if xt != nil {
-			if pm, ok := isPMap(xt); ok {
+			if pm, ok := t.isPMap(xt); ok {
 				t.lvalue = lv
 				return t.pmapIndex(x, pm)
 			}
 			if mt, ok := xt.Underlying().(*types.Map); ok {
 				idx = t.valueExpr(x.Index, mt.Key(), false)
+				if tp, isTP := mt.Elem().(*types.TypeParam); isTP && !lv {
+					// generic map read: a missing key yields the type
+					// parameter's zero, which in V is the composite form U{}
+					// (a go2v.Nil cast only works for interface type params)
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.vType(tp) + "{} })"
+				}
 				if z := t.nilIfaceValue(mt.Elem()); z != "" && !lv {
 					// a missing key yields Go's nil, not V's zero interface
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
@@ -178,7 +221,18 @@ func (t *pkgT) expr(e ast.Expr) string {
 			}
 		}
 		t.lvalue = lv
-		return t.expr(x.X) + "[" + idx + "]"
+		base := t.expr(x.X)
+		if p, ok := xt.(*types.Pointer); ok {
+			if _, isArr := p.Elem().Underlying().(*types.Array); isArr && !lv {
+				// Go auto-derefs pointer-to-array indexing; V needs unsafe
+				return "unsafe { " + base + "[" + idx + "] }"
+			}
+		}
+		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref && !lv {
+			// Go (*p)[i]: V only indexes through a pointer inside unsafe
+			return "unsafe { " + base + "[" + idx + "] }"
+		}
+		return base + "[" + idx + "]"
 	case *ast.IndexListExpr:
 		return t.expr(x.X)
 	case *ast.SliceExpr:
@@ -195,6 +249,40 @@ func (t *pkgT) expr(e ast.Expr) string {
 				base = base + "[..]"
 				return base + "[" + lo + ".." + hi + "]"
 			}
+		}
+		// Go buffer idioms around slices.Grow: Grow extends the V slice
+		// length, so Go's length expressions (which refer to the original
+		// length) translate to views of the appended cells.
+		if x.High != nil {
+			// X[len(X):][:n] — the n slots appended by Grow(dst, n)
+			if b2, ok := ast.Unparen(x.X).(*ast.SliceExpr); ok && b2.High == nil && b2.Low != nil {
+				if cl, ok := ast.Unparen(b2.Low).(*ast.CallExpr); ok && t.isLenOf(cl, b2.X) {
+					if _, ok2 := t.typeOf(b2.X).Underlying().(*types.Slice); ok2 {
+						b := t.expr(b2.X)
+						// unsafe keeps this a view: V clones slice
+						// expressions assigned to mut variables
+						return "unsafe { " + b + "[" + b + ".len - " + t.expr(x.High) + "..] }"
+					}
+				}
+			}
+			// X[:len(X)+k] — the whole slice after a Grow(X, k)
+			if be, ok := ast.Unparen(x.High).(*ast.BinaryExpr); ok && be.Op == token.ADD {
+				isLenPlus := false
+				if cl, ok2 := ast.Unparen(be.X).(*ast.CallExpr); ok2 && t.isLenOf(cl, x.X) {
+					isLenPlus = true
+				} else if cl, ok2 := ast.Unparen(be.Y).(*ast.CallExpr); ok2 && t.isLenOf(cl, x.X) {
+					isLenPlus = true
+				}
+				if isLenPlus {
+					if _, ok2 := t.typeOf(x.X).Underlying().(*types.Slice); ok2 {
+						return "unsafe { " + base + "[..] }"
+					}
+				}
+			}
+		}
+		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref {
+			// Go (*p)[lo:hi]: V needs unsafe to slice through a pointer
+			return "unsafe { " + base + "[" + lo + ".." + hi + "] }"
 		}
 		return base + "[" + lo + ".." + hi + "]"
 	case *ast.CompositeLit:
@@ -253,6 +341,9 @@ func (t *pkgT) ident(x *ast.Ident) string {
 				return t.objName(obj)
 			}
 		}
+		if n, ok := t.foreignConst(o, tv.Type); ok {
+			return n // dot-imported constant
+		}
 		if o.Pkg() != t.pkg || o.Parent() == types.Universe || isUntyped(o.Type()) {
 			return t.constLit(tv.Value, tv.Type)
 		}
@@ -272,6 +363,10 @@ func (t *pkgT) ident(x *ast.Ident) string {
 		}
 		if o.Pkg() != nil && o.Pkg() != t.pkg && o.Parent() == o.Pkg().Scope() {
 			mod := t.modRef(o.Pkg())
+			if t.prog.globalFns[obj] {
+				// exported __global of another module: read via its accessor
+				return mod + ".go2v_g_" + t.objName(obj) + "()"
+			}
 			return mod + "." + t.objName(obj)
 		}
 	}
@@ -298,17 +393,44 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				t.warn(x, "unmapped stdlib symbol %s", key)
 			}
 			mod := t.modRef(pn.Imported())
+			if t.prog.globalFns[obj] {
+				// exported __global of another module: read via its accessor
+				return mod + ".go2v_g_" + t.objName(obj) + "()"
+			}
 			return mod + "." + t.objName(obj)
 		}
 	}
 	sel := t.info.Selections[x]
 	if sel != nil && sel.Kind() == types.FieldVal {
+		// promoted fields become explicit embedding paths (embedded
+		// pointer fields are emitted as plain reference fields without
+		// promotion; see ifacehelpers.go); selections crossing shim or
+		// mapped packages stay single-level (their structs are flattened)
+		if segs := t.embeddedPath(sel); segs != nil {
+			return t.expr(x.X) + "." + strings.Join(segs, ".") + "." + t.objName(sel.Obj())
+		}
+		if idx := sel.Index(); len(idx) > 1 && t.promotedPath(sel, idx) != "" {
+			// promoted through embedded fields that survive into the V
+			// struct: qualify every hop. V field names are case-folded, so
+			// a shallow field can shadow a promoted one that Go keeps
+			// distinct (Scanner.line vs embedded Position.Line).
+			return t.expr(x.X) + t.promotedPath(sel, idx) + "." + t.objName(sel.Obj())
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
+		isCallee := t.callFun == x
 		recv := t.expr(x.X)
+		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal && !isCallee && types.IsInterface(sel.Recv()) {
+			return t.ifaceMethodValue(recv, m, t.ifaceMethodMut(m))
+		}
 		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal {
-			if _, isCall := ast.Unparen(x.X).(*ast.CallExpr); isCall && (t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m)) {
+			rx := ast.Unparen(x.X)
+			if u, ok := rx.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				rx = ast.Unparen(u.X)
+			}
+			mutM := t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m) || (types.IsInterface(sel.Recv()) && t.ifaceMethodMut(m))
+			if _, isConv := t.info.Types[rx]; mutM && isConv && !t.addressable(rx) && !t.info.Types[rx].IsType() {
 				tmp := t.tmp("recv")
 				t.pre = append(t.pre, "mut "+tmp+" := "+recv)
 				recv = tmp
@@ -319,8 +441,81 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	return t.expr(x.X) + "." + safeIdent(snake(x.Sel.Name))
 }
 
+// promotedPath renders the embedded-field qualification for a promoted field
+// selection ("." + hop + "." + ...). It returns "" when the chain must stay
+// unqualified: embedded structs of shim or mapped packages are flattened by
+// hand in the shim source, so their promoted fields are plain fields there.
+func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
+	st := sel.Recv()
+	path := ""
+	for _, d := range idx[:len(idx)-1] {
+		var sf *types.Struct
+		for {
+			if u, ok := st.Underlying().(*types.Struct); ok {
+				sf = u
+				break
+			}
+			if p, ok := st.(*types.Pointer); ok {
+				st = p.Elem()
+				continue
+			}
+			if n, ok := st.(*types.Named); ok {
+				st = n.Underlying()
+				continue
+			}
+			return ""
+		}
+		if sf == nil || d >= sf.NumFields() {
+			return ""
+		}
+		emb := sf.Field(d)
+		et := derefType(emb.Type())
+		named, ok := et.(*types.Named)
+		if !ok || named.Obj().Pkg() == nil {
+			return ""
+		}
+		if pk := t.prog.pkgOf(named.Obj().Pkg()); pk == nil || pk.Mode != modeTranslate {
+			return "" // flattened or renamed inside a shim / mapped package
+		}
+		vt := t.vType(et)
+		if i := strings.LastIndex(vt, "."); i >= 0 {
+			vt = vt[i+1:]
+		}
+		path += "." + vt
+		st = emb.Type()
+	}
+	return path
+}
+
+// isLenOf reports whether cl is the Go len() builtin applied to want.
+func (t *pkgT) isLenOf(cl *ast.CallExpr, want ast.Expr) bool {
+	id, ok := ast.Unparen(cl.Fun).(*ast.Ident)
+	if !ok || id.Name != "len" || len(cl.Args) != 1 {
+		return false
+	}
+	a, ok2 := ast.Unparen(cl.Args[0]).(*ast.Ident)
+	b, ok3 := ast.Unparen(want).(*ast.Ident)
+	return ok2 && ok3 && a.Name == b.Name &&
+		t.info.Uses[a] == t.info.Uses[b]
+}
+
+// resliceFn registers (once per element type) and returns the name of the
+// grow-then-slice helper used for Go slices-past-len idioms.
+func (t *pkgT) resliceFn(st *types.Slice) string {
+	elem := t.vType(st.Elem())
+	tps := ""
+	if hasTypeParam(st.Elem()) {
+		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+	}
+	fn := "go2v_reslice_" + mangle(elem)
+	if _, done := t.helpers[fn]; !done {
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(mut a []%s%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+	}
+	return fn
+}
+
 func (t *pkgT) needImportsFor(v string) {
-	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync."} {
+	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v."} {
 		if strings.Contains(v, m) && !strings.Contains(v, "."+m) {
 			t.imports[strings.TrimSuffix(m, ".")] = true
 		}
@@ -333,10 +528,19 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 		if cl, ok := x.X.(*ast.CompositeLit); ok {
 			return "&" + t.compositeLit(cl)
 		}
+		if at, ok := t.typeOf(x.X).Underlying().(*types.Array); ok && !t.loweredArray(at) {
+			// V cannot reference a stack fixed array outside unsafe
+			return "unsafe { &" + t.expr(x.X) + " }"
+		}
 		if ix, ok := ast.Unparen(x.X).(*ast.IndexExpr); ok {
 			if _, isSl := t.typeOf(ix.X).Underlying().(*types.Slice); isSl {
 				return "unsafe { &" + t.expr(x.X) + " }"
 			}
+		}
+		if v, ok := t.foreignGlobalObj(x.X); ok && v.Pkg() != nil {
+			// the address of a foreign global is not representable in V
+			// (its storage is module-private); fails at V compile time
+			t.warn(x, "cannot take the address of another package's variable %s.%s", v.Pkg().Name(), v.Name())
 		}
 		return "&" + t.expr(x.X)
 	case token.XOR:
@@ -369,6 +573,29 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 	}
 	lt := t.typeOf(x.X)
 	rt := t.typeOf(x.Y)
+	if x.Op == token.EQL || x.Op == token.NEQ {
+		if s, ok := t.errCompare(x, lt, rt); ok {
+			return s
+		}
+		if s, ok := t.ifaceCompare(x, lt, rt); ok {
+			return s
+		}
+		if _, tp := lt.(*types.TypeParam); tp && types.Identical(lt, rt) {
+			// Go compares pointers and interfaces by identity
+			t.imports["go2v"] = true
+			s := "go2v.same[" + t.vType(lt) + "](voidptr(&" + t.expr(x.X) + "), voidptr(&" + t.expr(x.Y) + "))"
+			if x.Op == token.NEQ {
+				s = "!" + s
+			}
+			return s
+		}
+		_, lp := lt.Underlying().(*types.Pointer)
+		_, rp := rt.Underlying().(*types.Pointer)
+		if lp && rp {
+			// V's == on references compares the pointees; Go compares addresses
+			return "voidptr(" + t.expr(x.X) + ") " + x.Op.String() + " voidptr(" + t.expr(x.Y) + ")"
+		}
+	}
 	l := t.operand(x.X, rt, x.Op)
 	r := t.operand(x.Y, lt, x.Op)
 	// V rejects mixed && / || without parens; parenthesise lower-precedence children
@@ -387,6 +614,22 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		r = t.expr(x.Y)
 		if tv := t.info.Types[x.Y]; tv.Value != nil {
 			r = tv.Value.ExactString()
+		} else if _, named := t.typeOf(x.Y).(*types.Named); named {
+			r = "u64(" + r + ")" // V shifts need a plain integer count
+		}
+	case token.LSS, token.GTR, token.LEQ, token.GEQ:
+		// V's rune is u32 while Go's rune is i32: order comparisons on a
+		// rune against a constant (e.g. NoPadding == -1 vs 0xff) must go
+		// through the signed 32-bit type.
+		if t.vType(lt) == "rune" || t.vType(rt) == "rune" {
+			wrap := func(e ast.Expr) string {
+				s := t.expr(e)
+				if t.vType(t.typeOf(e)) == "rune" {
+					return "int(" + s + ")"
+				}
+				return s
+			}
+			return wrap(x.X) + " " + op + " " + wrap(x.Y)
 		}
 	}
 	return l + " " + op + " " + r
@@ -427,8 +670,24 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	if eq {
 		op = "=="
 	}
+	if _, ok := t.isPMap(tt); ok {
+		if eq {
+			return "isnil(" + s + ")"
+		}
+		return "!isnil(" + s + ")"
+	}
 	switch tt.Underlying().(type) {
 	case *types.Slice, *types.Map:
+		// V slices and maps have no nil state (a []T(unsafe{nil}) value
+		// crashes on any access), so Go's nil-vs-empty distinction is not
+		// representable: the length test is the closest mapping, and
+		// statically non-nil operands fold to Go's exact constant.
+		if t.provablyNonNilSliceMap(e) {
+			if eq {
+				return "false"
+			}
+			return "true"
+		}
 		return s + ".len " + op + " 0"
 	case *types.Interface:
 		if n := t.nilIface(tt); n != "" {
@@ -438,10 +697,38 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 			}
 			return s + " !is " + n
 		}
-		t.warn(e, "nil comparison of interface value approximated")
-		return "voidptr(&" + s + ") " + op + " unsafe { nil }"
+		// shim/mapped interfaces have no sentinel struct; V normalizes nil
+		// references to none when boxing, so isnil() is exact.
+		t.warn(e, "nil comparison of shim interface value via isnil")
+		if eq {
+			return "isnil(" + s + ")"
+		}
+		return "!isnil(" + s + ")"
 	}
 	return s + " " + op + " unsafe { nil }"
+}
+
+// provablyNonNilSliceMap reports whether a slice/map expression can never be
+// nil in Go, letting a nil comparison fold to a constant instead of the
+// lossy length test: composite literals, make(), and string-to-slice
+// conversions (an empty input still converts to a non-nil slice).
+func (t *pkgT) provablyNonNilSliceMap(e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CompositeLit:
+		return true
+	case *ast.CallExpr:
+		if t.isBuiltin(x.Fun, "make") {
+			return true
+		}
+		if tv, ok := t.info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
+			if _, isSlice := tv.Type.Underlying().(*types.Slice); isSlice {
+				if b, ok := t.typeOf(x.Args[0]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ---- calls ----
@@ -498,7 +785,77 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 		}
 	}
 	sig, _ := ftv.Type.Underlying().(*types.Signature)
-	return t.expr(fun) + "(" + t.args(c, sig) + ")"
+	t.callFun = fun
+	f := t.expr(fun)
+	return f + t.inferredTypeArgs(fun) + "(" + t.args(c, sig) + ")"
+}
+
+// ifaceMethodValue renders a method value bound to an interface (V has no
+// such values) as a closure over the receiver.
+func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool) string {
+	sig := m.Type().(*types.Signature)
+	tmp := t.tmp("mv")
+	if mut {
+		t.pre = append(t.pre, "mut "+tmp+" := "+recv)
+	} else {
+		t.pre = append(t.pre, tmp+" := "+recv)
+	}
+	var args []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		a := fmt.Sprintf("p%d_", i)
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			a = "..." + a
+		}
+		args = append(args, a)
+	}
+	capt := tmp
+	if mut {
+		capt = "mut " + tmp
+	}
+	params := strings.Builder{}
+	for i := 0; i < sig.Params().Len(); i++ {
+		if i > 0 {
+			params.WriteString(", ")
+		}
+		ty := t.vType(sig.Params().At(i).Type())
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			ty = "..." + t.vType(sig.Params().At(i).Type().(*types.Slice).Elem())
+		}
+		fmt.Fprintf(&params, "p%d_ %s", i, ty)
+	}
+	call := tmp + "." + t.objName(m) + "(" + strings.Join(args, ", ") + ")"
+	body := "return " + call
+	if sig.Results().Len() == 0 {
+		body = call
+	}
+	return "fn [" + capt + "] (" + params.String() + ")" + t.resultString(sig) + " { " + body + " }"
+}
+
+// inferredTypeArgs spells out type arguments Go inferred for a generic
+// function call; V's inference is weaker.
+func (t *pkgT) inferredTypeArgs(fun ast.Expr) string {
+	var id *ast.Ident
+	switch f := fun.(type) {
+	case *ast.Ident:
+		id = f
+	case *ast.SelectorExpr:
+		id = f.Sel
+	default:
+		return ""
+	}
+	fo, ok := t.info.Uses[id].(*types.Func)
+	if !ok || fo.Pkg() == nil || !t.isTranslated(fo.Pkg().Path()) {
+		return ""
+	}
+	inst, ok2 := t.info.Instances[id]
+	if !ok2 || inst.TypeArgs.Len() == 0 {
+		return ""
+	}
+	var as []string
+	for i := 0; i < inst.TypeArgs.Len(); i++ {
+		as = append(as, t.vType(inst.TypeArgs.At(i)))
+	}
+	return "[" + strings.Join(as, ", ") + "]"
 }
 
 func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
@@ -520,26 +877,71 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				} else {
 					pt = pv.Type().(*types.Slice).Elem()
 				}
+				if o := pv.Origin(); o != nil {
+					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
+				}
 			case i < n:
 				pv = sig.Params().At(i)
 				pt = pv.Type()
+				if o := pv.Origin(); o != nil {
+					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
+				}
 			}
 		}
 		s := t.valueExpr(a, pt, false)
+		// a mut temp holding a slice expression must stay a view: V clones
+		// slice expressions on mut assignment, but Go slice arguments alias
+		// the caller's array (element writes must reach it)
+		sliceArg := false
+		if _, sl := t.typeOf(a).Underlying().(*types.Slice); sl && !strings.HasPrefix(s, "unsafe {") {
+			sliceArg = true
+		}
 		if i == 0 && t.shimMutCall(c) {
+			if !t.addressable(ast.Unparen(a)) {
+				tmp := t.tmp("marg")
+				init := s
+				if sliceArg {
+					init = "unsafe { " + init + " }"
+				}
+				t.pre = append(t.pre, "mut "+tmp+" := "+init)
+				s = tmp
+			}
 			s = "mut " + s
 		} else if pv != nil && t.mutParam[pv] && !t.copyParm[pv] {
+			full := s
 			if vt := t.vType(pt) + "("; types.IsInterface(pt) && strings.HasPrefix(s, vt) && strings.HasSuffix(s, ")") {
 				s = s[len(vt) : len(s)-1] // V cannot pass a conversion as mut
 			}
-			if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
-				s = t.expr(u.X)
+			inner := ast.Unparen(a)
+			if types.IsInterface(pt) && !types.IsInterface(t.typeOf(a)) {
+				// a concrete value for an interface mut param: the variable
+				// must have the interface type
+				tmp := t.tmp("marg")
+				t.pre = append(t.pre, "mut "+tmp+" := "+full)
+				out = append(out, "mut "+tmp)
+				continue
 			}
-			switch ast.Unparen(a).(type) {
-			case *ast.CallExpr, *ast.CompositeLit:
+			if u, ok := inner.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if _, isLit := ast.Unparen(u.X).(*ast.CompositeLit); isLit {
+					// &T{...} escapes in Go; keep it as the heap reference
+					// itself (V accepts &T where a mut T is expected) —
+					// a plain local copy would live on the V stack.
+					tmp := t.tmp("marg")
+					t.pre = append(t.pre, "mut "+tmp+" := "+s)
+					out = append(out, "mut "+tmp)
+					continue
+				}
+				s = t.expr(u.X)
+				inner = ast.Unparen(u.X)
+			}
+			if !t.addressable(inner) {
 				// V can only pass variables as mut
 				tmp := t.tmp("marg")
-				t.pre = append(t.pre, "mut "+tmp+" := "+s)
+				init := s
+				if sliceArg {
+					init = "unsafe { " + init + " }"
+				}
+				t.pre = append(t.pre, "mut "+tmp+" := "+init)
 				s = tmp
 			}
 			s = "mut " + s
@@ -557,6 +959,9 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	from := t.typeOf(arg)
 	if tv := t.info.Types[c]; tv.Value != nil {
 		return t.constLit(tv.Value, tv.Type)
+	}
+	if t.info.Types[arg].IsNil() {
+		return t.zeroValue(to)
 	}
 	a := t.expr(arg)
 	tu := to.Underlying()
@@ -593,12 +998,21 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		}
 	}
 	if types.IsInterface(to) && !isErrorType(to) {
+		// pointers and fixed arrays box through wrappers so the dynamic
+		// type is distinguishable (see ifacehelpers.go)
+		if cvt := t.boxWrap(from, a); cvt != "" {
+			return t.vType(to) + "(" + cvt + ")"
+		}
 		return t.vType(to) + "(" + a + ")"
 	}
 	if isErrorType(to) {
 		return "IError(" + a + ")"
 	}
 	if p, ok := to.(*types.Pointer); ok {
+		if _, fromPtr := fu.(*types.Pointer); fromPtr {
+			// *A -> *B between types with the same layout
+			return "unsafe { " + t.vType(to) + "(voidptr(" + strings.ReplaceAll(a, "unsafe { nil }", "nil") + ")) }"
+		}
 		return "&" + t.vType(p.Elem()) + "(" + a + ")"
 	}
 	if _, ok := tu.(*types.Signature); ok {
@@ -610,7 +1024,7 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 	switch name {
 	case "len":
-		if _, ok := isPMap(t.typeOf(c.Args[0])); ok {
+		if _, ok := t.isPMap(t.typeOf(c.Args[0])); ok {
 			return t.expr(c.Args[0]) + ".len()"
 		}
 		return t.expr(c.Args[0]) + ".len"
@@ -620,8 +1034,13 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		st := t.typeOf(c).Underlying().(*types.Slice)
 		elem := t.vType(st.Elem())
 		// b is a plain array: V mis-checks variadic interface parameters
-		t.addHelper("append_"+elem, fmt.Sprintf("fn go2v_append_%s(a []%s, b []%s) []%s {\n\tmut r := unsafe { a }\n\tr << b\n\treturn r\n}\n", mangle(elem), elem, elem, elem))
+		tps := ""
+		if hasTypeParam(st.Elem()) {
+			tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+		}
+		t.addHelper("append_"+elem, fmt.Sprintf("fn go2v_append_%s%s(a []%s, b []%s) []%s {\n\tmut r := unsafe { a }\n\tr << b\n\treturn r\n}\n", mangle(elem), tps, elem, elem, elem))
 		fn := "go2v_append_" + mangle(elem)
+
 		base := t.expr(c.Args[0])
 		if len(c.Args) == 1 {
 			return base
@@ -631,7 +1050,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if b, ok := t.typeOf(c.Args[1]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
 				rest += ".bytes()"
 			}
-			return fn + "(" + base + ", " + rest + ")"
+			return t.namedSlice(c, fn+"("+base+", "+rest+")")
 		}
 		var as []string
 		for i, a := range c.Args[1:] {
@@ -641,7 +1060,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			}
 			as = append(as, v)
 		}
-		return fn + "(" + base + ", [" + strings.Join(as, ", ") + "])"
+		return t.namedSlice(c, fn+"("+base+", ["+strings.Join(as, ", ")+"])")
 	case "make":
 		ty := t.typeOf(c.Args[0])
 		switch u := ty.Underlying().(type) {
@@ -650,13 +1069,25 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) == 1 {
 				return vt + "{}"
 			}
-			s := vt + "{len: " + t.expr(c.Args[1])
+			base := vt
+			if _, named := ty.(*types.Named); named {
+				base = "[]" + t.vType(u.Elem()) // V miscompiles Named{len: n}
+			}
+			s := base + "{len: " + t.expr(c.Args[1])
 			if len(c.Args) > 2 {
 				s += ", cap: " + t.expr(c.Args[2])
 			}
+			if _, isPM := t.isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isErrorType(u.Elem())) {
+				if z := t.nilFor(u.Elem()); z != "unsafe { nil }" {
+					s += ", init: " + z // V zero-fills interfaces with garbage
+				}
+			}
+			if base != vt {
+				return vt + "(" + s + "})"
+			}
 			return s + "}"
 		case *types.Map:
-			if pm, ok := isPMap(ty); ok {
+			if pm, ok := t.isPMap(ty); ok {
 				return t.pmapNew(pm)
 			}
 			return t.vType(ty) + "{}"
@@ -671,6 +1102,9 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		switch ty.Underlying().(type) {
 		case *types.Struct:
 			return "&" + t.vType(ty) + "{}"
+		case *types.Slice, *types.Map, *types.Array:
+			t.imports["go2v"] = true
+			return "go2v.new_val[" + t.vType(ty) + "](" + t.zeroValue(ty) + ")"
 		}
 		return "&" + t.vType(ty) + "(" + t.zeroValue(ty) + ")"
 	case "delete":
@@ -679,7 +1113,11 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 	case "copy":
 		dt := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
 		elem := t.vType(dt.Elem())
-		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), elem, elem))
+		tps := ""
+		if hasTypeParam(dt.Elem()) {
+			tps = "[" + strings.Join(typeParamNames(dt.Elem()), ", ") + "]"
+		}
+		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), tps, elem, elem))
 		src := t.expr(c.Args[1])
 		if b, ok := t.typeOf(c.Args[1]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
 			src += ".bytes()"
@@ -731,7 +1169,16 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		if _, ok := at.Underlying().(*types.Map); ok { // V maps and PMap both have clear()
 			return t.expr(c.Args[0]) + ".clear()"
 		}
-		return "for i_ in 0 .. " + t.expr(c.Args[0]) + ".len { " + t.expr(c.Args[0]) + "[i_] = " + t.zeroValue(at.Underlying().(*types.Slice).Elem()) + " }"
+		x := t.expr(c.Args[0])
+		if _, isSl := ast.Unparen(c.Args[0]).(*ast.SliceExpr); isSl {
+			tmp := t.tmp("cl")
+			t.pre = append(t.pre, "mut "+tmp+" := "+x)
+			x = tmp
+		}
+		return "for i_ in 0 .. " + x + ".len { " + x + "[i_] = " + t.zeroValue(at.Underlying().(*types.Slice).Elem()) + " }"
+	case "complex":
+		t.warn(c, "complex numbers are not supported; using the real part")
+		return "f64(" + t.expr(c.Args[0]) + ")"
 	case "recover":
 		t.warn(c, "recover() is not supported; returns nil")
 		t.imports["go2v"] = true
@@ -764,6 +1211,11 @@ func (t *pkgT) compositeOf(cl *ast.CompositeLit, ty types.Type) string {
 	if _, named := ty.(*types.Named); named && strings.HasPrefix(s, "[") {
 		switch ty.Underlying().(type) {
 		case *types.Slice, *types.Array:
+			return t.vType(ty) + "(" + s + ")"
+		}
+	}
+	if _, named := ty.(*types.Named); named && strings.HasPrefix(s, "{") {
+		if _, isMap := ty.Underlying().(*types.Map); isMap {
 			return t.vType(ty) + "(" + s + ")"
 		}
 	}
@@ -805,6 +1257,17 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		if len(cl.Elts) == 0 {
 			return t.vType(ty) + "{}"
 		}
+		if t.loweredArray(u) && !hasKeys(cl) {
+			var parts []string
+			for i, el := range cl.Elts {
+				v := t.elemValue(el, u.Elem())
+				if i == 0 {
+					v = t.typedFirst(v, el, u.Elem())
+				}
+				parts = append(parts, v)
+			}
+			return "[]" + t.elemType(u.Elem()) + "{" + strings.Join(parts, ", ") + "}"
+		}
 		if hasKeys(cl) {
 			return t.keyedArray(cl, u.Elem(), ty, int(u.Len()))
 		}
@@ -821,7 +1284,7 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]!"
 	case *types.Map:
-		if pm, ok := isPMap(ty); ok {
+		if pm, ok := t.isPMap(ty); ok {
 			if len(cl.Elts) == 0 {
 				return t.pmapNew(pm)
 			}
@@ -909,7 +1372,20 @@ func (t *pkgT) keyedArray(cl *ast.CompositeLit, elem, ty types.Type, n int) stri
 }
 
 func (t *pkgT) fieldValue(e ast.Expr, ft types.Type) string {
-	return t.elemValue(e, ft)
+	v := t.elemValue(e, ft)
+	_, isPtr := ft.Underlying().(*types.Pointer)
+	if _, pm := t.isPMap(ft); pm {
+		isPtr = true
+	}
+	if isPtr {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+			if _, isVar := t.info.Uses[id].(*types.Var); isVar && !strings.Contains(v, "unsafe") {
+				// V rejects storing a pointer from an immutable variable
+				return "unsafe { " + v + " }"
+			}
+		}
+	}
+	return v
 }
 
 // elemValue renders an element of a composite literal, filling elided types.
@@ -931,6 +1407,9 @@ func (t *pkgT) elemValue(e ast.Expr, et types.Type) string {
 // typedFirst makes V infer the element type from the first element.
 func (t *pkgT) typedFirst(v string, e ast.Expr, et types.Type) string {
 	if types.IsInterface(et) {
+		if strings.HasPrefix(v, t.vType(et)+"(") {
+			return v // already an explicit constructor of et: don't double-wrap
+		}
 		return t.vType(et) + "(" + v + ")"
 	}
 	if tv := t.info.Types[e]; tv.Type != nil && !isUntyped(tv.Type) && types.Identical(tv.Type, et) {
@@ -946,6 +1425,9 @@ func (t *pkgT) typedFirst(v string, e ast.Expr, et types.Type) string {
 
 func (t *pkgT) typedFirstStr(v string, et types.Type) string {
 	if types.IsInterface(et) {
+		if strings.HasPrefix(v, t.vType(et)+"(") {
+			return v // already an explicit constructor of et: don't double-wrap
+		}
 		return t.vType(et) + "(" + v + ")"
 	}
 	vt := t.vType(et)
@@ -972,9 +1454,12 @@ func (t *pkgT) typedFirstStr(v string, et types.Type) string {
 func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	sig := t.info.Types[fl].Type.(*types.Signature)
 	saved, savedOut, savedInd := t.fn, t.out, t.ind
+	savedPre := t.pre
+	t.pre = nil
+	defer func() { t.pre = savedPre }()
 	caps := t.capturesOf(fl)
 	t.fn = &funcCtx{sig: sig, result: isResultSig(sig), parent: saved}
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = savedInd + 1
 	params, copies := t.paramList(sig, fl.Type.Params)
 	for _, c := range copies {
@@ -988,7 +1473,15 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 		}
 	}
 	t.emitDeferSetup(fl.Body)
+	savedRedo := t.redoVLabel // labels do not reach into other function bodies
+	t.redoVLabel = ""
+	t.redoWrapped = false
 	t.stmtList(fl.Body.List)
+	t.redoVLabel = savedRedo
+	if t.redoWrapped {
+		t.p("panic('go2v: unreachable')")
+		t.redoWrapped = false
+	}
 	if len(t.fn.named) > 0 && !terminates(fl.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
 	}
@@ -1039,5 +1532,95 @@ func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
 	if !ok || f.Pkg() == nil || !t.isShim(f.Pkg().Path()) {
 		return false
 	}
+	if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {
+		// methods key on their receiver type (interface or named)
+		rt := derefType(sig.Recv().Type())
+		if named, ok := rt.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == f.Pkg().Path() {
+			return stdMutCalls[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+f.Name()]
+		}
+	}
 	return stdMutCalls[f.Pkg().Path()+"."+f.Name()]
+}
+
+// addressable reports whether e can be passed to a V mut parameter as is.
+func (t *pkgT) addressable(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.Ident:
+		_, isVar := t.info.Uses[x].(*types.Var)
+		return isVar
+	case *ast.SelectorExpr:
+		if _, isPkg := t.info.Uses[identOf(x.X)].(*types.PkgName); isPkg {
+			return true
+		}
+		return t.addressable(ast.Unparen(x.X)) || t.isPtrExpr(x.X)
+	case *ast.IndexExpr:
+		if _, isMap := t.typeOf(ast.Unparen(x.X)).Underlying().(*types.Map); isMap {
+			return false // Go: a map index is never addressable; go2v reads maps through PMap.get, a call result
+		}
+		return t.addressable(ast.Unparen(x.X)) || t.isPtrExpr(x.X)
+	case *ast.StarExpr:
+		return true
+	}
+	return false
+}
+
+// isPtrExpr reports whether e has pointer type that is not a call result
+// (fields reached through it are addressable in V).
+func (t *pkgT) isPtrExpr(e ast.Expr) bool {
+	if _, isCall := ast.Unparen(e).(*ast.CallExpr); isCall {
+		return false
+	}
+	_, ok := t.typeOf(e).(*types.Pointer)
+	return ok
+}
+
+func identOf(e ast.Expr) *ast.Ident {
+	id, _ := e.(*ast.Ident)
+	return id
+}
+
+// hasTypeParam reports whether tt mentions a type parameter.
+func hasTypeParam(tt types.Type) bool {
+	return len(typeParamNames(tt)) > 0
+}
+
+// typeParamNames lists the V names of type parameters in tt.
+func typeParamNames(tt types.Type) []string {
+	var out []string
+	seen := map[string]bool{}
+	var walk func(types.Type)
+	walk = func(tt types.Type) {
+		switch x := tt.(type) {
+		case *types.TypeParam:
+			if n := tpName(x); !seen[n] {
+				seen[n] = true
+				out = append(out, n)
+			}
+		case *types.Slice:
+			walk(x.Elem())
+		case *types.Pointer:
+			walk(x.Elem())
+		case *types.Array:
+			walk(x.Elem())
+		case *types.Map:
+			walk(x.Key())
+			walk(x.Elem())
+		case *types.Named:
+			if ta := x.TypeArgs(); ta != nil {
+				for i := 0; i < ta.Len(); i++ {
+					walk(ta.At(i))
+				}
+			}
+		}
+	}
+	walk(tt)
+	return out
+}
+
+// namedSlice converts an append result back to the call's named slice type.
+func (t *pkgT) namedSlice(c *ast.CallExpr, v string) string {
+	if named, ok := t.typeOf(c).(*types.Named); ok {
+		return t.vType(named) + "(" + v + ")"
+	}
+	return v
 }

@@ -28,7 +28,12 @@ pub fn binary_search[E](x []E, target E) (int, bool) {
 }
 
 pub fn contains[E](s []E, v E) bool {
-	return v in s
+	for x in s {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }
 
 pub fn index[E](s []E, v E) int {
@@ -131,4 +136,25 @@ pub fn insert[E](s []E, i int, v ...E) []E {
 	out << v
 	out << s[i..]
 	return out
+}
+
+pub fn equal_func[E, F](a []E, b []F, eq fn (E, F) bool) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i, x in a {
+		if !eq(x, b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+pub fn is_sorted_func[E](s []E, cmp fn (E, E) int) bool {
+	for i := s.len - 1; i > 0; i-- {
+		if cmp(s[i], s[i - 1]) < 0 {
+			return false
+		}
+	}
+	return true
 }

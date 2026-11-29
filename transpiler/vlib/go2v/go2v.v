@@ -1,6 +1,9 @@
 // Runtime support shared by all go2v-generated modules.
 module go2v
 
+import math
+import strings
+
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
 
@@ -17,13 +20,35 @@ pub fn ikey[T](x T) voidptr {
 	return unsafe { *p }
 }
 
+// mkey is the PMap key of x: field values for structs, identity otherwise.
+pub fn mkey[T](x T) string {
+	$if T is $struct {
+		mut s := ''
+		$for f in T.fields {
+			fv := x.$(f.name)
+			s += '${fv}' + '\x1f'
+		}
+		return s
+	} $else $if T is string {
+		return x
+	} $else $if T is $int {
+		return '${x}'
+	} $else $if T is $float {
+		return '${x}'
+	} $else $if T is bool {
+		return '${x}'
+	} $else {
+		return u64(ikey(x)).str()
+	}
+}
+
 // PMap is a Go map whose keys are pointers or interfaces, which V maps
 // cannot hold. It is used by reference (&PMap) like a Go map.
 @[heap]
 pub struct PMap[K, V] {
 pub mut:
-	keys map[voidptr]K
-	vals map[voidptr]V
+	keys map[string]K
+	vals map[string]V
 }
 
 pub fn new_pmap[K, V]() &PMap[K, V] {
@@ -31,33 +56,61 @@ pub fn new_pmap[K, V]() &PMap[K, V] {
 }
 
 pub fn (m &PMap[K, V]) get(k K, zero V) V {
-	return m.vals[ikey(k)] or { zero }
+	if isnil(m) {
+		return zero
+	}
+	p := mkey(k)
+	if p in m.vals {
+		return m.vals[p]
+	}
+	return zero
 }
 
 pub fn (m &PMap[K, V]) lookup(k K, zero V) (V, bool) {
-	if v := m.vals[ikey(k)] {
+	if isnil(m) {
+		return zero, false
+	}
+	p := mkey(k)
+	if v := m.vals[p] {
 		return v, true
 	}
 	return zero, false
 }
 
 pub fn (mut m PMap[K, V]) set(k K, v V) {
-	p := ikey(k)
+	p := mkey(k)
 	m.keys[p] = k
 	m.vals[p] = v
 }
 
 pub fn (mut m PMap[K, V]) delete(k K) {
-	p := ikey(k)
+	if isnil(m) {
+		return
+	}
+	p := mkey(k)
 	m.keys.delete(p)
 	m.vals.delete(p)
 }
 
 pub fn (m &PMap[K, V]) len() int {
+	if isnil(m) {
+		return 0
+	}
 	return m.vals.len
 }
 
+// rvals returns the values map for ranging (empty for a nil map).
+pub fn (m &PMap[K, V]) rvals() map[string]V {
+	if isnil(m) {
+		return map[string]V{}
+	}
+	return m.vals
+}
+
 pub fn (mut m PMap[K, V]) clear() {
+	if isnil(m) {
+		return
+	}
 	m.keys.clear()
 	m.vals.clear()
 }
@@ -65,7 +118,14 @@ pub fn (mut m PMap[K, V]) clear() {
 pub fn pmap_of[K, V](keys []K, vals []V) &PMap[K, V] {
 	mut m := &PMap[K, V]{}
 	for i, k in keys {
-		m.set(k, vals[i])
+		// inline set: V 0.5.2 miscompiles the generic method call
+		// m.set(k, vals[i]) when pmap_of has several instantiations in one
+		// program (the key reaches set as (voidptr)&k).
+		p := mkey(k)
+		unsafe {
+			m.keys[p] = k
+			m.vals[p] = vals[i]
+		}
 	}
 	return m
 }
@@ -84,7 +144,9 @@ pub fn unbox[T](x Any) T {
 	if x.type_idx() != typeof[T]().idx {
 		panic('interface conversion: interface {} is ${x.type_name()}, not ${typeof[T]().name}')
 	}
-	return unsafe { *(&T(ikey(x))) }
+	p := ikey(x)
+	r := unsafe { &T(p) }
+	return *r
 }
 
 // unref returns the pointer of dynamic type &T held by x.
@@ -107,7 +169,6 @@ pub fn unref2[I, T](x I) &T {
 	return unsafe { &T(ikey(x)) }
 }
 
-
 // is_error reports whether x holds a V builtin error value.
 pub fn is_error(x Any) bool {
 	return x is IError
@@ -119,4 +180,1573 @@ pub fn to_error(x Any) IError {
 		return x
 	}
 	return IError(none)
+}
+
+// StrReader mirrors strings.Reader (byte and rune reading).
+@[heap]
+pub struct StrReader {
+	s string
+mut:
+	i    int
+	prev int = -1
+}
+
+pub fn new_str_reader(s string) &StrReader {
+	return &StrReader{
+		s: s
+	}
+}
+
+// read mirrors strings.Reader.Read for the go_io.Reader shim interface.
+pub fn (mut r StrReader) read(mut p []u8) !int {
+	if r.i >= r.s.len {
+		return error('EOF')
+	}
+	if p.len == 0 {
+		return 0
+	}
+	mut n := 0
+	for n < p.len && r.i < r.s.len {
+		p[n] = r.s[r.i]
+		r.i++
+		n++
+	}
+	return n
+}
+
+pub fn (mut r StrReader) read_byte() !u8 {
+	r.prev = -1
+	if r.i >= r.s.len {
+		return error('EOF')
+	}
+	b := r.s[r.i]
+	r.i++
+	return b
+}
+
+pub fn (mut r StrReader) unread_byte() ! {
+	if r.i <= 0 {
+		return error('strings.Reader.UnreadByte: at beginning of string')
+	}
+	r.prev = -1
+	r.i--
+}
+
+pub fn (mut r StrReader) read_rune() !(rune, int) {
+	if r.i >= r.s.len {
+		r.prev = -1
+		return error('EOF')
+	}
+	r.prev = r.i
+	c := r.s[r.i]
+	if c < 0x80 {
+		r.i++
+		return rune(c), 1
+	}
+	n := utf8_char_len(c)
+	if n <= 1 || r.i + n > r.s.len {
+		r.i++
+		return rune(0xFFFD), 1
+	}
+	ch := r.s[r.i..r.i + n].runes()[0]
+	r.i += n
+	return ch, n
+}
+
+pub fn (mut r StrReader) unread_rune() ! {
+	if r.prev < 0 {
+		return error('strings.Reader.UnreadRune: previous operation was not ReadRune')
+	}
+	r.i = r.prev
+	r.prev = -1
+}
+
+pub fn (r &StrReader) len() int {
+	return r.s.len - r.i
+}
+
+// append_int mirrors strconv.AppendInt.
+pub fn append_int(dst []u8, i i64, base int) []u8 {
+	mut out := dst.clone()
+	s := if base == 10 { i.str() } else { format_int_base(i, base) }
+	out << s.bytes()
+	return out
+}
+
+fn format_int_base(i i64, base int) string {
+	if i == 0 {
+		return '0'
+	}
+	digits := '0123456789abcdefghijklmnopqrstuvwxyz'
+	mut neg := i < 0
+	mut u := if neg { u64(-i) } else { u64(i) }
+	mut b := []u8{}
+	for u > 0 {
+		b << digits[int(u % u64(base))]
+		u /= u64(base)
+	}
+	if neg {
+		b << `-`
+	}
+	b.reverse_in_place()
+	return b.bytestr()
+}
+
+// unquote_char mirrors strconv.UnquoteChar.
+pub fn unquote_char(s string, quote u8) !(rune, bool, string) {
+	if s.len == 0 {
+		return error('invalid syntax')
+	}
+	c := s[0]
+	if c == quote && (quote == `'` || quote == `"`) {
+		return error('invalid syntax')
+	}
+	if c >= 0x80 {
+		r := s.runes()[0]
+		n := utf8_char_len(c)
+		return r, true, s[n..]
+	}
+	if c != `\\` {
+		return rune(c), false, s[1..]
+	}
+	if s.len <= 1 {
+		return error('invalid syntax')
+	}
+	e := s[1]
+	mut rest := s[2..]
+	match e {
+		`a` {
+			return rune(7), false, rest
+		}
+		`b` {
+			return rune(8), false, rest
+		}
+		`f` {
+			return rune(12), false, rest
+		}
+		`n` {
+			return rune(10), false, rest
+		}
+		`r` {
+			return rune(13), false, rest
+		}
+		`t` {
+			return rune(9), false, rest
+		}
+		`v` {
+			return rune(11), false, rest
+		}
+		`x`, `u`, `U` {
+			n := if e == `x` {
+				2
+			} else if e == `u` {
+				4
+			} else {
+				8
+			}
+			if rest.len < n {
+				return error('invalid syntax')
+			}
+			mut v := u32(0)
+			for j in 0 .. n {
+				d := hex_val(rest[j]) or { return error('invalid syntax') }
+				v = v * 16 + d
+			}
+			rest = rest[n..]
+			if e == `x` {
+				return rune(v), false, rest
+			}
+			if v > 0x10FFFF {
+				return error('invalid syntax')
+			}
+			return rune(v), true, rest
+		}
+		`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7` {
+			mut v := u32(e - `0`)
+			if rest.len < 2 {
+				return error('invalid syntax')
+			}
+			for j in 0 .. 2 {
+				d := u32(rest[j]) - u32(`0`)
+				if d > 7 {
+					return error('invalid syntax')
+				}
+				v = v * 8 + d
+			}
+			if v > 255 {
+				return error('invalid syntax')
+			}
+			return rune(v), false, rest[2..]
+		}
+		`\\` {
+			return rune(`\\`), false, rest
+		}
+		`'`, `"` {
+			if e != quote {
+				return error('invalid syntax')
+			}
+			return rune(e), false, rest
+		}
+		else {
+			return error('invalid syntax')
+		}
+	}
+}
+
+fn hex_val(c u8) ?u32 {
+	if c >= `0` && c <= `9` {
+		return u32(c - `0`)
+	}
+	if c >= `a` && c <= `f` {
+		return u32(c - `a` + 10)
+	}
+	if c >= `A` && c <= `F` {
+		return u32(c - `A` + 10)
+	}
+	return none
+}
+
+// new_val heap-allocates a copy of v (Go's new(T) for non-struct T).
+pub fn new_val[T](v T) &T {
+	unsafe {
+		p := &T(voidptr(malloc(sizeof(T))))
+		*p = v
+		return p
+	}
+}
+
+// ---- dynamic format strings ----
+
+// DynFormatter is implemented by structs that the translator generates for
+// composite (slice/map/struct) and Stringer/error values passed through the
+// run-time format path. It lets fmt_arg render any verb exactly like the
+// static per-type helpers do.
+pub interface DynFormatter {
+	go2v_dyn_fmt(verb u8, plus bool, prec int) string
+	go2v_dyn_type() string
+}
+
+// sprintf is a run-time fmt.Sprintf for format strings that are not known
+// at translation time.
+pub fn sprintf(format string, args []Any) string {
+	mut b := []u8{}
+	mut ai := 0
+	mut i := 0
+	for i < format.len {
+		c := format[i]
+		if c != `%` {
+			b << c
+			i++
+			continue
+		}
+		i++
+		if i >= format.len {
+			b << '%!(NOVERB)'.bytes()
+			break
+		}
+		mut minus := false
+		mut zero := false
+		mut plus := false
+		for i < format.len && format[i] in [`-`, `0`, `+`, `#`, ` `] {
+			match format[i] {
+				`-` { minus = true }
+				`0` { zero = true }
+				`+` { plus = true }
+				else {}
+			}
+
+			i++
+		}
+		mut width := 0
+		for i < format.len && format[i] >= `0` && format[i] <= `9` {
+			width = width * 10 + int(format[i] - `0`)
+			i++
+		}
+		mut prec := -1
+		if i < format.len && format[i] == `.` {
+			i++
+			prec = 0
+			for i < format.len && format[i] >= `0` && format[i] <= `9` {
+				prec = prec * 10 + int(format[i] - `0`)
+				i++
+			}
+		}
+		if i >= format.len {
+			b << '%!(NOVERB)'.bytes()
+			break
+		}
+		verb := format[i]
+		i++
+		if verb == `%` {
+			b << `%`
+			continue
+		}
+		if ai >= args.len {
+			b << '%!'.bytes()
+			b << verb
+			b << '(MISSING)'.bytes()
+			continue
+		}
+		s := fmt_arg(args[ai], verb, plus, prec, width, minus, zero)
+		ai++
+		b << s.bytes()
+	}
+	if ai < args.len {
+		b << '%!(EXTRA '.bytes()
+		for j in ai .. args.len {
+			if j > ai {
+				b << ', '.bytes()
+			}
+			b << (fmt_arg_type(args[j]) + '=' + fmt_arg(args[j], `v`, false, -1, 0, false, false)).bytes()
+		}
+		b << `)`
+	}
+	return b.bytestr()
+}
+
+// fmt_arg renders one Any operand like Go's fmt for the given verb. Width
+// and flags are applied here so bad-verb markers can pad inside the
+// %!verb(...) parentheses exactly like Go.
+fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
+	if a.type_idx() == typeof[Nil]().idx {
+		if verb == `v` || verb == `T` {
+			return fmt_pad('<nil>', width, minus, false)
+		}
+		return fmt_pad('%!' + verb.ascii_str() + '(<nil>)', width, minus, false)
+	}
+	if verb == `T` {
+		return fmt_pad(fmt_arg_type(a), width, minus, false)
+	}
+	if a is DynFormatter {
+		return fmt_pad((a as DynFormatter).go2v_dyn_fmt(verb, plus, prec), width, minus, false)
+	}
+	if is_error(a) {
+		return fmt_err_arg(to_error(a).msg(), verb, plus, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[string]().idx {
+		return fmt_string_arg(unbox2[Any, string](a), verb, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[bool]().idx {
+		return fmt_bool_arg(unbox2[Any, bool](a), verb, width, minus, zero)
+	}
+	if a.type_idx() == typeof[f64]().idx {
+		return fmt_float_arg(unbox2[Any, f64](a), 'float64', verb, plus, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[f32]().idx {
+		return fmt_float_arg(f64(unbox2[Any, f32](a)), 'float32', verb, plus, prec, width, minus,
+			zero)
+	}
+	if a.type_idx() == typeof[u64]().idx {
+		return fmt_uint_arg(unbox2[Any, u64](a), 'uint64', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[int]().idx {
+		return fmt_int_arg(i64(unbox2[Any, int](a)), 'int', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[i64]().idx {
+		return fmt_int_arg(unbox2[Any, i64](a), 'int64', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[i8]().idx {
+		return fmt_int_arg(i64(unbox2[Any, i8](a)), 'int8', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[i16]().idx {
+		return fmt_int_arg(i64(unbox2[Any, i16](a)), 'int16', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[rune]().idx {
+		return fmt_int_arg(i64(unbox2[Any, rune](a)), 'int32', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u8]().idx {
+		return fmt_uint_arg(u64(unbox2[Any, u8](a)), 'uint8', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u16]().idx {
+		return fmt_uint_arg(u64(unbox2[Any, u16](a)), 'uint16', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u32]().idx {
+		return fmt_uint_arg(u64(unbox2[Any, u32](a)), 'uint32', verb, plus, width, minus, zero)
+	}
+	return '%!' + verb.ascii_str() + '(?)'
+}
+
+// fmt_arg_type names an Any operand's dynamic Go type for %!(EXTRA ...).
+fn fmt_arg_type(a Any) string {
+	if a.type_idx() == typeof[Nil]().idx {
+		return '<nil>'
+	}
+	if a is DynFormatter {
+		return (a as DynFormatter).go2v_dyn_type()
+	}
+	if is_error(a) {
+		return '?'
+	}
+	if a.type_idx() == typeof[string]().idx {
+		return 'string'
+	}
+	if a.type_idx() == typeof[bool]().idx {
+		return 'bool'
+	}
+	if a.type_idx() == typeof[f64]().idx {
+		return 'float64'
+	}
+	if a.type_idx() == typeof[f32]().idx {
+		return 'float32'
+	}
+	if a.type_idx() == typeof[int]().idx {
+		return 'int'
+	}
+	if a.type_idx() == typeof[i8]().idx {
+		return 'int8'
+	}
+	if a.type_idx() == typeof[i16]().idx {
+		return 'int16'
+	}
+	if a.type_idx() == typeof[i64]().idx {
+		return 'int64'
+	}
+	if a.type_idx() == typeof[rune]().idx {
+		return 'int32'
+	}
+	if a.type_idx() == typeof[u8]().idx {
+		return 'uint8'
+	}
+	if a.type_idx() == typeof[u16]().idx {
+		return 'uint16'
+	}
+	if a.type_idx() == typeof[u32]().idx {
+		return 'uint32'
+	}
+	if a.type_idx() == typeof[u64]().idx {
+		return 'uint64'
+	}
+	return '?'
+}
+
+fn fmt_pad(s string, width int, minus bool, zero bool) string {
+	n := s.runes().len
+	if n >= width {
+		return s
+	}
+	ch := if zero { '0' } else { ' ' }
+	if minus {
+		return s + ch.repeat(width - n)
+	}
+	return ch.repeat(width - n) + s
+}
+
+// dyn_trunc truncates to n runes (rune-safe, like Go's precision on strings).
+pub fn dyn_trunc(s string, n int) string {
+	r := s.runes()
+	if r.len <= n {
+		return s
+	}
+	return r[..n].string()
+}
+
+fn fmt_bad(verb u8, tname string, inner string) string {
+	return '%!' + verb.ascii_str() + '(' + tname + '=' + inner + ')'
+}
+
+// fmt_itoa_base renders v in the given base (2/8/16), upper for hex digits.
+fn fmt_itoa_base(v u64, base u64, upper bool) string {
+	if v == 0 {
+		return '0'
+	}
+	mut x := v
+	mut rev := []u8{}
+	for x > 0 {
+		d := x % base
+		if d < 10 {
+			rev << u8(u8(`0`) + u8(d))
+		} else if upper {
+			rev << u8(u8(`A`) + u8(d - 10))
+		} else {
+			rev << u8(u8(`a`) + u8(d - 10))
+		}
+		x /= base
+	}
+	mut b := []u8{}
+	for i := rev.len - 1; i >= 0; i-- {
+		b << rev[i]
+	}
+	return b.bytestr()
+}
+
+// fmt_int_arg formats a signed integer the way Go's fmt does, including
+// %!verb markers for verbs that do not apply.
+fn fmt_int_arg(v i64, tname string, verb u8, plus bool, width int, minus bool, zero bool) string {
+	mut s := ''
+	mut padded := false
+	if verb == `v` || verb == `d` {
+		s = v.str()
+		if plus && verb == `d` && v >= 0 {
+			s = '+' + s
+		}
+		if zero && !minus && width > s.len {
+			mut sign := ''
+			if s.starts_with('-') || s.starts_with('+') {
+				sign = s[..1]
+				s = s[1..]
+			}
+			s = sign + '0'.repeat(width - s.len - sign.len) + s
+			padded = true
+		}
+	} else if verb == `c` {
+		s = rune(v).str()
+	} else if verb == `q` {
+		s = fmt_quote_rune(rune(v))
+	} else if verb == `x` || verb == `X` || verb == `o` || verb == `b` {
+		base := match verb {
+			`o` { u64(8) }
+			`b` { u64(2) }
+			else { u64(16) }
+		}
+
+		s = fmt_itoa_base(u64(v), base, verb == `X`)
+		if zero && !minus && width > s.len {
+			mut neg := ''
+			if v < 0 {
+				neg = '-'
+				s = s[1..]
+			}
+			s = neg + '0'.repeat(width - s.len - neg.len) + s
+			padded = true
+		}
+	} else if verb == `U` {
+		mut h := fmt_itoa_base(u64(v), 16, true)
+		if h.len < 4 {
+			h = '0'.repeat(4 - h.len) + h
+		}
+		s = 'U+' + h
+	} else {
+		inner := fmt_pad(fmt_int_arg(v, tname, `v`, plus, 0, false, false), width, minus, zero)
+		return fmt_bad(verb, tname, inner)
+	}
+	if padded {
+		return s
+	}
+	return fmt_pad(s, width, minus, zero)
+}
+
+// fmt_uint_arg is fmt_int_arg for unsigned values (no negative handling).
+fn fmt_uint_arg(v u64, tname string, verb u8, plus bool, width int, minus bool, zero bool) string {
+	mut s := ''
+	mut padded := false
+	if verb == `v` || verb == `d` {
+		s = v.str()
+		if plus && verb == `d` {
+			s = '+' + s
+		}
+		if zero && !minus && width > s.len {
+			mut sign := ''
+			if s.starts_with('+') {
+				sign = s[..1]
+				s = s[1..]
+			}
+			s = sign + '0'.repeat(width - s.len - sign.len) + s
+			padded = true
+		}
+	} else if verb == `c` {
+		s = rune(v).str()
+	} else if verb == `q` {
+		s = fmt_quote_rune(rune(v))
+	} else if verb == `x` || verb == `X` || verb == `o` || verb == `b` {
+		base := match verb {
+			`o` { u64(8) }
+			`b` { u64(2) }
+			else { u64(16) }
+		}
+
+		s = fmt_itoa_base(v, base, verb == `X`)
+		if zero && !minus && width > s.len {
+			s = '0'.repeat(width - s.len) + s
+			padded = true
+		}
+	} else if verb == `U` {
+		mut h := fmt_itoa_base(v, 16, true)
+		if h.len < 4 {
+			h = '0'.repeat(4 - h.len) + h
+		}
+		s = 'U+' + h
+	} else {
+		inner := fmt_pad(fmt_uint_arg(v, tname, `v`, plus, 0, false, false), width, minus, zero)
+		return fmt_bad(verb, tname, inner)
+	}
+	if padded {
+		return s
+	}
+	return fmt_pad(s, width, minus, zero)
+}
+
+fn fmt_string_arg(s string, verb u8, prec int, width int, minus bool, zero bool) string {
+	mut r := s
+	if verb == `s` || verb == `v` {
+		if prec >= 0 {
+			r = dyn_trunc(r, prec)
+		}
+	} else if verb == `q` {
+		if prec >= 0 {
+			r = dyn_trunc(r, prec)
+		}
+		return fmt_pad(fmt_quote(r), width, minus, zero)
+	} else if verb == `x` || verb == `X` {
+		if prec >= 0 && prec < r.len {
+			r = r[..prec]
+		}
+		r = r.bytes().hex()
+		if verb == `X` {
+			r = r.to_upper()
+		}
+		return fmt_pad(r, width, minus, zero)
+	} else {
+		mut inner := s
+		if prec >= 0 {
+			inner = dyn_trunc(inner, prec)
+		}
+		return fmt_bad(verb, 'string', fmt_pad(inner, width, minus, zero))
+	}
+	return fmt_pad(r, width, minus, zero)
+}
+
+fn fmt_bool_arg(v bool, verb u8, width int, minus bool, zero bool) string {
+	if verb == `t` || verb == `v` {
+		return fmt_pad(v.str(), width, minus, false)
+	}
+	return fmt_bad(verb, 'bool', fmt_pad(v.str(), width, minus, zero))
+}
+
+// ---- exact decimal float rounding (Go strconv semantics) ----
+// value = m * 2^e2 is expanded into a little-endian decimal digit array by
+// multiplying with 2 or 5 per binary exponent step, then rounded half-even
+// on the exact value — identical to the static per-type helpers' output.
+
+fn fmtdec_from_u64(m u64) []u8 {
+	mut d := []u8{}
+	mut x := m
+	if x == 0 {
+		d << 0
+		return d
+	}
+	for x > 0 {
+		d << u8(x % 10)
+		x /= 10
+	}
+	return d
+}
+
+fn fmtdec_mul(dec []u8, m u32) []u8 {
+	mut out := dec.clone()
+	mut carry := u32(0)
+	for i := 0; i < out.len; i++ {
+		x := u32(out[i]) * m + carry
+		out[i] = u8(x % 10)
+		carry = x / 10
+	}
+	for carry > 0 {
+		out << u8(carry % 10)
+		carry /= 10
+	}
+	return out
+}
+
+fn fmtdec_str(dec []u8) string {
+	mut b := []u8{}
+	for i := dec.len - 1; i >= 0; i-- {
+		b << u8(dec[i] + 48)
+	}
+	if b.len == 0 {
+		b << 48
+	}
+	return b.bytestr()
+}
+
+// rounds m*2^e2 to prec significant digits (half-even ties on the exact
+// value), strips trailing zeros, returns digits + decimal exponent of the
+// leading digit.
+fn fmtdec_g_round(m u64, e2 int, prec int) ([]u8, int) {
+	mut dec := fmtdec_from_u64(m)
+	if e2 >= 0 {
+		for _ in 0 .. e2 {
+			dec = fmtdec_mul(dec, 2)
+		}
+	} else {
+		for _ in 0 .. -e2 {
+			dec = fmtdec_mul(dec, 5)
+		}
+	}
+	k := if e2 < 0 { -e2 } else { 0 }
+	mut h := dec.len - 1
+	for h > 0 && dec[h] == 0 {
+		h -= 1
+	}
+	mut xpos := int(h) + 1 - k
+	n := if prec < 1 { 1 } else { prec }
+	d := int(h) - n
+	if d < 0 {
+		return dec, xpos
+	}
+	mut up := false
+	if dec[d] > 5 {
+		up = true
+	} else if dec[d] == 5 {
+		mut rest := false
+		for i := 0; i < d; i++ {
+			if dec[i] != 0 {
+				rest = true
+				break
+			}
+		}
+		if rest {
+			up = true
+		} else {
+			last := if d + 1 <= h { dec[d + 1] } else { 0 }
+			up = last % 2 == 1
+		}
+	}
+	mut i := d + 1
+	if i > h {
+		i = h
+	}
+	mut carry := 0
+	if up {
+		carry = 1
+		for j := i; j <= h; j++ {
+			x := int(dec[j]) + carry
+			if x == 10 {
+				dec[j] = 0
+				carry = 1
+			} else {
+				dec[j] = u8(x)
+				carry = 0
+			}
+		}
+		if carry > 0 {
+			dec << 1
+			h += 1
+			xpos += 1
+		}
+	}
+	mut kept := []u8{}
+	for j := i; j <= h; j++ {
+		kept << dec[j]
+	}
+	mut lo := 0
+	for lo < kept.len - 1 && kept[lo] == 0 {
+		lo += 1
+	}
+	kept = kept[lo..]
+	return kept, xpos
+}
+
+// rounds m*2^e2 at exactly prec decimals (half-even), returns digits and
+// the decimal point offset k (value = digits * 10^-k).
+fn fmtdec_f_round(m u64, e2 int, prec int) ([]u8, int) {
+	mut dec := fmtdec_from_u64(m)
+	if e2 >= 0 {
+		for _ in 0 .. e2 {
+			dec = fmtdec_mul(dec, 2)
+		}
+	} else {
+		for _ in 0 .. -e2 {
+			dec = fmtdec_mul(dec, 5)
+		}
+	}
+	mut k := if e2 < 0 { -e2 } else { 0 }
+	r := k - prec - 1
+	if r + 1 >= dec.len {
+		for dec.len <= r + 1 {
+			dec << 0
+		}
+	}
+	if r >= 0 {
+		mut up := false
+		if dec[r] > 5 {
+			up = true
+		} else if dec[r] == 5 {
+			mut rest := false
+			for i := 0; i < r; i++ {
+				if dec[i] != 0 {
+					rest = true
+					break
+				}
+			}
+			if rest {
+				up = true
+			} else {
+				last := if r + 1 < dec.len { dec[r + 1] } else { 0 }
+				up = last % 2 == 1
+			}
+		}
+		if up {
+			mut i := r + 1
+			mut carry := 1
+			for i < dec.len && carry > 0 {
+				x := int(dec[i]) + carry
+				if x == 10 {
+					dec[i] = 0
+					carry = 1
+				} else {
+					dec[i] = u8(x)
+					carry = 0
+				}
+				i += 1
+			}
+			if carry > 0 {
+				dec << 1
+			}
+		}
+	}
+	return dec, k
+}
+
+fn fmtdec_f_render(dec []u8, k int, prec int) string {
+	mut s := ''
+	if dec.len > k {
+		s = fmtdec_str(dec[k..])
+	} else {
+		s = '0'
+	}
+	if prec > 0 {
+		mut frac := []u8{}
+		for i := 0; i < prec; i++ {
+			idx := k - 1 - i
+			if idx >= 0 && idx < dec.len {
+				frac << u8(int(dec[idx]) + 48)
+			} else {
+				frac << 48
+			}
+		}
+		s += '.' + frac.bytestr()
+	}
+	return s
+}
+
+fn fmtdec_g_render(kept []u8, xpos int, prec int, upper bool) string {
+	n := if prec < 1 { 1 } else { prec }
+	mut s := ''
+	if xpos - 1 < -4 || xpos - 1 >= n {
+		s = u8(kept[kept.len - 1] + 48).ascii_str()
+		if kept.len > 1 {
+			s += '.' + fmtdec_str(kept[..kept.len - 1])
+		}
+		e := xpos - 1
+		se := if e < 0 { '-' } else { '+' }
+		ae := if e < 0 { -e } else { e }
+		mut es := ae.str()
+		if ae < 10 {
+			es = '0' + es
+		}
+		s += if upper { 'E' } else { 'e' }
+		s += se + es
+	} else if xpos <= 0 {
+		s = '0.' + '0'.repeat(-xpos) + fmtdec_str(kept)
+	} else {
+		// kept is little-endian; the integer part is the last xpos digits
+		ni := kept.len - xpos
+		if ni <= 0 {
+			s = fmtdec_str(kept) + '0'.repeat(-ni)
+		} else if ni >= kept.len {
+			s = fmtdec_str(kept) + '0'.repeat(ni - kept.len)
+		} else {
+			s = fmtdec_str(kept[ni..]) + '.' + fmtdec_str(kept[..ni])
+		}
+	}
+	return s
+}
+
+fn fmtdec_e_render(kept []u8, xpos int, prec int, upper bool) string {
+	mut s := u8(kept[kept.len - 1] + 48).ascii_str()
+	if prec > 0 {
+		mut frac := []u8{}
+		for i := 0; i < prec; i++ {
+			idx := kept.len - 2 - i
+			if idx >= 0 {
+				frac << u8(int(kept[idx]) + 48)
+			} else {
+				frac << 48
+			}
+		}
+		s += '.' + frac.bytestr()
+	}
+	e := xpos - 1
+	se := if e < 0 { '-' } else { '+' }
+	ae := if e < 0 { -e } else { e }
+	mut es := ae.str()
+	if ae < 10 {
+		es = '0' + es
+	}
+	s += if upper { 'E' } else { 'e' }
+	s += se + es
+	return s
+}
+
+fn fmtdec_bits64(f f64) u64 {
+	return unsafe { *(&u64(voidptr(&f))) }
+}
+
+fn fmtdec_bits32(f f32) u32 {
+	return unsafe { *(&u32(voidptr(&f))) }
+}
+
+// fmt_g_prec64 is Go's %.Ng for float64 (significant digits, half-even on
+// the exact value, trailing zeros stripped, %e/%f style switch).
+pub fn fmt_g_prec64(f f64, prec int) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0'
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -1074
+	} else {
+		m = mant | u64(0x10000000000000)
+		e2 = int(exp) - 1023 - 52
+	}
+	kept, xpos := fmtdec_g_round(m, e2, prec)
+	return neg + fmtdec_g_render(kept, xpos, prec, false)
+}
+
+pub fn fmt_g_prec32(f f32, prec int) string {
+	bits := u64(fmtdec_bits32(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0'
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -149
+	} else {
+		m = mant | u64(0x800000)
+		e2 = int(exp) - 127 - 23
+	}
+	kept, xpos := fmtdec_g_round(m, e2, prec)
+	return neg + fmtdec_g_render(kept, xpos, prec, false)
+}
+
+// fmt_f_prec64 is Go's %f for float64 (fixed decimals, half-even).
+pub fn fmt_f_prec64(f f64, prec int) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0.' + '0'.repeat(prec)
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -1074
+	} else {
+		m = mant | u64(0x10000000000000)
+		e2 = int(exp) - 1023 - 52
+	}
+	dec, k := fmtdec_f_round(m, e2, prec)
+	s := fmtdec_f_render(dec, k, prec)
+	return neg + s
+}
+
+pub fn fmt_f_prec32(f f32, prec int) string {
+	return fmt_f_prec64(f64(f), prec)
+}
+
+// fmt_e_prec64 is Go's %e for float64 (prec fraction digits, half-even).
+pub fn fmt_e_prec64(f f64, prec int, upper bool) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		mut z := neg + '0'
+		if prec > 0 {
+			z += '.' + '0'.repeat(prec)
+		}
+		ec := if upper { 'E' } else { 'e' }
+		return z + ec + '+00'
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -1074
+	} else {
+		m = mant | u64(0x10000000000000)
+		e2 = int(exp) - 1023 - 52
+	}
+	kept, xpos := fmtdec_g_round(m, e2, prec + 1)
+	return neg + fmtdec_e_render(kept, xpos, prec, upper)
+}
+
+pub fn fmt_e_prec32(f f32, prec int, upper bool) string {
+	bits := u64(fmtdec_bits32(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		mut z := neg + '0'
+		if prec > 0 {
+			z += '.' + '0'.repeat(prec)
+		}
+		ec := if upper { 'E' } else { 'e' }
+		return z + ec + '+00'
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -149
+	} else {
+		m = mant | u64(0x800000)
+		e2 = int(exp) - 127 - 23
+	}
+	kept, xpos := fmtdec_g_round(m, e2, prec + 1)
+	return neg + fmtdec_e_render(kept, xpos, prec, upper)
+}
+
+// ---- hexadecimal floats (%x/%X) and %b, ported from Go strconv fmtX ----
+// mantissa aligned with its leading 1 at bit 60; prec < 0 prints the exact
+// fraction until it runs out (shortest for binary floats), 0 <= prec < 15
+// rounds half-even at prec nibbles (extra|(mant&1) > 1<<59), prec >= 15
+// pads zeros; carry past the kept nibbles renormalizes the exponent.
+
+fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) string {
+	mut mant := mant0
+	mut exp := exp0
+	if mant == 0 {
+		exp = 0
+	}
+	mant <<= 60 - mantbits
+	for mant != 0 && mant & (u64(1) << 60) == 0 {
+		mant <<= 1
+		exp -= 1
+	}
+	if prec >= 0 && prec < 15 {
+		shift := u64(prec * 4)
+		extra := (mant << shift) & (u64(1) << 60 - 1)
+		mant >>= 60 - shift
+		if (extra | (mant & 1)) > (u64(1) << 59) {
+			mant += 1
+		}
+		mant <<= 60 - shift
+		if mant & (u64(1) << 61) != 0 {
+			// wrapped around
+			mant >>= 1
+			exp += 1
+		}
+	}
+	hc := if upper { "X" } else { "x" }
+	mut s := "0" + hc + u8((mant >> 60) & 1).str()
+	mant <<= 4
+	if prec < 0 && mant != 0 {
+		s += "."
+		for mant != 0 {
+			n := int((mant >> 60) & 15)
+			if n < 10 {
+				s += byte(48 + n).ascii_str()
+			} else if upper {
+				s += byte(55 + n).ascii_str()
+			} else {
+				s += byte(87 + n).ascii_str()
+			}
+			mant <<= 4
+		}
+	} else if prec > 0 {
+		s += "."
+		for _ in 0 .. prec {
+			n := int((mant >> 60) & 15)
+			if n < 10 {
+				s += byte(48 + n).ascii_str()
+			} else if upper {
+				s += byte(55 + n).ascii_str()
+			} else {
+				s += byte(87 + n).ascii_str()
+			}
+			mant <<= 4
+		}
+	}
+	pe := if upper { "P" } else { "p" }
+	se := if exp < 0 { "-" } else { "+" }
+	ae := if exp < 0 { -exp } else { exp }
+	if ae < 100 {
+		s += pe + se + byte(48 + ae / 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	} else if ae < 1000 {
+		s += pe + se + byte(48 + ae / 100).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	} else {
+		s += pe + se + byte(48 + ae / 1000).ascii_str() + byte(48 + ae / 100 % 10).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	}
+	return s
+}
+
+// fmt_hexfloat64 is Go's %x/%X on float64; prec < 0 is the shortest exact
+// form, 0 <= prec fixes the fraction digit count with half-even rounding.
+pub fn fmt_hexfloat64(f f64, prec int, upper bool) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mut mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	mut e := exp
+	if exp == 0 {
+		e = 1
+	} else {
+		mant |= u64(0x10000000000000)
+	}
+	e += -1023
+	return neg + fmt_hexfloat_impl(mant, e, 52, prec, upper)
+}
+
+pub fn fmt_hexfloat32(f f32, prec int, upper bool) string {
+	bits := u64(fmtdec_bits32(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mut mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	mut e := exp
+	if exp == 0 {
+		e = 1
+	} else {
+		mant |= u64(0x800000)
+	}
+	e += -127
+	return neg + fmt_hexfloat_impl(mant, e, 23, prec, upper)
+}
+
+// fmt_bfloat64 is Go's %b on float64: decimal mantissa times 2^exp, the
+// exponent always signed; zeros and subnormals use the denormal exponent.
+pub fn fmt_bfloat64(f f64) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0p-1074'
+	}
+	if exp == 0 {
+		return neg + mant.str() + 'p-1074'
+	}
+	x := int(exp) - 1023 - 52
+	xs := if x < 0 { '-' } else { '+' }
+	return neg + (mant | u64(0x10000000000000)).str() + 'p' + xs + (if x < 0 { -x } else { x }).str()
+}
+
+pub fn fmt_bfloat32(f f32) string {
+	bits := u64(fmtdec_bits32(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0p-149'
+	}
+	if exp == 0 {
+		return neg + mant.str() + 'p-149'
+	}
+	x := int(exp) - 127 - 23
+	xs := if x < 0 { '-' } else { '+' }
+	return neg + (mant | u64(0x800000)).str() + 'p' + xs + (if x < 0 { -x } else { x }).str()
+}
+
+fn fmt_float_arg(f f64, tname string, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
+	mut s := ''
+	if verb == `v` || verb == `g` || verb == `G` {
+		if prec >= 0 {
+			if tname == 'float32' {
+				s = fmt_g_prec32(f32(f), prec)
+			} else {
+				s = fmt_g_prec64(f, prec)
+			}
+			if verb == `G` {
+				s = s.replace('e', 'E')
+			}
+		} else if tname == 'float32' {
+			s = sfmt_g(f32(f).str())
+		} else {
+			s = sfmt_f64(f)
+		}
+	} else if verb == `f` || verb == `F` {
+		mut p := prec
+		if p < 0 {
+			p = 6
+		}
+		s = fmt_f_prec64(f, p)
+	} else if verb == `e` || verb == `E` {
+		mut p := prec
+		if p < 0 {
+			p = 6
+		}
+		s = fmt_e_prec64(f, p, verb == `E`)
+	} else if verb == `x` || verb == `X` {
+		if tname == 'float32' {
+			s = fmt_hexfloat32(f32(f), prec, verb == `X`)
+		} else {
+			s = fmt_hexfloat64(f, prec, verb == `X`)
+		}
+	} else if verb == `b` {
+		if tname == 'float32' {
+			s = fmt_bfloat32(f32(f))
+		} else {
+			s = fmt_bfloat64(f)
+		}
+	} else {
+		inner :=
+			fmt_pad(fmt_float_arg(f, tname, `v`, plus, -1, 0, false, false), width, minus, zero)
+		return fmt_bad(verb, tname, inner)
+	}
+	return fmt_pad(s, width, minus, zero)
+}
+
+fn fmt_err_arg(msg string, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
+	_ = plus
+	mut r := msg
+	if verb == `s` || verb == `v` || verb == `q` || verb == `x` || verb == `X` {
+		if prec >= 0 {
+			r = dyn_trunc(r, prec)
+		}
+		if verb == `q` {
+			return fmt_pad(fmt_quote(r), width, minus, false)
+		}
+		if verb == `x` || verb == `X` {
+			r = r.bytes().hex()
+			if verb == `X` {
+				r = r.to_upper()
+			}
+		}
+		return fmt_pad(r, width, minus, false)
+	}
+	return fmt_bad(verb, 'error', fmt_pad(msg, width, minus, zero))
+}
+
+// fmt_quote renders a Go quoted string literal.
+fn fmt_quote(s string) string {
+	mut b := []u8{}
+	b << u8(34)
+	for r in s.runes() {
+		match r {
+			`"` {
+				b << '\\"'.bytes()
+			}
+			`\\` {
+				b << '\\\\'.bytes()
+			}
+			`\n` {
+				b << '\\n'.bytes()
+			}
+			`\t` {
+				b << '\\t'.bytes()
+			}
+			`\r` {
+				b << '\\r'.bytes()
+			}
+			`\a` {
+				b << '\\a'.bytes()
+			}
+			`\b` {
+				b << '\\b'.bytes()
+			}
+			`\v` {
+				b << '\\v'.bytes()
+			}
+			`\f` {
+				b << '\\f'.bytes()
+			}
+			else {
+				if r < 32 || r == 127 {
+					b << '\\x'.bytes()
+					b << '${u8(r):02x}'.bytes()
+				} else {
+					b << r.str().bytes()
+				}
+			}
+		}
+	}
+	b << u8(34)
+	return b.bytestr()
+}
+
+// fmt_quote_rune renders a Go quoted rune literal.
+fn fmt_quote_rune(r rune) string {
+	if r == `'` {
+		return "'" + '\\' + "''"
+	}
+	q := fmt_quote(r.str())
+	return "'" + q[1..q.len - 1] + "'"
+}
+
+// sfmt_f64 formats like Go's %v for float64 (shortest repr, %g rules),
+// mirroring the static helper generated by the translator.
+fn sfmt_f64(f f64) string {
+	if f != f {
+		return 'NaN'
+	}
+	if f > 1.7976931348623157e+308 {
+		return '+Inf'
+	}
+	if f < -1.7976931348623157e+308 {
+		return '-Inf'
+	}
+	return sfmt_g(f.str())
+}
+
+fn sfmt_f32(f f64) string {
+	return sfmt_g(f.str())
+}
+
+fn sfmt_g(s0 string) string {
+	mut s := s0
+	mut neg := false
+	if s.starts_with('-') {
+		neg = true
+		s = s[1..]
+	}
+	mut mant := s
+	mut exp := 0
+	idx := s.index_any('eE')
+	if idx >= 0 {
+		mant = s[..idx]
+		exp = s[idx + 1..].int()
+	}
+	mut intpart := mant
+	mut frac := ''
+	if dot := mant.index('.') {
+		intpart = mant[..dot]
+		frac = mant[dot + 1..]
+	}
+	mut digits := (intpart + frac).trim_left('0')
+	lead := (intpart + frac).len - digits.len
+	mut dp := intpart.len + exp - lead
+	digits = digits.trim_right('0')
+	if digits == '' {
+		return if neg { '-0' } else { '0' }
+	}
+	x := dp - 1
+	mut out := ''
+	if x < -4 || x >= 6 {
+		out = digits[..1]
+		if digits.len > 1 {
+			out += '.' + digits[1..]
+		}
+		out += 'e'
+		out += if x < 0 { '-' } else { '+' }
+		ax := if x < 0 { -x } else { x }
+		if ax < 10 {
+			out += '0'
+		}
+		out += ax.str()
+	} else if dp <= 0 {
+		out = '0.' + '0'.repeat(-dp) + digits
+	} else if dp >= digits.len {
+		out = digits + '0'.repeat(dp - digits.len)
+	} else {
+		out = digits[..dp] + '.' + digits[dp..]
+	}
+	return if neg { '-' + out } else { out }
+}
+
+// strconv_e renders f in Go's %e shape: d.ddd...e±dd with prec fraction
+// digits (6 by default).
+
+// strconv_f renders f with exactly prec decimals (Go's %f/%e shape needs
+// fixed-width fraction digits, which V's f.str() does not provide).
+
+// caller mirrors runtime.Caller (no stack information in V).
+pub fn caller(skip int) (u64, string, int, bool) {
+	return 0, '', 0, false
+}
+
+// str_compare mirrors strings.Compare.
+pub fn str_compare(a string, b string) int {
+	if a == b {
+		return 0
+	}
+	return if a < b { -1 } else { 1 }
+}
+
+// last_index_any mirrors strings.LastIndexAny.
+pub fn last_index_any(s string, chars string) int {
+	rs := chars.runes()
+	mut i := s.len
+	for i > 0 {
+		i--
+		if s[i] < 0x80 {
+			if rune(s[i]) in rs {
+				return i
+			}
+			continue
+		}
+		mut j := i
+		for j > 0 && s[j] & 0xC0 == 0x80 {
+			j--
+		}
+		if s[j..i + 1].runes()[0] in rs {
+			return j
+		}
+		i = j
+	}
+	return -1
+}
+
+// search mirrors sort.Search.
+pub fn search(n int, f fn (int) bool) int {
+	mut i, mut j := 0, n
+	for i < j {
+		h := int(u32(i + j) >> 1)
+		if !f(h) {
+			i = h + 1
+		} else {
+			j = h
+		}
+	}
+	return i
+}
+
+// is_graphic approximates unicode.IsGraphic.
+pub fn is_graphic(r rune) bool {
+	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+		return false
+	}
+	return r <= 0x10FFFF && !(r >= 0xD800 && r <= 0xDFFF)
+}
+
+// FnVal holds a function value stored in an interface.
+pub struct FnVal {
+pub:
+	p voidptr
+}
+
+// nil_pmap returns a nil map (reads see an empty map, like Go).
+pub fn nil_pmap[K, V]() &PMap[K, V] {
+	return unsafe { nil }
+}
+
+// new_buffer_string mirrors bytes.NewBufferString.
+pub fn new_buffer_string(s string) &strings.Builder {
+	mut b := strings.new_builder(s.len)
+	b.write_string(s)
+	return new_val[strings.Builder](b)
+}
+
+// cp returns a copy of x (an rvalue), so boxing it does not move x to the heap.
+@[inline]
+pub fn cp[T](x T) T {
+	return x
+}
+
+// unbox_str is unbox2 for named string types (V mis-casts &Alias(voidptr)).
+pub fn unbox_str[I, T](x I) T {
+	s := unbox2[I, string](x)
+	return T(s)
+}
+
+// same is Go == on a comparable type parameter: identity for pointers and
+// interfaces (V would compare pointees), value equality otherwise.
+pub fn same[T](pa voidptr, pb voidptr) bool {
+	a := unsafe { *(&T(pa)) }
+	b := unsafe { *(&T(pb)) }
+	$if T is $interface {
+		return a.type_idx() == b.type_idx() && ikey(a) == ikey(b)
+	} $else $if T is $pointer {
+		return voidptr(a) == voidptr(b)
+	} $else {
+		return a == b
+	}
+}
+
+// GoReplacer is Go's strings.Replacer: pairs is the flat old/new sequence
+// NewReplacer was called with. replace applies the pairs sequentially, which
+// matches Go's single pass as long as an earlier replacement does not
+// contain a later pattern (true for go2v's own uses).
+pub struct GoReplacer {
+pub mut:
+	pairs []string
+}
+
+// new_replacer is strings.NewReplacer(old1, new1, ...).
+pub fn new_replacer(pairs ...string) &GoReplacer {
+	return &GoReplacer{
+		pairs: pairs.clone()
+	}
+}
+
+// replace is strings.Replacer.Replace.
+pub fn (r &GoReplacer) replace(s string) string {
+	return s.replace_each(r.pairs)
 }

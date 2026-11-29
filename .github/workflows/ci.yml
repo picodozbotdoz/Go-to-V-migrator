@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+env:
+  # Pin V so golden output can't drift when a new V release lands.
+  # Override by changing this value; local dev baseline is V 0.5.2.
+  V_VERSION: "0.5.2"
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -11,10 +15,20 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - name: Install V
+      - name: Install V (${{ env.V_VERSION }})
         run: |
-          curl -sSL -o /tmp/v.zip https://github.com/vlang/v/releases/latest/download/v_linux.zip
+          curl -sSL -f -o /tmp/v.zip "https://github.com/vlang/v/releases/download/${V_VERSION}/v_linux.zip"
           unzip -q /tmp/v.zip -d $HOME
           echo "V=$HOME/v/v" >> $GITHUB_ENV
-      - run: go vet ./...
-      - run: go test ./...
+      - name: V works
+        run: '"$V" version'
+      - name: Build go2v
+        run: go build -o go2v ./cmd/go2v
+      # scripts/gate.sh = go vet + two forced `go test -count=1` runs with
+      # failure attribution (which golden, which stage), flaky-vs-deterministic
+      # classification and fail-on-skip (golden tests must RUN, never silently
+      # skip). Plain mode here because CI time matters; for flake triage run
+      # `scripts/gate.sh --race` locally, which adds a third -race run and
+      # catches transpiler data races the plain runs only hint at.
+      - name: Integration gate (unit + golden)
+        run: scripts/gate.sh
