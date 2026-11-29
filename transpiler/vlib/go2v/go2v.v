@@ -161,7 +161,6 @@ pub fn unref2[I, T](x I) &T {
 	return unsafe { &T(ikey(x)) }
 }
 
-
 // is_error reports whether x holds a V builtin error value.
 pub fn is_error(x Any) bool {
 	return x is IError
@@ -291,15 +290,35 @@ pub fn unquote_char(s string, quote u8) !(rune, bool, string) {
 	e := s[1]
 	mut rest := s[2..]
 	match e {
-		`a` { return rune(7), false, rest }
-		`b` { return rune(8), false, rest }
-		`f` { return rune(12), false, rest }
-		`n` { return rune(10), false, rest }
-		`r` { return rune(13), false, rest }
-		`t` { return rune(9), false, rest }
-		`v` { return rune(11), false, rest }
+		`a` {
+			return rune(7), false, rest
+		}
+		`b` {
+			return rune(8), false, rest
+		}
+		`f` {
+			return rune(12), false, rest
+		}
+		`n` {
+			return rune(10), false, rest
+		}
+		`r` {
+			return rune(13), false, rest
+		}
+		`t` {
+			return rune(9), false, rest
+		}
+		`v` {
+			return rune(11), false, rest
+		}
 		`x`, `u`, `U` {
-			n := if e == `x` { 2 } else if e == `u` { 4 } else { 8 }
+			n := if e == `x` {
+				2
+			} else if e == `u` {
+				4
+			} else {
+				8
+			}
 			if rest.len < n {
 				return error('invalid syntax')
 			}
@@ -334,14 +353,18 @@ pub fn unquote_char(s string, quote u8) !(rune, bool, string) {
 			}
 			return rune(v), false, rest[2..]
 		}
-		`\\` { return rune(`\\`), false, rest }
+		`\\` {
+			return rune(`\\`), false, rest
+		}
 		`'`, `"` {
 			if e != quote {
 				return error('invalid syntax')
 			}
 			return rune(e), false, rest
 		}
-		else { return error('invalid syntax') }
+		else {
+			return error('invalid syntax')
+		}
 	}
 }
 
@@ -396,6 +419,7 @@ pub fn sprintf(format string, args []Any) string {
 				`+` { plus = true }
 				else {}
 			}
+
 			i++
 		}
 		mut width := 0
@@ -455,14 +479,34 @@ pub fn sprintf(format string, args []Any) string {
 
 fn fmt_int(v i64, verb u8, plus bool) string {
 	return match verb {
-		`x` { '${v:x}' }
-		`X` { '${v:X}' }
-		`o` { '${v:o}' }
-		`b` { '${v:b}' }
-		`c` { rune(v).str() }
-		`q` { "'" + rune(v).str() + "'" }
-		`U` { 'U+' + '${v:04X}' }
-		else { if plus && v >= 0 { '+' + v.str() } else { v.str() } }
+		`x` {
+			'${v:x}'
+		}
+		`X` {
+			'${v:X}'
+		}
+		`o` {
+			'${v:o}'
+		}
+		`b` {
+			'${v:b}'
+		}
+		`c` {
+			rune(v).str()
+		}
+		`q` {
+			"'" + rune(v).str() + "'"
+		}
+		`U` {
+			'U+' + '${v:04X}'
+		}
+		else {
+			if plus && v >= 0 {
+				'+' + v.str()
+			} else {
+				v.str()
+			}
+		}
 	}
 }
 
@@ -626,3 +670,67 @@ pub fn same[T](pa voidptr, pb voidptr) bool {
 	}
 }
 
+// ---- Go embed.FS / io/fs runtime support ----
+
+// GoEmbedFS is Go's embed.FS: each embedded file's slash path mapped to its
+// content. (The embed.FS type maps to this; //go:embed directives are
+// expected to populate the map.)
+pub struct GoEmbedFS {
+pub mut:
+	files map[string]string
+}
+
+// embed_read_dir is io/fs.ReadDir on an embed.FS: the sorted child names of
+// a directory (files and subdirectories, one level), an error when the
+// directory does not exist.
+pub fn embed_read_dir(f GoEmbedFS, dir string) ![]string {
+	d := dir.trim_string_right('/')
+	mut children := map[string]bool{}
+	mut found := false
+	for key in f.files.keys() {
+		if d != '' && key != d && !key.starts_with(d + '/') {
+			continue
+		}
+		found = true
+		rest := if d == '' { key } else { key[(d.len + 1)..] }
+		if rest == '' {
+			continue
+		}
+		children[rest.split('/')[0]] = true
+	}
+	if !found {
+		return error('open ' + dir + ': no such file or directory')
+	}
+	mut names := []string{}
+	for c in children.keys() {
+		names << c
+	}
+	names.sort()
+	return names
+}
+
+// embed_read_file is io/fs.ReadFile on an embed.FS.
+pub fn embed_read_file(f GoEmbedFS, name string) ![]u8 {
+	v := f.files[name] or { return error('open ' + name + ': no such file or directory') }
+	return v.bytes()
+}
+
+// embed_stat is io/fs.Stat on an embed.FS, reduced to existence (Go's
+// FileInfo has no V representation yet).
+pub fn embed_stat(f GoEmbedFS, name string) !bool {
+	d := name.trim_string_right('/')
+	if d == '' {
+		if f.files.len > 0 {
+			return true
+		}
+	} else if d in f.files {
+		return true
+	} else {
+		for key in f.files.keys() {
+			if key.starts_with(d + '/') {
+				return true
+			}
+		}
+	}
+	return error('stat ' + name + ': no such file or directory')
+}
