@@ -281,10 +281,10 @@ func (p *Program) usesJSON() bool {
 // ---- struct fields (Go's typeFields) ----
 
 type jseg struct {
-	name string     // V field name (or embedded type name)
-	ptr  bool       // embedded pointer: may be nil
-	elem types.Type // pointee type of an embedded pointer
-	goName string   // Go field name, for error paths
+	name   string     // V field name (or embedded type name)
+	ptr    bool       // embedded pointer: may be nil
+	elem   types.Type // pointee type of an embedded pointer
+	goName string     // Go field name, for error paths
 }
 
 type jfield struct {
@@ -1143,7 +1143,6 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 	w.p("\tst.type_err(%s, %s)", j, tn)
 	w.p("}")
 }
-
 
 // jsonByRef reports decode targets V cannot take as mut parameters.
 func jsonByRef(tt types.Type) bool {

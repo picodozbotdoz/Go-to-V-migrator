@@ -1,12 +1,12 @@
 package transpiler
 
 import (
-	"sort"
 	"bytes"
 	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 	"strings"
 )
 
@@ -1489,6 +1489,15 @@ func (t *pkgT) fieldValue(e ast.Expr, ft types.Type) string {
 	_, isPtr := ft.Underlying().(*types.Pointer)
 	if _, pm := t.isPMap(ft); pm {
 		isPtr = true
+	}
+	if _, isSl := ft.Underlying().(*types.Slice); isSl {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+			if pv, isVar := t.info.Uses[id].(*types.Var); isVar && pv.Parent() == t.pkg.Scope() && !strings.Contains(v, "unsafe") {
+				// read-only package slices are V consts, which V refuses to
+				// store in a mut field unless shared explicitly
+				return "unsafe { " + v + " }"
+			}
+		}
 	}
 	if isPtr {
 		if id, ok := ast.Unparen(e).(*ast.Ident); ok {

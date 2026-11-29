@@ -333,7 +333,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			}
 			return true
 		case *types.Label:
-			t.nm.names[obj] = safeIdent(snake(id.Name))
+			t.nm.names[obj] = labelName(id.Name)
 			return true
 		case *types.Func:
 			return true // methods of local interface types keep method naming
@@ -376,6 +376,12 @@ func (t *pkgT) objName(obj types.Object) string {
 		return "msg" // error.Error() -> IError.msg()
 	}
 	switch o := obj.(type) {
+	case *types.Label:
+		// V emits labels into C verbatim: keep them off C keywords
+		// (Go `Switch:` would become `switch:`)
+		n := labelName(o.Name())
+		t.nm.names[obj] = n
+		return n
 	case *types.TypeName:
 		return pascal(o.Name())
 	case *types.Var:
@@ -431,4 +437,18 @@ func (t *pkgT) copyName(name string) string {
 		t.localUsed[v] = true
 	}
 	return v
+}
+
+// labelName keeps V labels off C keywords, since V emits them into C
+// verbatim (Go `Switch:` would become `switch:`).
+func labelName(name string) string {
+	n := safeIdent(snake(name))
+	switch n {
+	case "switch", "case", "default", "for", "while", "do", "if", "else", "goto", "break",
+		"continue", "return", "int", "char", "long", "short", "float", "double", "void",
+		"struct", "union", "enum", "static", "const", "volatile", "register", "extern",
+		"signed", "unsigned", "auto", "sizeof", "typedef", "inline", "restrict":
+		n += "_"
+	}
+	return n
 }

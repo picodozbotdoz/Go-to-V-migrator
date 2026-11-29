@@ -345,3 +345,35 @@ func hasLoopContinue(b *ast.BlockStmt) bool {
 	})
 	return found
 }
+
+// emitLabeledOnce emits `lbl: for { stmt; break }` so a labeled break out
+// of a switch or select works in V. Unlabeled continues inside reach the
+// enclosing loop through a flag, as in openBreakWrapper.
+func (t *pkgT) emitLabeledOnce(lbl string, st ast.Stmt) {
+	savedSw, savedCont := t.swBreak, t.swCont
+	cont := ""
+	if hasLoopContinue(&ast.BlockStmt{List: []ast.Stmt{st}}) {
+		cont = lbl + "_cont"
+		t.p("mut %s := false", cont)
+	}
+	t.p("%s: for {", lbl)
+	t.ind++
+	t.swBreak, t.swCont = lbl, cont
+	t.stmt(st)
+	t.p("break")
+	t.ind--
+	t.p("}")
+	t.swBreak, t.swCont = savedSw, savedCont
+	if cont != "" {
+		t.p("if %s {", cont)
+		t.ind++
+		if t.swCont != "" {
+			t.p("%s = true", t.swCont)
+			t.p("break %s", t.swBreak)
+		} else {
+			t.p("continue")
+		}
+		t.ind--
+		t.p("}")
+	}
+}

@@ -73,7 +73,7 @@ type pkgT struct {
 	pre            []string
 	lvalue         bool // rendering an assignment target
 	visible        map[*types.Package]bool
-	ifaceHooks     []ifaceHook // interface-assertion implementers registered with upstream helpers
+	ifaceHooks     []ifaceHook           // interface-assertion implementers registered with upstream helpers
 	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
