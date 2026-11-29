@@ -162,8 +162,6 @@ func (t *pkgT) pmapSpecial(m *types.Map) string {
 	code = code[i:j]
 	code = strings.ReplaceAll(code, "pub fn new_pmap[K, V]() &PMap[K, V] {\n\treturn &PMap[K, V]{}\n}\n", "")
 	code = strings.ReplaceAll(code, "PMap[K, V]", name)
-	code = strings.ReplaceAll(code, "pub ", "")
-	code = strings.ReplaceAll(code, "mut:", "pub mut:")
 	code = strings.ReplaceAll(code, "mkey(", mkeyCall+"(")
 	r := strings.NewReplacer(" K\n", " "+kt+"\n", " K)", " "+kt+")", "k K", "k "+kt, "]K\n", "]"+kt+"\n",
 		" V\n", " "+vt+"\n", " V {", " "+vt+" {", "zero V", "zero "+vt, "v V", "v "+vt, "(V, bool)", "("+vt+", bool)",
@@ -190,8 +188,37 @@ func (t *pkgT) pmapStore(l ast.Expr, val string) bool {
 	if !ok {
 		return false
 	}
+	// A PMap read nested in the store target (m2[k2][k] = v) binds each
+	// enclosing read to a fresh mut local: V rejects a mut method call on a
+	// call result, and the inner map must be reached through its reference.
+	if inner, ok := ast.Unparen(ix.X).(*ast.IndexExpr); ok {
+		if _, pm := isPMap(t.typeOf(inner.X)); pm {
+			tmp := t.pmapReadRecv(inner)
+			t.p("%s.set(%s, %s)", tmp, t.valueExpr(ix.Index, m.Key(), false), val)
+			return true
+		}
+	}
 	t.p("%s.set(%s, %s)", t.expr(ix.X), t.valueExpr(ix.Index, m.Key(), false), val)
 	return true
+}
+
+// pmapReadRecv renders PMap index reads that stand immediately before a
+// mutating call: each enclosing read m2[k2] becomes `mut tmp := ...get(...)`
+// and the temp name is returned as the receiver. Plain receivers pass
+// through unchanged.
+func (t *pkgT) pmapReadRecv(x ast.Expr) string {
+	ix, ok := ast.Unparen(x).(*ast.IndexExpr)
+	if !ok {
+		return t.expr(x)
+	}
+	m, ok := isPMap(t.typeOf(ix.X))
+	if !ok {
+		return t.expr(x)
+	}
+	inner := t.pmapReadRecv(ix.X)
+	tmp := t.tmp("pmr")
+	t.p("mut %s := %s.get(%s, %s)", tmp, inner, t.valueExpr(ix.Index, m.Key(), false), t.zeroValue(m.Elem()))
+	return tmp
 }
 
 // pmapMethodFunc names the free function standing in for method m when its
@@ -244,23 +271,46 @@ func (t *pkgT) pmapNil(m *types.Map) string {
 	return "go2v.nil_pmap" + t.pmapArgs(m) + "()"
 }
 
+// keyBasicKinds are the builtin kinds enumerated as content-key cases for
+// map[any] keys: Go compares interface keys of builtin dynamic types by
+// value, so int(5) and string("5") must both key deterministically.
+var keyBasicKinds = []types.BasicKind{
+	types.Bool, types.String,
+	types.Int, types.Int8, types.Int16, types.Int32, types.Int64,
+	types.Uint, types.Uint8, types.Uint16, types.Uint32, types.Uint64,
+	types.Float32, types.Float64,
+}
+
 // ifaceKeyHelper returns the name of a generated mkey stand-in for an
-// interface map-key type whose value-receiver struct or named-basic
-// implementers must be keyed by content: Go compares interface keys by
-// dynamic type and value, but go2v.mkey only sees the interface type at
-// compile time and would key every struct value by its (per-boxing) heap
-// identity. The generated helper dispatches on the concrete value and falls
-// back to identity for pointers and unknown types. It returns "" when
-// identity keying already matches Go (no content-keyable implementers).
+// interface map-key type whose implementers must be keyed by content: Go
+// compares interface keys by dynamic type and value, but go2v.mkey only
+// sees the interface type at compile time and would key every boxed value
+// by its (per-boxing) heap identity. The generated helper dispatches on the
+// concrete value — named struct/basic implementers (by fields or value),
+// builtin kinds for the empty interface — and falls back to identity for
+// pointer implementers, error's none value and unknown dynamics. It returns
+// "" when identity keying already matches Go (no content-keyable
+// implementers, e.g. only pointer-receiver error types).
 func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 	tt = types.Unalias(tt)
-	if tt == nil || isErrorType(tt) {
+	if tt == nil {
 		return ""
 	}
 	iface, ok := tt.Underlying().(*types.Interface)
-	if !ok || iface.Empty() {
+	if !ok {
 		return ""
 	}
+	// The name and placeholder must be registered before the cases are
+	// built: naming an implementer (t.vType) can meet a named map type with
+	// an interface key, whose V type is a specialized PMap that asks for
+	// this helper again. The placeholder memoizes that cycle and any
+	// cross-helper recursion.
+	name := "go2v_mkey_" + mangle(t.vType(tt))
+	if _, done := t.helpers[name]; done {
+		return name
+	}
+	t.imports["go2v"] = true
+	t.addHelper(name, "")
 	implementers, ptrs := t.implementerTypes(iface)
 	var cases []string
 	for i, nt := range implementers {
@@ -289,18 +339,24 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 			}
 			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn "+expr+"\n\t}\n")
 		case *types.Basic:
-			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn '"+prefix+"\\x1e${k}'\n\t}\n")
+			// named string/int implementers are left to the identity
+			// fallback: V 0.5.2 miscompiles `is` smart casts of named basic
+			// types inside interfaces (invalid deref in C).
+		}
+	}
+	if iface.Empty() {
+		// builtin dynamic types under any: lowercase prefixes cannot collide
+		// with named implementers (pascal-cased in V).
+		for _, k := range keyBasicKinds {
+			vt := t.vType(types.Typ[k])
+			cases = append(cases, "\tif k is "+vt+" {\n\t\treturn '"+strings.ToLower(vt)+"\\x1e${k}'\n\t}\n")
 		}
 	}
 	if len(cases) == 0 {
+		// identity keying already matches Go: drop the placeholder
+		delete(t.helpers, name)
 		return ""
 	}
-	name := "go2v_mkey_" + mangle(t.vType(tt))
-	if _, done := t.helpers[name]; done {
-		return name
-	}
-	t.imports["go2v"] = true
-	t.addHelper(name, "")
 	var b strings.Builder
 	if sentinel := t.nilIface(tt); sentinel != "" {
 		b.WriteString("\tif k is " + sentinel + " {\n\t\treturn 'nil'\n\t}\n")
