@@ -116,7 +116,11 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 		}
 		return t.ifaceHelper(st, ct, it) + "_is(" + subj + ")"
 	}
-	return subj + ".type_idx() == typeof[" + t.vType(ct) + "]().idx"
+	vt := t.vType(ct)
+	if vt == "rune" {
+		vt = "i32" // rune values box as i32
+	}
+	return subj + ".type_idx() == typeof[" + vt + "]().idx"
 }
 
 // ifaceExtract renders subj converted to ct (after ifaceTest succeeded).
@@ -148,6 +152,9 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		if _, named := ct.(*types.Named); named {
 			return "go2v.unbox_str[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
 		}
+	}
+	if t.vType(ct) == "rune" {
+		return "rune(go2v.unbox2[" + sv + ", i32](" + subj + "))"
 	}
 	return "go2v.unbox2[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
 }

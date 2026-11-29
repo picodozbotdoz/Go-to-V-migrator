@@ -48,10 +48,10 @@ pub fn (mut a Pointer[T]) compare_and_swap(old &T, new &T) bool {
 pub struct Int32 {
 mut:
 	m sync.Mutex
-	v rune
+	v i32
 }
 
-pub fn (mut a Int32) load() rune {
+pub fn (mut a Int32) load() i32 {
 	a.m.lock()
 	defer {
 		a.m.unlock()
@@ -59,13 +59,13 @@ pub fn (mut a Int32) load() rune {
 	return a.v
 }
 
-pub fn (mut a Int32) store(v rune) {
+pub fn (mut a Int32) store(v i32) {
 	a.m.lock()
 	a.v = v
 	a.m.unlock()
 }
 
-pub fn (mut a Int32) add(d rune) rune {
+pub fn (mut a Int32) add(d i32) i32 {
 	a.m.lock()
 	defer {
 		a.m.unlock()
@@ -127,7 +127,7 @@ pub fn (mut a Bool) store(v bool) {
 // arbitrary addresses here; a global mutex keeps them consistent.
 __global atomic_mu = sync.new_mutex()
 
-pub fn load_int32(addr &rune) rune {
+pub fn load_int32(addr &i32) i32 {
 	atomic_mu.lock()
 	defer {
 		atomic_mu.unlock()
@@ -135,7 +135,7 @@ pub fn load_int32(addr &rune) rune {
 	return unsafe { *addr }
 }
 
-pub fn store_int32(addr &rune, v rune) {
+pub fn store_int32(addr &i32, v i32) {
 	atomic_mu.lock()
 	unsafe {
 		*addr = v
@@ -143,7 +143,7 @@ pub fn store_int32(addr &rune, v rune) {
 	atomic_mu.unlock()
 }
 
-pub fn add_int32(addr &rune, delta rune) rune {
+pub fn add_int32(addr &i32, delta i32) i32 {
 	atomic_mu.lock()
 	defer {
 		atomic_mu.unlock()
@@ -346,7 +346,7 @@ pub fn compare_and_swap_uint64(addr &u64, old u64, new u64) bool {
 	return false
 }
 
-pub fn (mut a Int32) swap(v rune) rune {
+pub fn (mut a Int32) swap(v i32) i32 {
 	a.m.lock()
 	defer {
 		a.m.unlock()
@@ -356,7 +356,7 @@ pub fn (mut a Int32) swap(v rune) rune {
 	return old
 }
 
-pub fn (mut a Int32) compare_and_swap(old rune, new rune) bool {
+pub fn (mut a Int32) compare_and_swap(old i32, new i32) bool {
 	a.m.lock()
 	defer {
 		a.m.unlock()
@@ -435,7 +435,7 @@ pub fn (mut a Value) store(x go2v.Any) {
 	a.v = x
 }
 
-pub fn swap_int32(addr &rune, new rune) rune {
+pub fn swap_int32(addr &i32, new i32) i32 {
 	atomic_mu.lock()
 	defer {
 		atomic_mu.unlock()
@@ -447,7 +447,7 @@ pub fn swap_int32(addr &rune, new rune) rune {
 	}
 }
 
-pub fn compare_and_swap_int32(addr &rune, old rune, new rune) bool {
+pub fn compare_and_swap_int32(addr &i32, old i32, new i32) bool {
 	atomic_mu.lock()
 	defer {
 		atomic_mu.unlock()

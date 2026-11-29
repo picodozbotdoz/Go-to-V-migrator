@@ -258,6 +258,9 @@ func basicV(b *types.Basic) string {
 	case types.Int16:
 		return "i16"
 	case types.Int32, types.UntypedRune:
+		if b.Name() == "int32" {
+			return "i32" // V compares rune as unsigned
+		}
 		return "rune"
 	case types.Int64:
 		return "i64"
@@ -329,10 +332,19 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return t.vType(tt) + "{}"
 	case *types.Array:
-		if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
-			return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
+		init := ""
+		if types.IsInterface(u.Elem()) && !isErrorType(u.Elem()) {
+			if z := t.nilIfaceValue(u.Elem()); z != "" {
+				init = "init: " + z // V zero-fills interfaces with garbage
+			}
 		}
-		return t.vType(tt) + "{}"
+		if t.loweredArray(u) {
+			if init != "" {
+				init = ", " + init
+			}
+			return "[]" + t.elemType(u.Elem()) + fmt.Sprintf("{len: %d%s}", u.Len(), init)
+		}
+		return t.vType(tt) + "{" + init + "}"
 	case *types.Struct:
 		return t.vType(tt) + "{}"
 	case *types.Signature:

@@ -462,8 +462,31 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		if len(s.Rhs) == 1 {
 			rhs = append(rhs, t.expr(s.Rhs[0]))
 		} else {
+			wrapped := false
 			for i, r := range s.Rhs {
-				rhs = append(rhs, t.valueExpr(r, t.typeOf(s.Lhs[i]), true))
+				v := t.valueExpr(r, t.typeOf(s.Lhs[i]), true)
+				wrapped = wrapped || strings.HasPrefix(v, "unsafe {")
+				rhs = append(rhs, v)
+			}
+			if wrapped && !define {
+				// V's parallel assignment does not see through unsafe { }
+				// and stores sequentially (a, b = b, a loses a): use temps
+				var tmps []string
+				for _, v := range rhs {
+					tmp := t.tmp("pa")
+					t.p("%s := %s", tmp, v)
+					if strings.HasPrefix(v, "unsafe {") {
+						tmp = "unsafe { " + tmp + " }"
+					}
+					tmps = append(tmps, tmp)
+				}
+				for i, l := range s.Lhs {
+					if id, ok := l.(*ast.Ident); ok && id.Name == "_" {
+						continue
+					}
+					t.emitStore(l, tmps[i])
+				}
+				return
 			}
 		}
 		op := "="
@@ -579,6 +602,14 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 	}
 	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
 		switch ast.Unparen(l).(type) {
+		case *ast.Ident:
+			// a pointer param stored in a local: V cannot prove it is on
+			// the heap
+			if obj := t.objOfName(val); obj == nil || !t.paramSet[obj] {
+				break
+			}
+			t.p("unsafe { %s = %s }", t.lvalueExpr(l), val)
+			return
 		case *ast.IndexExpr, *ast.SelectorExpr:
 			// V cannot prove the pointer escapes to the heap; strip nested
 			// unsafe{nil} - V rejects unsafe inside unsafe
@@ -2161,4 +2192,19 @@ func (t *pkgT) writesIn(n ast.Node, obj types.Object) bool {
 		return !found
 	})
 	return found
+}
+
+
+// objOfName finds the parameter of the current function whose V name is v.
+func (t *pkgT) objOfName(v string) types.Object {
+	for obj := range t.paramSet {
+		if t.objName(obj) == v && t.fn != nil && t.fn.sig != nil {
+			for i := 0; i < t.fn.sig.Params().Len(); i++ {
+				if t.fn.sig.Params().At(i) == obj {
+					return obj
+				}
+			}
+		}
+	}
+	return nil
 }

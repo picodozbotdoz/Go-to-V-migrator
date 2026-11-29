@@ -72,7 +72,7 @@ pub fn sort_[E](mut s []E) {
 }
 
 pub fn sort_func[E](mut s []E, cmp fn (E, E) int) {
-	sort_stable_func(mut s, cmp)
+	sort_stable_func[E](mut s, cmp)
 }
 
 // sort_stable_func is a merge sort (stable, O(n log n)).
@@ -81,7 +81,7 @@ pub fn sort_stable_func[E](mut s []E, cmp fn (E, E) int) {
 		return
 	}
 	mut buf := s.clone()
-	merge_sort(mut s, mut buf, 0, s.len, cmp)
+	merge_sort[E](mut s, mut buf, 0, s.len, cmp)
 }
 
 fn merge_sort[E](mut s []E, mut buf []E, lo int, hi int, cmp fn (E, E) int) {
@@ -89,8 +89,8 @@ fn merge_sort[E](mut s []E, mut buf []E, lo int, hi int, cmp fn (E, E) int) {
 		return
 	}
 	mid := (lo + hi) / 2
-	merge_sort(mut s, mut buf, lo, mid, cmp)
-	merge_sort(mut s, mut buf, mid, hi, cmp)
+	merge_sort[E](mut s, mut buf, lo, mid, cmp)
+	merge_sort[E](mut s, mut buf, mid, hi, cmp)
 	mut i, mut j, mut k := lo, mid, lo
 	for i < mid && j < hi {
 		if cmp(s[j], s[i]) < 0 {

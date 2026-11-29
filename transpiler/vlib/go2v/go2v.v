@@ -554,6 +554,9 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 	if a.type_idx() == typeof[rune]().idx {
 		return fmt_int_arg(i64(unbox2[Any, rune](a)), 'int32', verb, plus, width, minus, zero)
 	}
+	if a.type_idx() == typeof[i32]().idx {
+		return fmt_int_arg(i64(unbox2[Any, i32](a)), 'int32', verb, plus, width, minus, zero)
+	}
 	if a.type_idx() == typeof[u8]().idx {
 		return fmt_uint_arg(u64(unbox2[Any, u8](a)), 'uint8', verb, plus, width, minus, zero)
 	}
@@ -602,6 +605,9 @@ fn fmt_arg_type(a Any) string {
 		return 'int64'
 	}
 	if a.type_idx() == typeof[rune]().idx {
+		return 'int32'
+	}
+	if a.type_idx() == typeof[i32]().idx {
 		return 'int32'
 	}
 	if a.type_idx() == typeof[u8]().idx {
@@ -1749,4 +1755,18 @@ pub fn new_replacer(pairs ...string) &GoReplacer {
 // replace is strings.Replacer.Replace.
 pub fn (r &GoReplacer) replace(s string) string {
 	return s.replace_each(r.pairs)
+}
+
+// reslice is Go's s[lo:hi], where hi may exceed len(s) up to cap(s).
+pub fn reslice[T](a []T, lo int, hi int) []T {
+	if hi <= a.len {
+		return a[lo..hi]
+	}
+	if hi > a.cap {
+		panic('slice bounds out of range [:' + hi.str() + '] with capacity ' + a.cap.str())
+	}
+	mut arr := unsafe { *(&array(&a)) }
+	arr.len = hi
+	b := unsafe { *(&[]T(&arr)) }
+	return b[lo..hi]
 }
