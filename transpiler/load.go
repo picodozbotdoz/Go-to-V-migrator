@@ -57,6 +57,7 @@ var translateStd = map[string]bool{
 	"container/ring":        true,
 	"encoding/hex":          true,
 	"bufio":                 true,
+	"encoding/base64":       true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers

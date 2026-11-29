@@ -601,6 +601,20 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		} else if _, named := t.typeOf(x.Y).(*types.Named); named {
 			r = "u64(" + r + ")" // V shifts need a plain integer count
 		}
+	case token.LSS, token.GTR, token.LEQ, token.GEQ:
+		// V's rune is u32 while Go's rune is i32: order comparisons on a
+		// rune against a constant (e.g. NoPadding == -1 vs 0xff) must go
+		// through the signed 32-bit type.
+		if t.vType(lt) == "rune" || t.vType(rt) == "rune" {
+			wrap := func(e ast.Expr) string {
+				s := t.expr(e)
+				if t.vType(t.typeOf(e)) == "rune" {
+					return "int(" + s + ")"
+				}
+				return s
+			}
+			return wrap(x.X) + " " + op + " " + wrap(x.Y)
+		}
 	}
 	return l + " " + op + " " + r
 }
@@ -826,10 +840,21 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 		}
 		s := t.valueExpr(a, pt, false)
+		// a mut temp holding a slice expression must stay a view: V clones
+		// slice expressions on mut assignment, but Go slice arguments alias
+		// the caller's array (element writes must reach it)
+		sliceArg := false
+		if _, sl := t.typeOf(a).Underlying().(*types.Slice); sl && !strings.HasPrefix(s, "unsafe {") {
+			sliceArg = true
+		}
 		if i == 0 && t.shimMutCall(c) {
 			if !t.addressable(ast.Unparen(a)) {
 				tmp := t.tmp("marg")
-				t.pre = append(t.pre, "mut "+tmp+" := "+s)
+				init := s
+				if sliceArg {
+					init = "unsafe { " + init + " }"
+				}
+				t.pre = append(t.pre, "mut "+tmp+" := "+init)
 				s = tmp
 			}
 			s = "mut " + s
@@ -863,7 +888,11 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			if !t.addressable(inner) {
 				// V can only pass variables as mut
 				tmp := t.tmp("marg")
-				t.pre = append(t.pre, "mut "+tmp+" := "+s)
+				init := s
+				if sliceArg {
+					init = "unsafe { " + init + " }"
+				}
+				t.pre = append(t.pre, "mut "+tmp+" := "+init)
 				s = tmp
 			}
 			s = "mut " + s
