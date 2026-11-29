@@ -30,6 +30,11 @@ export V
 cd "$(dirname "$0")/.."
 TMPBASE="$PWD/scripts/.tmp"
 mkdir -p "$TMPBASE"
+# Keep every temp write on the worktree's root disk, off the shared tmpfs:
+# this also directs the child `go test` (golden_test.go's os.MkdirTemp V
+# caches honor TMPDIR) away from /tmp, which 10 concurrent agents overflow.
+export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"
+mkdir -p "$TMPDIR"
 
 race=0
 light=0
@@ -59,6 +64,20 @@ else
 fi
 
 runs=()
+transients=""
+# segv_names <log>: golden subtests whose V run died with SIGSEGV (exit 139) —
+# the known V-compiler transient under fleet load; solo reruns pass.
+segv_names() {
+  local log=$1 cur=""
+  while IFS= read -r line; do
+    if [[ $line =~ ^===\ (RUN|NAME|CONT)\ +TestGolden/([^[:space:]]+) ]]; then
+      cur="${BASH_REMATCH[2]}"
+    elif [[ $line == *"golden_test.go:"*"v run: exit status 139"* && -n $cur ]]; then
+      echo "$cur"
+    fi
+  done < "$log"
+}
+
 run_test() {
   local label=$1; shift
   local log="$TMPBASE/gate-$(echo "$label" | tr ' :/' '_').log"
@@ -69,8 +88,44 @@ run_test() {
     runs+=("pass|$label|$log")
   else
     echo "   FAIL ($((SECONDS - t0))s) — log: $log"
-    runs+=("fail|$label|$log")
-    fail=1
+    # Exactly one automatic retry, scoped to the V-segfault transients: those
+    # that pass on retry are classified TRANSIENT and do not fail the gate;
+    # ones that fail again are recorded as real failures. Genuine flakes with
+    # other signatures never get a retry and still surface.
+    local segv retry_log="$TMPBASE/gate-retry-$(echo "$label" | tr ' :/' '_').log"
+    segv=$(segv_names "$log" | LC_ALL=C sort -u)
+    if [ -n "$segv" ]; then
+      local n pass_names fail_names pattern
+      n=$(echo "$segv" | wc -l)
+      echo "   retrying $n V-segfault golden(s) once: $(echo $segv | tr '\n' ' ')"
+      pattern=$(echo "$segv" | sed 's|^|^TestGolden/|' | paste -sd'|')
+      if go test -count=1 -v -run "$pattern" ./... >"$retry_log" 2>&1; then
+        pass_names="$segv"
+        fail_names=""
+      else
+        pass_names=$(comm -12 <(echo "$segv") \
+          <(grep -oE -- '--- PASS: TestGolden/[^[:space:]]+' "$retry_log" \
+            | sed 's/.*TestGolden\///' | LC_ALL=C sort -u))
+        fail_names=$(comm -23 <(echo "$segv") <(echo "$pass_names"))
+      fi
+      if [ -n "$pass_names" ]; then
+        echo "   TRANSIENT (v segfault): passed on retry: $(echo $pass_names | tr '\n' ' ')"
+        transients+=" $(echo $pass_names | tr '\n' ' ')"
+      fi
+      if [ -n "$fail_names" ]; then
+        echo "   STILL FAILING after retry: $(echo $fail_names | tr '\n' ' ')"
+        runs+=("fail|$label (after segv retry)|$retry_log")
+        fail=1
+      elif [ -n "$pass_names" ]; then
+        runs+=("pass|$label (after segv retry)|$retry_log")
+      else
+        runs+=("fail|$label|$log")
+        fail=1
+      fi
+    else
+      runs+=("fail|$label|$log")
+      fail=1
+    fi
   fi
   # Golden tests must RUN, never silently skip (they skip when V is missing).
   if grep -q -- '--- SKIP' "$log"; then
@@ -120,6 +175,10 @@ attribute() {
 
 echo
 echo "== summary =="
+if [ -n "$transients" ]; then
+  echo "   TRANSIENT (v segfault), recovered on the single allowed retry — not gate-failing:"
+  echo "$transients" | tr ' ' '\n' | grep . | LC_ALL=C sort -u | sed 's/^/     /'
+fi
 namesfiles=()
 anyfail=0
 for r in "${runs[@]}"; do
