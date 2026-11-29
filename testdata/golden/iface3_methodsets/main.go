@@ -103,15 +103,25 @@ func main() {
 	fmt.Println("chain:", ck.Get(), i1.Get(), i2.Get(), i3.Get())
 
 	// method promoted from an embedded POINTER field: Outer's value method
-	// set contains Bump. go2v embeds *Inner by value in V (V cannot promote
-	// methods through an embedded pointer), so interface-held value copies
-	// of Outer do not share mutations with the original (documented gap,
-	// routed to the struct/method emission lane). Pointer holders and
-	// direct calls do dispatch and mutate o itself.
+	// set contains Bump, calls mutate the shared Inner. go2v emits the
+	// embedded pointer as a reference field plus forwarding methods, so
+	// boxed copies keep sharing the pointee like Go.
 	o := Outer{Inner: &Inner{K: 5}, Tag: "t"}
-	var b Bumper = &o
+	var b Bumper = o
 	b.Bump()
 	fmt.Println("promoted:", o.K, o.Peek(), o.Tag)
+	var b2 Bumper = &o
+	b2.Bump()
+	fmt.Println("promoted ptr:", o.K)
 	o.Bump()
 	fmt.Println("direct promoted:", o.K)
+	if x, ok := b.(Outer); ok {
+		fmt.Println("b is Outer:", x.Tag, x.K, x.Peek())
+	} else {
+		fmt.Println("b not Outer")
+	}
+	switch x := b.(type) {
+	case Outer:
+		fmt.Println("switch Outer:", x.Tag, x.K)
+	}
 }

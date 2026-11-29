@@ -64,7 +64,7 @@ dedicated golden yet; calling an API a shim does not provide fails at V compile 
 | Functions | multiple returns, named results, variadics, recursion, closures | multi-return, `...T`, `fn [captures] ()` |
 | Closures | capture by reference | mutated captures move to a heap box (`Go2vBox[T]`) so Go semantics hold |
 | Control flow | if/else with init, for (3 forms + `range n`), labels, switch (tag, tagless, fallthrough), type switch | `if`, C-style `for`, `match`, if-chains, `match x { T {} }` |
-| Types | structs, methods (value/pointer receivers), embedding, anonymous structs, named slices | structs with `pub mut:`, `(mut r T)` only when the method mutates |
+| Types | structs, methods (value/pointer receivers), embedding incl. embedded pointer types with promoted method sets, anonymous structs, named slices | structs with `pub mut:`, `(mut r T)` only when the method mutates; embedded pointer fields become reference fields plus generated forwarding methods, so promoted calls keep sharing the pointee |
 | Collections | slices (aliasing, append, copy, slicing), arrays, maps (comma-ok, delete, range) | V arrays (`unsafe {}` where Go aliases), fixed arrays, maps |
 | Constants | `iota`, typed/untyped consts, shifts | values computed by `go/types`, typed per use site |
 | Pointers | `&x`, `*p`, `new`, nil checks, linked structures | references, `unsafe { nil }` |

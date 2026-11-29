@@ -124,6 +124,9 @@ func mangleUpper(s string) string {
 }
 
 // anonType hoists anonymous struct/interface types to named declarations.
+// Interfaces mentioning type parameters of an enclosing generic function
+// hoist as generic interfaces (V: `interface Anon1[T]`), and the returned
+// name carries the parameter list for use inside the generic scope.
 func (t *pkgT) anonType(tt types.Type) string {
 	if t.anon == nil {
 		t.anon = map[string]string{}
@@ -133,7 +136,18 @@ func (t *pkgT) anonType(tt types.Type) string {
 		return n
 	}
 	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
-	t.anon[key] = name
+	var tps string
+	if it, ok := tt.(*types.Interface); ok {
+		if tps = interfaceTParams(it); tps == "" {
+			// a substituted constraint matches an already hoisted generic
+			// anonymous interface: reuse it as an instantiation
+			if inst := t.matchIfaceTemplate(it); inst != "" {
+				t.anon[key] = inst
+				return inst
+			}
+		}
+	}
+	t.anon[key] = name + tps
 	saved, savedInd := t.out, t.ind
 	t.out = newBuf()
 	t.ind = 0
@@ -143,7 +157,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.emitStructFields(u)
 		t.p("}")
 	case *types.Interface:
-		t.p("interface %s {", name)
+		t.p("interface %s%s {", name, tps)
 		for i := 0; i < u.NumMethods(); i++ {
 			m := u.Method(i)
 			t.p("\t%s%s", t.objName(m), t.sigString(m.Type().(*types.Signature), false))
@@ -151,10 +165,72 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.p("}")
 		t.p("")
 		t.emitNilStruct("", name, u)
+		if tps != "" {
+			// register as a template: substituted copies become
+			// instantiations instead of fresh declarations
+			tpl := &ifaceTemplate{name: name, tt: u}
+			for _, tp := range orderTParams(u) {
+				tpl.tps = append(tpl.tps, tp)
+			}
+			t.anonTpl = append(t.anonTpl, tpl)
+		}
 	}
 	t.hoisted = append(t.hoisted, t.out.String())
 	t.out, t.ind = saved, savedInd
-	return name
+	return name + tps
+}
+
+// interfaceTParams lists the type parameters mentioned by the interface's
+// method signatures, in first-appearance order, as a V parameter list.
+func interfaceTParams(u *types.Interface) string {
+	order := orderTParams(u)
+	if len(order) == 0 {
+		return ""
+	}
+	var ns []string
+	for _, tp := range order {
+		ns = append(ns, tpName(tp))
+	}
+	return "[" + strings.Join(ns, ", ") + "]"
+}
+
+// orderTParams returns the type parameters mentioned by the interface's
+// method signatures, in first-appearance order.
+func orderTParams(u *types.Interface) []*types.TypeParam {
+	seen := map[*types.TypeParam]bool{}
+	var order []*types.TypeParam
+	var walk func(tt types.Type)
+	walk = func(tt types.Type) {
+		switch x := tt.(type) {
+		case *types.TypeParam:
+			if !seen[x] {
+				seen[x] = true
+				order = append(order, x)
+			}
+		case *types.Pointer:
+			walk(x.Elem())
+		case *types.Slice:
+			walk(x.Elem())
+		case *types.Array:
+			walk(x.Elem())
+		case *types.Map:
+			walk(x.Key())
+			walk(x.Elem())
+		case *types.Chan:
+			walk(x.Elem())
+		case *types.Signature:
+			for i := 0; i < x.Params().Len(); i++ {
+				walk(x.Params().At(i).Type())
+			}
+			for i := 0; i < x.Results().Len(); i++ {
+				walk(x.Results().At(i).Type())
+			}
+		}
+	}
+	for i := 0; i < u.NumMethods(); i++ {
+		walk(u.Method(i).Type())
+	}
+	return order
 }
 
 func basicV(b *types.Basic) string {
