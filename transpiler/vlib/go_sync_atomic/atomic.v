@@ -3,6 +3,7 @@
 module go_sync_atomic
 
 import sync
+import go2v
 
 pub struct Pointer[T] {
 mut:
@@ -47,10 +48,10 @@ pub fn (mut a Pointer[T]) compare_and_swap(old &T, new &T) bool {
 pub struct Int32 {
 mut:
 	m sync.Mutex
-	v i32
+	v rune
 }
 
-pub fn (mut a Int32) load() i32 {
+pub fn (mut a Int32) load() rune {
 	a.m.lock()
 	defer {
 		a.m.unlock()
@@ -58,13 +59,13 @@ pub fn (mut a Int32) load() i32 {
 	return a.v
 }
 
-pub fn (mut a Int32) store(v i32) {
+pub fn (mut a Int32) store(v rune) {
 	a.m.lock()
 	a.v = v
 	a.m.unlock()
 }
 
-pub fn (mut a Int32) add(d i32) i32 {
+pub fn (mut a Int32) add(d rune) rune {
 	a.m.lock()
 	defer {
 		a.m.unlock()
@@ -332,6 +333,147 @@ pub fn add_uint64(addr &u64, delta u64) u64 {
 }
 
 pub fn compare_and_swap_uint64(addr &u64, old u64, new u64) bool {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		if *addr == old {
+			*addr = new
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (mut a Int32) swap(v rune) rune {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	old := a.v
+	a.v = v
+	return old
+}
+
+pub fn (mut a Int32) compare_and_swap(old rune, new rune) bool {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	if a.v == old {
+		a.v = new
+		return true
+	}
+	return false
+}
+
+pub fn (mut a Int64) swap(v i64) i64 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	old := a.v
+	a.v = v
+	return old
+}
+
+pub fn (mut a Int64) compare_and_swap(old i64, new i64) bool {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	if a.v == old {
+		a.v = new
+		return true
+	}
+	return false
+}
+
+pub fn (mut a Uint32) swap(v u32) u32 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	old := a.v
+	a.v = v
+	return old
+}
+
+pub fn (mut a Uint64) swap(v u64) u64 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	old := a.v
+	a.v = v
+	return old
+}
+
+// Value is atomic.Value: it stores and loads one interface value. Go's
+// panics (Store(nil), changing the concrete type after the first Store)
+// are not replicated; loading before any Store returns the nil sentinel.
+pub struct Value {
+mut:
+	m sync.Mutex
+	v go2v.Any
+}
+
+pub fn (mut a Value) load() go2v.Any {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	return a.v
+}
+
+pub fn (mut a Value) store(x go2v.Any) {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	a.v = x
+}
+
+pub fn swap_int32(addr &rune, new rune) rune {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		old := *addr
+		*addr = new
+		return old
+	}
+}
+
+pub fn compare_and_swap_int32(addr &rune, old rune, new rune) bool {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		if *addr == old {
+			*addr = new
+			return true
+		}
+	}
+	return false
+}
+
+pub fn swap_int64(addr &i64, new i64) i64 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		old := *addr
+		*addr = new
+		return old
+	}
+}
+
+pub fn compare_and_swap_int64(addr &i64, old i64, new i64) bool {
 	atomic_mu.lock()
 	defer {
 		atomic_mu.unlock()
