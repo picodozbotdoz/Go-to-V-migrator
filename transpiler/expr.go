@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -127,7 +128,7 @@ func (t *pkgT) nilFor(target types.Type) string {
 	if isErrorType(target) {
 		return "IError(none)"
 	}
-	if pm, ok := isPMap(target); ok {
+	if pm, ok := t.isPMap(target); ok {
 		return t.pmapNil(pm)
 	}
 	switch target.Underlying().(type) {
@@ -201,12 +202,18 @@ func (t *pkgT) expr(e ast.Expr) string {
 		t.lvalue = false
 		idx := t.expr(x.Index)
 		if xt != nil {
-			if pm, ok := isPMap(xt); ok {
+			if pm, ok := t.isPMap(xt); ok {
 				t.lvalue = lv
 				return t.pmapIndex(x, pm)
 			}
 			if mt, ok := xt.Underlying().(*types.Map); ok {
 				idx = t.valueExpr(x.Index, mt.Key(), false)
+				if tp, isTP := mt.Elem().(*types.TypeParam); isTP && !lv {
+					// generic map read: a missing key yields the type
+					// parameter's zero, which in V is the composite form U{}
+					// (a go2v.Nil cast only works for interface type params)
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.vType(tp) + "{} })"
+				}
 				if z := t.nilIfaceValue(mt.Elem()); z != "" && !lv {
 					// a missing key yields Go's nil, not V's zero interface
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
@@ -235,6 +242,36 @@ func (t *pkgT) expr(e ast.Expr) string {
 			if _, isArr := st.Underlying().(*types.Array); isArr {
 				base = base + "[..]"
 				return base + "[" + lo + ".." + hi + "]"
+			}
+		}
+		// Go buffer idioms around slices.Grow: Grow extends the V slice
+		// length, so Go's length expressions (which refer to the original
+		// length) translate to views of the appended cells.
+		if x.High != nil {
+			// X[len(X):][:n] — the n slots appended by Grow(dst, n)
+			if b2, ok := ast.Unparen(x.X).(*ast.SliceExpr); ok && b2.High == nil && b2.Low != nil {
+				if cl, ok := ast.Unparen(b2.Low).(*ast.CallExpr); ok && t.isLenOf(cl, b2.X) {
+					if _, ok2 := t.typeOf(b2.X).Underlying().(*types.Slice); ok2 {
+						b := t.expr(b2.X)
+						// unsafe keeps this a view: V clones slice
+						// expressions assigned to mut variables
+						return "unsafe { " + b + "[" + b + ".len - " + t.expr(x.High) + "..] }"
+					}
+				}
+			}
+			// X[:len(X)+k] — the whole slice after a Grow(X, k)
+			if be, ok := ast.Unparen(x.High).(*ast.BinaryExpr); ok && be.Op == token.ADD {
+				isLenPlus := false
+				if cl, ok2 := ast.Unparen(be.X).(*ast.CallExpr); ok2 && t.isLenOf(cl, x.X) {
+					isLenPlus = true
+				} else if cl, ok2 := ast.Unparen(be.Y).(*ast.CallExpr); ok2 && t.isLenOf(cl, x.X) {
+					isLenPlus = true
+				}
+				if isLenPlus {
+					if _, ok2 := t.typeOf(x.X).Underlying().(*types.Slice); ok2 {
+						return "unsafe { " + base + "[..] }"
+					}
+				}
 			}
 		}
 		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref {
@@ -366,6 +403,13 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		if segs := t.embeddedPath(sel); segs != nil {
 			return t.expr(x.X) + "." + strings.Join(segs, ".") + "." + t.objName(sel.Obj())
 		}
+		if idx := sel.Index(); len(idx) > 1 && t.promotedPath(sel, idx) != "" {
+			// promoted through embedded fields that survive into the V
+			// struct: qualify every hop. V field names are case-folded, so
+			// a shallow field can shadow a promoted one that Go keeps
+			// distinct (Scanner.line vs embedded Position.Line).
+			return t.expr(x.X) + t.promotedPath(sel, idx) + "." + t.objName(sel.Obj())
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
@@ -391,6 +435,79 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	return t.expr(x.X) + "." + safeIdent(snake(x.Sel.Name))
 }
 
+// promotedPath renders the embedded-field qualification for a promoted field
+// selection ("." + hop + "." + ...). It returns "" when the chain must stay
+// unqualified: embedded structs of shim or mapped packages are flattened by
+// hand in the shim source, so their promoted fields are plain fields there.
+func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
+	st := sel.Recv()
+	path := ""
+	for _, d := range idx[:len(idx)-1] {
+		var sf *types.Struct
+		for {
+			if u, ok := st.Underlying().(*types.Struct); ok {
+				sf = u
+				break
+			}
+			if p, ok := st.(*types.Pointer); ok {
+				st = p.Elem()
+				continue
+			}
+			if n, ok := st.(*types.Named); ok {
+				st = n.Underlying()
+				continue
+			}
+			return ""
+		}
+		if sf == nil || d >= sf.NumFields() {
+			return ""
+		}
+		emb := sf.Field(d)
+		et := derefType(emb.Type())
+		named, ok := et.(*types.Named)
+		if !ok || named.Obj().Pkg() == nil {
+			return ""
+		}
+		if pk := t.prog.pkgOf(named.Obj().Pkg()); pk == nil || pk.Mode != modeTranslate {
+			return "" // flattened or renamed inside a shim / mapped package
+		}
+		vt := t.vType(et)
+		if i := strings.LastIndex(vt, "."); i >= 0 {
+			vt = vt[i+1:]
+		}
+		path += "." + vt
+		st = emb.Type()
+	}
+	return path
+}
+
+// isLenOf reports whether cl is the Go len() builtin applied to want.
+func (t *pkgT) isLenOf(cl *ast.CallExpr, want ast.Expr) bool {
+	id, ok := ast.Unparen(cl.Fun).(*ast.Ident)
+	if !ok || id.Name != "len" || len(cl.Args) != 1 {
+		return false
+	}
+	a, ok2 := ast.Unparen(cl.Args[0]).(*ast.Ident)
+	b, ok3 := ast.Unparen(want).(*ast.Ident)
+	return ok2 && ok3 && a.Name == b.Name &&
+		t.info.Uses[a] == t.info.Uses[b]
+}
+
+// resliceFn registers (once per element type) and returns the name of the
+// grow-then-slice helper used for Go slices-past-len idioms.
+func (t *pkgT) resliceFn(st *types.Slice) string {
+	elem := t.vType(st.Elem())
+	tps := ""
+	if hasTypeParam(st.Elem()) {
+		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+	}
+	fn := "go2v_reslice_" + mangle(elem)
+	if _, done := t.helpers[fn]; !done {
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(mut a []%s%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+	}
+	return fn
+}
+
 func (t *pkgT) needImportsFor(v string) {
 	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v."} {
 		if strings.Contains(v, m) && !strings.Contains(v, "."+m) {
@@ -409,6 +526,11 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 			if _, isSl := t.typeOf(ix.X).Underlying().(*types.Slice); isSl {
 				return "unsafe { &" + t.expr(x.X) + " }"
 			}
+		}
+		if v, ok := t.foreignGlobalObj(x.X); ok && v.Pkg() != nil {
+			// the address of a foreign global is not representable in V
+			// (its storage is module-private); fails at V compile time
+			t.warn(x, "cannot take the address of another package's variable %s.%s", v.Pkg().Name(), v.Name())
 		}
 		return "&" + t.expr(x.X)
 	case token.XOR:
@@ -524,7 +646,7 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	if eq {
 		op = "=="
 	}
-	if _, ok := isPMap(tt); ok {
+	if _, ok := t.isPMap(tt); ok {
 		if eq {
 			return "isnil(" + s + ")"
 		}
@@ -532,6 +654,16 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	}
 	switch tt.Underlying().(type) {
 	case *types.Slice, *types.Map:
+		// V slices and maps have no nil state (a []T(unsafe{nil}) value
+		// crashes on any access), so Go's nil-vs-empty distinction is not
+		// representable: the length test is the closest mapping, and
+		// statically non-nil operands fold to Go's exact constant.
+		if t.provablyNonNilSliceMap(e) {
+			if eq {
+				return "false"
+			}
+			return "true"
+		}
 		return s + ".len " + op + " 0"
 	case *types.Interface:
 		if n := t.nilIface(tt); n != "" {
@@ -541,10 +673,38 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 			}
 			return s + " !is " + n
 		}
-		t.warn(e, "nil comparison of interface value approximated")
-		return "voidptr(&" + s + ") " + op + " unsafe { nil }"
+		// shim/mapped interfaces have no sentinel struct; V normalizes nil
+		// references to none when boxing, so isnil() is exact.
+		t.warn(e, "nil comparison of shim interface value via isnil")
+		if eq {
+			return "isnil(" + s + ")"
+		}
+		return "!isnil(" + s + ")"
 	}
 	return s + " " + op + " unsafe { nil }"
+}
+
+// provablyNonNilSliceMap reports whether a slice/map expression can never be
+// nil in Go, letting a nil comparison fold to a constant instead of the
+// lossy length test: composite literals, make(), and string-to-slice
+// conversions (an empty input still converts to a non-nil slice).
+func (t *pkgT) provablyNonNilSliceMap(e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CompositeLit:
+		return true
+	case *ast.CallExpr:
+		if t.isBuiltin(x.Fun, "make") {
+			return true
+		}
+		if tv, ok := t.info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
+			if _, isSlice := tv.Type.Underlying().(*types.Slice); isSlice {
+				if b, ok := t.typeOf(x.Args[0]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ---- calls ----
@@ -663,8 +823,8 @@ func (t *pkgT) inferredTypeArgs(fun ast.Expr) string {
 	if !ok || fo.Pkg() == nil || !t.isTranslated(fo.Pkg().Path()) {
 		return ""
 	}
-	inst, ok := t.info.Instances[id]
-	if !ok || inst.TypeArgs.Len() == 0 {
+	inst, ok2 := t.info.Instances[id]
+	if !ok2 || inst.TypeArgs.Len() == 0 {
 		return ""
 	}
 	var as []string
@@ -693,9 +853,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				} else {
 					pt = pv.Type().(*types.Slice).Elem()
 				}
+				if o := pv.Origin(); o != nil {
+					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
+				}
 			case i < n:
 				pv = sig.Params().At(i)
 				pt = pv.Type()
+				if o := pv.Origin(); o != nil {
+					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
+				}
 			}
 		}
 		s := t.valueExpr(a, pt, false)
@@ -819,7 +985,7 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 	switch name {
 	case "len":
-		if _, ok := isPMap(t.typeOf(c.Args[0])); ok {
+		if _, ok := t.isPMap(t.typeOf(c.Args[0])); ok {
 			return t.expr(c.Args[0]) + ".len()"
 		}
 		return t.expr(c.Args[0]) + ".len"
@@ -872,7 +1038,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) > 2 {
 				s += ", cap: " + t.expr(c.Args[2])
 			}
-			if _, isPM := isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isErrorType(u.Elem())) {
+			if _, isPM := t.isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isErrorType(u.Elem())) {
 				if z := t.nilFor(u.Elem()); z != "unsafe { nil }" {
 					s += ", init: " + z // V zero-fills interfaces with garbage
 				}
@@ -882,7 +1048,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			}
 			return s + "}"
 		case *types.Map:
-			if pm, ok := isPMap(ty); ok {
+			if pm, ok := t.isPMap(ty); ok {
 				return t.pmapNew(pm)
 			}
 			return t.vType(ty) + "{}"
@@ -1052,6 +1218,17 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		if len(cl.Elts) == 0 {
 			return t.vType(ty) + "{}"
 		}
+		if t.loweredArray(u) && !hasKeys(cl) {
+			var parts []string
+			for i, el := range cl.Elts {
+				v := t.elemValue(el, u.Elem())
+				if i == 0 {
+					v = t.typedFirst(v, el, u.Elem())
+				}
+				parts = append(parts, v)
+			}
+			return "[]" + t.elemType(u.Elem()) + "{" + strings.Join(parts, ", ") + "}"
+		}
 		if hasKeys(cl) {
 			return t.keyedArray(cl, u.Elem(), ty, int(u.Len()))
 		}
@@ -1068,7 +1245,7 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]!"
 	case *types.Map:
-		if pm, ok := isPMap(ty); ok {
+		if pm, ok := t.isPMap(ty); ok {
 			if len(cl.Elts) == 0 {
 				return t.pmapNew(pm)
 			}
@@ -1158,7 +1335,7 @@ func (t *pkgT) keyedArray(cl *ast.CompositeLit, elem, ty types.Type, n int) stri
 func (t *pkgT) fieldValue(e ast.Expr, ft types.Type) string {
 	v := t.elemValue(e, ft)
 	_, isPtr := ft.Underlying().(*types.Pointer)
-	if _, pm := isPMap(ft); pm {
+	if _, pm := t.isPMap(ft); pm {
 		isPtr = true
 	}
 	if isPtr {
@@ -1243,7 +1420,7 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	defer func() { t.pre = savedPre }()
 	caps := t.capturesOf(fl)
 	t.fn = &funcCtx{sig: sig, result: isResultSig(sig), parent: saved}
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = savedInd + 1
 	params, copies := t.paramList(sig, fl.Type.Params)
 	for _, c := range copies {
@@ -1257,7 +1434,15 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 		}
 	}
 	t.emitDeferSetup(fl.Body)
+	savedRedo := t.redoVLabel // labels do not reach into other function bodies
+	t.redoVLabel = ""
+	t.redoWrapped = false
 	t.stmtList(fl.Body.List)
+	t.redoVLabel = savedRedo
+	if t.redoWrapped {
+		t.p("panic('go2v: unreachable')")
+		t.redoWrapped = false
+	}
 	if len(t.fn.named) > 0 && !terminates(fl.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
 	}
@@ -1307,6 +1492,13 @@ func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
 	f, ok := t.info.Uses[sel.Sel].(*types.Func)
 	if !ok || f.Pkg() == nil || !t.isShim(f.Pkg().Path()) {
 		return false
+	}
+	if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {
+		// methods key on their receiver type (interface or named)
+		rt := derefType(sig.Recv().Type())
+		if named, ok := rt.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == f.Pkg().Path() {
+			return stdMutCalls[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+f.Name()]
+		}
 	}
 	return stdMutCalls[f.Pkg().Path()+"."+f.Name()]
 }

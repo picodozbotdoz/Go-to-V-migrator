@@ -13,6 +13,10 @@ var stdMutCalls = map[string]bool{
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
+	"io.Reader.Read":         true, // shim interface: read(mut p []u8)
+	"slices.Grow":            true, // shim: extends the slice with zero elements
+	"io.WriterTo.WriteTo":    true, // shim interface: write_to(mut w Writer) !i64
+	"io.ReaderFrom.ReadFrom": true, // shim interface: read_from(mut r Reader) !i64
 }
 
 // stdMutMethods lists stdlib methods with mutable receivers.
@@ -55,7 +59,7 @@ func (t *pkgT) analyzeMut() {
 				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
 			}
 			for i := 0; i < sig.Params().Len(); i++ {
-				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && ifaceMethods[fobj.Name()])}
+				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && t.prog.ifaceMethods[fobj.Name()])}
 			}
 			bodies = append(bodies, fd)
 		}
@@ -483,7 +487,14 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 		if i >= sig.Params().Len() {
 			break
 		}
-		if t.mutParam[sig.Params().At(i)] {
+		p := sig.Params().At(i)
+		// calls to generic functions record the instantiated signature:
+		// its parameter objects differ from the declaration's, which mut
+		// inference is keyed on. Origin bridges back.
+		if o := p.Origin(); o != nil {
+			p = o
+		}
+		if t.mutParam[p] {
 			markContent(a)
 		}
 	}

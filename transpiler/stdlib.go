@@ -21,102 +21,105 @@ var stdValues = map[string]string{
 // $* all arguments. A leading "import:" list is not needed: modules are
 // inferred from the template text.
 var stdFuncs = map[string]string{
-	"strings.Contains":               "$0.contains($1)",
-	"strings.ContainsRune":           "$0.contains(rune($1).str())",
-	"strings.ContainsAny":            "$0.contains_any($1)",
-	"strings.HasPrefix":              "$0.starts_with($1)",
-	"strings.HasSuffix":              "$0.ends_with($1)",
-	"strings.Index":                  "go2v_index($0, $1)",
-	"strings.LastIndex":              "go2v_last_index($0, $1)",
-	"strings.IndexByte":              "$0.index_u8($1)",
-	"strings.IndexRune":              "go2v_index($0, rune($1).str())",
-	"strings.Split":                  "go2v_split($0, $1)",
-	"strings.SplitN":                 "$0.split_nth($1, $2)",
-	"strings.Join":                   "$0.join($1)",
-	"strings.Repeat":                 "$0.repeat($1)",
-	"strings.ReplaceAll":             "$0.replace($1, $2)",
-	"strings.ToUpper":                "$0.to_upper()",
-	"strings.ToLower":                "$0.to_lower()",
-	"strings.TrimSpace":              "$0.trim_space()",
-	"strings.Trim":                   "$0.trim($1)",
-	"strings.TrimLeft":               "$0.trim_left($1)",
-	"strings.TrimRight":              "$0.trim_right($1)",
-	"strings.TrimPrefix":             "$0.trim_string_left($1)",
-	"strings.TrimSuffix":             "$0.trim_string_right($1)",
-	"strings.Fields":                 "$0.fields()",
-	"strings.Count":                  "$0.count($1)",
-	"strings.EqualFold":              "($0.to_lower() == $1.to_lower())",
-	"strings.Title":                  "$0.title()",
-	"strconv.Itoa":                   "$0.str()",
-	"strconv.Atoi":                   "strconv.atoi($0)",
-	"strconv.ParseInt":               "strconv.parse_int($0, $1, $2)",
-	"strconv.ParseFloat":             "strconv.atof64($0)",
-	"strconv.ParseUint":              "strconv.parse_uint($0, $1, $2)",
-	"strconv.Unquote":                "go2v_unquote($0)",
-	"strings.CutPrefix":              "go2v_cut_prefix($0, $1)",
-	"strings.CutSuffix":              "go2v_cut_suffix($0, $1)",
-	"strconv.FormatInt":              "strconv.format_int($0, $1)",
-	"strconv.Quote":                  "go2v_quote($0)",
-	"strconv.FormatBool":             "$0.str()",
-	"math.Sqrt":                      "math.sqrt($0)",
-	"math.Abs":                       "math.abs($0)",
-	"math.Floor":                     "math.floor($0)",
-	"math.Ceil":                      "math.ceil($0)",
-	"math.Pow":                       "math.pow($0, $1)",
-	"math.Max":                       "math.max($0, $1)",
-	"math.Min":                       "math.min($0, $1)",
-	"math.Mod":                       "math.fmod($0, $1)",
-	"math.Round":                     "math.round($0)",
-	"math.Trunc":                     "math.trunc($0)",
-	"math.Log":                       "math.log($0)",
-	"math.Exp":                       "math.exp($0)",
-	"math.Sin":                       "math.sin($0)",
-	"math.Cos":                       "math.cos($0)",
-	"math.Inf":                       "math.inf($0)",
-	"math.IsNaN":                     "math.is_nan($0)",
-	"math.IsInf":                     "math.is_inf($0, $1)",
-	"math.Hypot":                     "math.hypot($0, $1)",
-	"math.Ldexp":                     "math.ldexp($0, $1)",
-	"math.Frexp":                     "math.frexp($0)",
-	"math.Float64bits":               "math.f64_bits($0)",
-	"math.Float64frombits":           "math.f64_from_bits($0)",
-	"math.Float32bits":               "math.f32_bits($0)",
-	"math.Float32frombits":           "math.f32_from_bits($0)",
-	"math.Signbit":                   "math.signbit($0)",
-	"math.Log2":                      "math.log2($0)",
-	"strconv.AppendInt":              "go2v.append_int($0, $1, $2)",
-	"strconv.UnquoteChar":            "go2v.unquote_char($0, $1)",
-	"strings.NewReader":              "go2v.new_str_reader($0)",
-	"strings.Compare":                "go2v.str_compare($0, $1)",
-	"bytes.NewBufferString":          "go2v.new_buffer_string($0)",
-	"strings.LastIndexAny":           "go2v.last_index_any($0, $1)",
-	"sort.Search":                    "go2v.search($0, $1)",
-	"unicode.IsGraphic":              "go2v.is_graphic($0)",
-	"runtime.Caller":                 "go2v.caller($0)",
-	"os.Exit":                        "exit($0)",
-	"os.Getenv":                      "os.getenv($0)",
-	"os.ReadFile":                    "os.read_bytes($0)",
-	"os.WriteFile":                   "os.write_file($0, $1.bytestr())",
-	"os.MkdirAll":                    "os.mkdir_all($0)",
-	"os.Mkdir":                       "os.mkdir($0)",
-	"os.Remove":                      "os.rm($0)",
-	"os.TempDir":                     "os.temp_dir()",
-	"os.ReadDir":                     "go2v_read_dir_os($0)",
-	"path.Base":                      "go2v_path_base($0)",
-	"strings.NewReplacer":            "go2v.new_replacer($*)",
-	"errors.New":                     "error($0)",
-	"sort.Ints":                      "$0.sort()",
-	"sort.Strings":                   "$0.sort()",
-	"sort.Float64s":                  "$0.sort()",
-	"unicode.IsUpper":                "go2v_is_upper($0)",
-	"unicode.IsLower":                "go2v_is_lower($0)",
-	"unicode.IsDigit":                "($0 >= `0` && $0 <= `9`)",
-	"unicode.IsSpace":                "($0 == ` ` || $0 == `\\t` || $0 == `\\n` || $0 == `\\r` || $0 == `\\v` || $0 == `\\f`)",
-	"unicode.IsLetter":               "go2v_is_letter($0)",
-	"unicode.ToUpper":                "go2v_to_upper_rune($0)",
-	"unicode.ToLower":                "go2v_to_lower_rune($0)",
-	"utf8.RuneCountInString":         "$0.runes().len",
-	"unicode/utf8.RuneCountInString": "$0.runes().len",
+	"strings.Contains":                     "$0.contains($1)",
+	"strings.ContainsRune":                 "$0.contains(rune($1).str())",
+	"strings.ContainsAny":                  "$0.contains_any($1)",
+	"strings.HasPrefix":                    "$0.starts_with($1)",
+	"strings.HasSuffix":                    "$0.ends_with($1)",
+	"strings.Index":                        "go2v_index($0, $1)",
+	"strings.LastIndex":                    "go2v_last_index($0, $1)",
+	"strings.IndexByte":                    "$0.index_u8($1)",
+	"strings.IndexRune":                    "go2v_index($0, rune($1).str())",
+	"strings.Split":                        "go2v_split($0, $1)",
+	"strings.SplitN":                       "$0.split_nth($1, $2)",
+	"strings.Join":                         "$0.join($1)",
+	"strings.Repeat":                       "$0.repeat($1)",
+	"strings.ReplaceAll":                   "$0.replace($1, $2)",
+	"strings.ToUpper":                      "$0.to_upper()",
+	"strings.ToLower":                      "$0.to_lower()",
+	"strings.TrimSpace":                    "$0.trim_space()",
+	"strings.Trim":                         "$0.trim($1)",
+	"strings.TrimLeft":                     "$0.trim_left($1)",
+	"strings.TrimRight":                    "$0.trim_right($1)",
+	"strings.TrimPrefix":                   "$0.trim_string_left($1)",
+	"strings.TrimSuffix":                   "$0.trim_string_right($1)",
+	"strings.Fields":                       "$0.fields()",
+	"strings.Count":                        "$0.count($1)",
+	"strings.EqualFold":                    "($0.to_lower() == $1.to_lower())",
+	"strings.Title":                        "$0.title()",
+	"strconv.Itoa":                         "$0.str()",
+	"strconv.Atoi":                         "strconv.atoi($0)",
+	"strconv.ParseInt":                     "strconv.parse_int($0, $1, $2)",
+	"strconv.ParseFloat":                   "strconv.atof64($0)",
+	"strconv.ParseUint":                    "strconv.parse_uint($0, $1, $2)",
+	"strconv.Unquote":                      "go2v_unquote($0)",
+	"strings.CutPrefix":                    "go2v_cut_prefix($0, $1)",
+	"strings.CutSuffix":                    "go2v_cut_suffix($0, $1)",
+	"strconv.FormatInt":                    "strconv.format_int($0, $1)",
+	"strconv.Quote":                        "go2v_quote($0)",
+	"strconv.FormatBool":                   "$0.str()",
+	"math.Sqrt":                            "math.sqrt($0)",
+	"math.Abs":                             "math.abs($0)",
+	"math.Floor":                           "math.floor($0)",
+	"math.Ceil":                            "math.ceil($0)",
+	"math.Pow":                             "math.pow($0, $1)",
+	"math.Max":                             "math.max($0, $1)",
+	"math.Min":                             "math.min($0, $1)",
+	"math.Mod":                             "math.fmod($0, $1)",
+	"math.Round":                           "math.round($0)",
+	"math.Trunc":                           "math.trunc($0)",
+	"math.Log":                             "math.log($0)",
+	"math.Exp":                             "math.exp($0)",
+	"math.Sin":                             "math.sin($0)",
+	"math.Cos":                             "math.cos($0)",
+	"math.Inf":                             "math.inf($0)",
+	"math.IsNaN":                           "math.is_nan($0)",
+	"math.IsInf":                           "math.is_inf($0, $1)",
+	"math.Hypot":                           "math.hypot($0, $1)",
+	"math.Ldexp":                           "math.ldexp($0, $1)",
+	"math.Frexp":                           "math.frexp($0)",
+	"math.Float64bits":                     "math.f64_bits($0)",
+	"math.Float64frombits":                 "math.f64_from_bits($0)",
+	"math.Float32bits":                     "math.f32_bits($0)",
+	"math.Float32frombits":                 "math.f32_from_bits($0)",
+	"math.Signbit":                         "math.signbit($0)",
+	"math.Log2":                            "math.log2($0)",
+	"strconv.AppendInt":                    "go2v.append_int($0, $1, $2)",
+	"strconv.UnquoteChar":                  "go2v.unquote_char($0, $1)",
+	"strings.NewReader":                    "go2v.new_str_reader($0)",
+	"strings.Compare":                      "go2v.str_compare($0, $1)",
+	"bytes.NewBufferString":                "go2v.new_buffer_string($0)",
+	"strings.LastIndexAny":                 "go2v.last_index_any($0, $1)",
+	"sort.Search":                          "go2v.search($0, $1)",
+	"unicode.IsGraphic":                    "go2v.is_graphic($0)",
+	"runtime.Caller":                       "go2v.caller($0)",
+	"os.Exit":                              "exit($0)",
+	"os.Getenv":                            "os.getenv($0)",
+	"os.ReadFile":                          "os.read_bytes($0)",
+	"os.WriteFile":                         "os.write_file($0, $1.bytestr())",
+	"os.MkdirAll":                          "os.mkdir_all($0)",
+	"os.Mkdir":                             "os.mkdir($0)",
+	"os.Remove":                            "os.rm($0)",
+	"os.Stat":                              "os.stat($0)",
+	"os.TempDir":                           "os.temp_dir()",
+	"os.ReadDir":                           "go2v_read_dir_os($0)",
+	"path.Base":                            "go2v_path_base($0)",
+	"strings.NewReplacer":                  "go2v.new_replacer($*)",
+	"errors.New":                           "error($0)",
+	"sort.Ints":                            "$0.sort()",
+	"sort.Strings":                         "$0.sort()",
+	"sort.Float64s":                        "$0.sort()",
+	"unicode.IsUpper":                      "go2v_is_upper($0)",
+	"unicode.IsLower":                      "go2v_is_lower($0)",
+	"unicode.IsDigit":                      "($0 >= `0` && $0 <= `9`)",
+	"unicode.IsSpace":                      "($0 == ` ` || $0 == `\\t` || $0 == `\\n` || $0 == `\\r` || $0 == `\\v` || $0 == `\\f`)",
+	"unicode.IsLetter":                     "go2v_is_letter($0)",
+	"unicode.ToUpper":                      "go2v_to_upper_rune($0)",
+	"unicode.ToLower":                      "go2v_to_lower_rune($0)",
+	"utf8.RuneCountInString":               "$0.runes().len",
+	"unicode/utf8.RuneCountInString":       "$0.runes().len",
+	"internal/bytealg.IndexByteString":     "$0.index_u8($1)",
+	"internal/bytealg.LastIndexByteString": "$0.last_index_u8($1)",
 }
 
 var stdHelpers = map[string]string{
@@ -125,6 +128,7 @@ var stdHelpers = map[string]string{
 	"go2v_unquote":       go2vUnquote,
 	"go2v_index":         "fn go2v_index(s string, sub string) int {\n\treturn s.index(sub) or { -1 }\n}\n",
 	"go2v_last_index":    "fn go2v_last_index(s string, sub string) int {\n\treturn s.last_index(sub) or { -1 }\n}\n",
+	"go2v_err_is":        "fn go2v_err_is(e IError, target IError) bool {\n\tif e is none || target is none {\n\t\treturn e is none && target is none\n\t}\n\treturn e.msg() == target.msg()\n}\n",
 	"go2v_split":         "fn go2v_split(s string, sep string) []string {\n\tif sep == '' {\n\t\treturn s.runes().map(it.str())\n\t}\n\treturn s.split(sep)\n}\n",
 	"go2v_is_upper":      "fn go2v_is_upper(r rune) bool {\n\ts := r.str()\n\treturn s.to_lower() != s\n}\n",
 	"go2v_is_lower":      "fn go2v_is_lower(r rune) bool {\n\ts := r.str()\n\treturn s.to_upper() != s\n}\n",
@@ -140,6 +144,9 @@ var stdHelpers = map[string]string{
 // stdCall translates calls into stdlib packages.
 func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	key := path + "." + name
+	if s, ok := t.errStdCall(key, c); ok {
+		return s, true
+	}
 	if t.isTranslated(path) {
 		return "", false
 	}
@@ -157,6 +164,21 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	case "fmt.Sprintln":
 		return t.sprint(c.Args, true) + " + '\\n'", true
 	case "fmt.Errorf":
+		// %w builds a traversal-capable wrapper (errs8_wrapchain); dynamic
+		// formats and %-verb-less formats keep the plain error(...) shape
+		if wa := t.errorfWrapArgs(c); len(wa) > 0 {
+			msg := t.sprintf(c, c.Args[0], c.Args[1:])
+			if len(wa) == 1 {
+				t.addHelper("go2v_wrap_err1", go2vWrapErr1Helper)
+				return "go2v_wrap_err1(" + msg + ", " + t.valueExpr(c.Args[1+wa[0]], errNamedType, false) + ")", true
+			}
+			t.addHelper("go2v_wrap_err", go2vWrapErrHelper)
+			var parts []string
+			for _, ai := range wa {
+				parts = append(parts, t.valueExpr(c.Args[1+ai], errNamedType, false))
+			}
+			return "go2v_wrap_err(" + msg + ", [" + strings.Join(parts, ", ") + "])", true
+		}
 		return "error(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
 	case "fmt.Fprintf", "fmt.Fprintln", "fmt.Fprint":
 		w := types.ExprString(c.Args[0])
@@ -210,6 +232,15 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 				return call, true
 			}
 		}
+	case "slices.Grow":
+		// V has no capacity: grow extends the slice length. The follow-up
+		// X[len(X):][:n] and X[:len(X)+n] idiom slices render as views of
+		// the appended cells (see SliceExpr lowering).
+		if st, ok := t.typeOf(c.Args[0]).Underlying().(*types.Slice); ok {
+			elem := t.vType(st.Elem())
+			t.addHelper("grow_"+mangle(elem), fmt.Sprintf("fn go2v_grow_%s(mut s []%s, n int) []%s {\n\tif n > 0 {\n\t\ts << []%s{len: n}\n\t}\n\treturn s\n}\n", mangle(elem), elem, elem, elem))
+			return "go2v_grow_" + mangle(elem) + "(mut " + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
+		}
 	case "sort.Sort", "sort.Stable":
 		t.addHelper("sortsort", "fn go2v_sort_sort[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j, j - 1); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
 		return "go2v_sort_sort(mut " + t.expr(c.Args[0]) + ")", true
@@ -240,23 +271,20 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "go2v_cut(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 	case "strconv.Quote":
 		t.ensureQuoteHelper()
-	case "io/fs.ReadDir", "io/fs.ReadFile", "io/fs.Stat":
-		// The only fs.FS translated programs hold is embed.FS (mapped to
-		// go2v.GoEmbedFS); the helpers take it directly, so the fs.FS
-		// interface conversion of the first argument is dropped.
-		if len(c.Args) != 2 {
-			t.warn(c, "fs.%s: expected (fsys, name) arguments", name)
-			return "", false
-		}
-		t.imports["go2v"] = true
-		h := "embed_stat"
+	case "io/fs.Stat", "io/fs.ReadFile", "io/fs.ReadDir":
+		// go:embed: route through the generated Go2vEmbedFS methods; the
+		// first argument is the embed.FS value itself, so no fs.FS interface
+		// conversion is rendered.
+		var m string
 		switch key {
-		case "io/fs.ReadDir":
-			h = "embed_read_dir"
+		case "io/fs.Stat":
+			m = "stat"
 		case "io/fs.ReadFile":
-			h = "embed_read_file"
+			m = "read_file"
+		default:
+			m = "read_dir"
 		}
-		return "go2v." + h + "(" + t.expr(c.Args[0]) + ", " + t.valueExpr(c.Args[1], types.Typ[types.String], false) + ")", true
+		return "(" + t.expr(c.Args[0]) + ")." + m + "(" + t.expr(c.Args[1]) + ")", true
 	case "strconv.FormatFloat":
 		t.ensureFloatHelper()
 		if b, ok := t.info.Types[c.Args[1]].Value, true; ok && b != nil {
@@ -370,6 +398,7 @@ var stdMethods = map[string]string{
 	"strings.Reader.UnreadRune":   "$r.unread_rune()",
 	"strings.Reader.Len":          "$r.len()",
 	"strings.Builder.WriteString": "$r.write_string($0)",
+	"strings.Builder.Grow":        "$r.ensure_cap($0)",
 	"strings.Builder.WriteByte":   "$r.write_u8($0)",
 	"strings.Builder.WriteRune":   "$r.write_rune($0)",
 	"strings.Builder.String":      "$r.bytestr()",
@@ -384,10 +413,15 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Truncate":       "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":          "$v[0..$v.len]",
 	"bytes.Buffer.Reset":          "$r.clear()",
-	// os.ReadDir/fs.ReadDir are mapped to name slices; DirEntry methods
-	// therefore render on plain strings.
-	"io/fs.DirEntry.Name":      "$v",
+	// os.ReadDir/fs.ReadDir map to name slices (os.ReadDir reduces to
+	// go2v_read_dir_os, io/fs.ReadDir to Go2vEmbedFS.read_dir); DirEntry
+	// methods therefore render on plain strings.
+	"io/fs.DirEntry.Name": "$v",
+	// os.Stat maps to V's single-result os.stat; FileInfo.IsDir reads the
+	// V Stat file type (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo).
+	"io/fs.FileInfo.IsDir":     "($r.get_filetype() == .directory)",
 	"strings.Replacer.Replace": "$r.replace($0)",
+	"embed.FS.ReadFile":        "$r.read_file($0)",
 }
 
 func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
@@ -432,17 +466,23 @@ var stdResultFuncs = map[string]bool{
 	"strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
-	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true,
+	// go:embed support (mapped to Go2vEmbedFS methods)
+	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
+	"os.Stat": true,
 }
 
 // stdZero gives zero values for stdlib types.
 var stdZero = map[string]string{
 	"strings.Builder": "strings.new_builder(0)",
 	"bytes.Buffer":    "strings.new_builder(0)",
+	"io/fs.FileInfo":  "os.Stat{}",
 }
 
 func hasTemplate(key string) bool {
 	if _, ok := stdFuncs[key]; ok {
+		return true
+	}
+	if _, ok := errStdFuncs[key]; ok {
 		return true
 	}
 	switch key {
@@ -553,5 +593,209 @@ fn go2v_unquote(s string) !string {
 		return error('invalid syntax')
 	}
 	return out.bytestr()
+}
+`
+
+// ---- errors package (go_errors shim) ----
+//
+// The errors package is a shim (transpiler/vlib/go_errors), so its call
+// sites render as go_errors.is_ / go_errors.join_ / go_errors.new via the
+// standard names.go mapping. This section exists because three things need
+// special handling:
+//   - errors.As: the generic parameter comes from the target argument's
+//     type, so the call must be rendered with codegen (errStdCall below);
+//   - errors.New: the identity fix (fresh go_errors.NewErr instances) must
+//     take precedence over the legacy "errors.New": "error($0)" entry in
+//     stdFuncs above, which stays in place untouched;
+//   - errors.Join: isResultCall must not wrap it in an `or {}` block (its
+//     value IS the error), which errStdFuncs achieves via hasTemplate.
+
+// errStdFuncs is never rendered; it only answers hasTemplate so that
+// errors.Join call sites are treated as plain calls.
+var errStdFuncs = map[string]string{
+	"errors.Join":   "go_errors.join($*)",
+	"errors.Unwrap": "go_errors.unwrap($0)",
+}
+
+// errStdCall renders errors.* call sites against the go_errors shim.
+func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
+	if key != "errors.New" && key != "errors.Is" && key != "errors.As" && key != "errors.Join" && key != "errors.Unwrap" {
+		return "", false
+	}
+	t.imports["go_errors"] = true
+	sig, _ := t.info.Types[c.Fun].Type.(*types.Signature)
+	// errArg renders argument i converted to the Go parameter type, so
+	// untyped nil becomes IError(none) rather than a bare V nil.
+	errArg := func(i int) string {
+		var pt types.Type
+		if sig != nil {
+			n := sig.Params().Len()
+			if sig.Variadic() && i >= n-1 {
+				pt = sig.Params().At(n - 1).Type().(*types.Slice).Elem()
+			} else if i < n {
+				pt = sig.Params().At(i).Type()
+			}
+		}
+		return t.valueExpr(c.Args[i], pt, false)
+	}
+	switch key {
+	case "errors.New":
+		if len(c.Args) != 1 {
+			return "", false
+		}
+		return "go_errors.new(" + errArg(0) + ")", true
+	case "errors.Is":
+		if len(c.Args) != 2 {
+			return "", false
+		}
+		return "go_errors.is_(" + errArg(0) + ", " + errArg(1) + ")", true
+	case "errors.Join":
+		var args []string
+		for i := range c.Args {
+			s := errArg(i)
+			if c.Ellipsis.IsValid() && i == len(c.Args)-1 {
+				s = "..." + t.expr(c.Args[i])
+			}
+			args = append(args, s)
+		}
+		return "go_errors.join(" + strings.Join(args, ", ") + ")", true
+	case "errors.Unwrap":
+		if len(c.Args) != 1 {
+			return "", false
+		}
+		return "go_errors.unwrap(" + errArg(0) + ")", true
+	case "errors.As":
+		if len(c.Args) != 2 {
+			return "", false
+		}
+		ptr, ok := ast.Unparen(c.Args[1]).(*ast.UnaryExpr)
+		if !ok || ptr.Op != token.AND {
+			return "", false
+		}
+		// target is any addressable lvalue: a variable, struct field,
+		// pointer-to-struct field, or slice/array element (&sl[i]).
+		target := ast.Unparen(ptr.X)
+		switch target.(type) {
+		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr:
+		default:
+			t.warn(c, "errors.As target must be a variable, field or index expression")
+			return "", false
+		}
+		tt := t.typeOf(target)
+		if tt == nil {
+			return "", false
+		}
+		v := t.tmp("asv")
+		okv := t.tmp("asok")
+		if types.IsInterface(tt) {
+			if !isErrorType(tt) {
+				// a named interface target needs an implements-check per
+				// tree node, which as_[T] cannot express for non-pointer T
+				t.warn(c, "errors.As target of named interface type not supported")
+				return "", false
+			}
+			// plain `error` target: Go sets it to the error itself when
+			// non-nil, and leaves it untouched otherwise
+			t.pre = append(t.pre,
+				v+" := "+errArg(0),
+				okv+" := "+v+" !is none",
+				"if "+okv+" {",
+				t.expr(target)+" = "+v,
+				"}",
+			)
+			return okv, true
+		}
+		if _, named := t.typeOf(target).(*types.Named); named && t.needsErrBox(derefType(tt).(*types.Named)) {
+			t.warn(c, "errors.As target of boxed non-struct error type not supported")
+			return "", false
+		}
+		// pointer to struct error type: walk the tree for that dynamic type
+		t.pre = append(t.pre,
+			v+" := go_errors.as_["+t.vType(tt)+"]("+errArg(0)+")",
+			okv+" := "+v+" != none",
+			t.expr(target)+" = "+v+" or { "+t.expr(target)+" }",
+		)
+		return okv, true
+	}
+	return "", false
+}
+
+// errNamedType is Go's named `error` type; valueExpr conversions must
+// target it (not the underlying interface) so operands render as
+// IError(...) rather than V anonymous-interface wrappers.
+var errNamedType = types.Universe.Lookup("error").Type()
+
+// errorfWrapArgs lists the argument indexes of fmt.Errorf's %w verbs (0
+// for errors.New-style messages, indexes into c.Args[1:] here), or nil
+// when the format is dynamic or carries no %w - shapes that keep the
+// plain error(...) rendering.
+func (t *pkgT) errorfWrapArgs(c *ast.CallExpr) []int {
+	tv := t.info.Types[c.Args[0]]
+	if tv.Value == nil || tv.Value.Kind() != constant.String {
+		return nil
+	}
+	pieces, ok := parseFormat(constant.StringVal(tv.Value))
+	if !ok {
+		return nil
+	}
+	var idx []int
+	for _, p := range pieces {
+		if p.verb == 'w' && p.arg < len(c.Args)-1 {
+			idx = append(idx, p.arg)
+		}
+	}
+	return idx
+}
+
+const go2vWrapErrHelper = `struct Go2vWrapErr {
+	msg_  string
+	parts []IError
+}
+
+fn (w &Go2vWrapErr) msg() string {
+	return w.msg_
+}
+
+fn (w &Go2vWrapErr) code() int {
+	return 0
+}
+
+// unwrap feeds the go_errors shim's Go2vUnwrapper so errors.Is/As walk
+// Errorf chains exactly like Go's Unwrap() []error form (multi-%w).
+fn (w &Go2vWrapErr) unwrap() []IError {
+	return w.parts
+}
+
+fn go2v_wrap_err(msg string, parts []IError) IError {
+	return &Go2vWrapErr{msg_: msg, parts: parts}
+}
+`
+
+const go2vWrapErr1Helper = `struct Go2vWrapErr1 {
+	msg_  string
+	part_ IError
+}
+
+fn (w &Go2vWrapErr1) msg() string {
+	return w.msg_
+}
+
+fn (w &Go2vWrapErr1) code() int {
+	return 0
+}
+
+// unwrap feeds Go2vUnwrapper (errors.Is/As traversal).
+fn (w &Go2vWrapErr1) unwrap() []IError {
+	return [w.part_]
+}
+
+// unwrap1 feeds Go2vUnwrap1 (errors.Unwrap single form; Go's single-%w
+// wrapError implements Unwrap() error, multi-%w only the slice form).
+fn (w &Go2vWrapErr1) unwrap1() IError {
+	return w.part_
+}
+
+fn go2v_wrap_err1(msg string, part IError) IError {
+	return &Go2vWrapErr1{msg_: msg, part_: part}
 }
 `

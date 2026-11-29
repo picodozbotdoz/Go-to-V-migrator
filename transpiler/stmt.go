@@ -2,7 +2,6 @@ package transpiler
 
 import (
 	"bytes"
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -10,14 +9,38 @@ import (
 	"unicode/utf8"
 )
 
-func newBuf() *bytes.Buffer { return &bytes.Buffer{} }
-
 func decodeRune(s string) (rune, int) { return utf8.DecodeRuneInString(s) }
 
 func (t *pkgT) stmtList(list []ast.Stmt) {
-	for _, s := range list {
+	for i := 0; i < len(list); i++ {
+		s := list[i]
 		if t.consumed[s] {
 			continue
+		}
+		if ls, ok := s.(*ast.LabeledStmt); ok {
+			if obj, ok2 := t.redoAt(list, i); ok2 {
+				// Go jumps backward to the label; V's goto misjumps across
+				// blocks, so run [i..end] as a labeled loop: falling in
+				// enters it, each goto becomes `continue label` (labeled, so
+				// switch-lowering pseudo-loops cannot capture it).
+				vlbl := t.objName(obj)
+				t.p("%s: for {", vlbl)
+				t.ind++
+				saved := t.redoVLabel
+				t.redoVLabel = vlbl
+				t.redoWrapped = true
+				t.stmt(ls.Stmt)
+				for _, rs := range list[i+1:] {
+					if t.consumed[rs] {
+						continue
+					}
+					t.stmt(rs)
+				}
+				t.redoVLabel = saved
+				t.ind--
+				t.p("}")
+				return
+			}
 		}
 		t.stmt(s)
 	}
@@ -29,6 +52,113 @@ func (t *pkgT) block(list []ast.Stmt) {
 	t.ind--
 }
 
+// redoAt reports whether the LabeledStmt at list[i] is the target of backward
+// gotos later in the same list, in a shape that can safely become a
+// `for { ... continue ... }` wrapper: every goto to the label lies outside
+// any loop, no other labels/gotos or labeled branches are involved, and the
+// list ends in a return so the loop cannot fall off its end.
+func (t *pkgT) redoAt(list []ast.Stmt, i int) (types.Object, bool) {
+	ls, ok := list[i].(*ast.LabeledStmt)
+	if !ok {
+		return nil, false
+	}
+	obj := t.info.Defs[ls.Label]
+	if obj == nil {
+		return nil, false
+	}
+	if !terminates(list[i:]) {
+		// the wrapper loop must not fall off its end
+		return nil, false
+	}
+	if len(t.gotosTo(list, 0, i, obj)) > 0 {
+		return nil, false
+	}
+	sites := t.gotosTo(list, i, len(list), obj)
+	if len(sites) == 0 {
+		return nil, false
+	}
+	if !t.redoSafeStmts(list[i:], obj) {
+		return nil, false
+	}
+	return obj, true
+}
+
+// gotosTo collects GotoStmts targeting obj within list[lo:hi].
+func (t *pkgT) gotosTo(list []ast.Stmt, lo, hi int, obj types.Object) []*ast.BranchStmt {
+	var out []*ast.BranchStmt
+	for k := lo; k < hi; k++ {
+		ast.Inspect(list[k], func(n ast.Node) bool {
+			if g, ok := n.(*ast.BranchStmt); ok && g.Tok == token.GOTO && g.Label != nil && t.objName(t.info.Uses[g.Label]) == t.objName(obj) {
+				out = append(out, g)
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// redoSafeStmts checks the region that will become the wrapper loop body:
+// no goto may sit inside a loop (V's continue would bind to that loop
+// instead), no goto may leave for another label, and no labeled break or
+// continue may appear (the wrapper would capture it).
+func (t *pkgT) redoSafeStmts(list []ast.Stmt, obj types.Object) bool {
+	var walkStmt func(s ast.Stmt, inLoop bool) bool
+	var walkStmts func(list []ast.Stmt, inLoop bool) bool
+	walkStmts = func(list []ast.Stmt, inLoop bool) bool {
+		for _, s := range list {
+			if !walkStmt(s, inLoop) {
+				return false
+			}
+		}
+		return true
+	}
+	walkStmt = func(s ast.Stmt, inLoop bool) bool {
+		switch st := s.(type) {
+		case *ast.BranchStmt:
+			if st.Tok == token.GOTO {
+				// a goto inside a loop would re-bind V's continue to that
+				// loop; gotos to other labels are not handled here
+				used := t.info.Uses[st.Label]
+				return !inLoop && used != nil && t.objName(used) == t.objName(obj)
+			}
+			return st.Label == nil // labeled break/continue would mis-bind
+		case *ast.LabeledStmt:
+			return walkStmt(st.Stmt, inLoop)
+		case *ast.BlockStmt:
+			return walkStmts(st.List, inLoop)
+		case *ast.IfStmt:
+			return walkStmts(st.Body.List, inLoop) && (st.Else == nil || walkStmt(st.Else, inLoop))
+		case *ast.ForStmt:
+			return walkStmts(st.Body.List, true)
+		case *ast.RangeStmt:
+			return walkStmts(st.Body.List, true)
+		case *ast.SwitchStmt:
+			for _, c := range st.Body.List {
+				if cc, ok := c.(*ast.CaseClause); ok && !walkStmts(cc.Body, inLoop) {
+					return false
+				}
+			}
+			return true
+		case *ast.TypeSwitchStmt:
+			for _, c := range st.Body.List {
+				if cc, ok := c.(*ast.CaseClause); ok && !walkStmts(cc.Body, inLoop) {
+					return false
+				}
+			}
+			return true
+		case *ast.SelectStmt:
+			for _, c := range st.Body.List {
+				if cc, ok := c.(*ast.CommClause); ok && !walkStmts(cc.Body, inLoop) {
+					return false
+				}
+			}
+			return true
+		}
+		return true
+	}
+	return walkStmts(list, false)
+}
+
 func (t *pkgT) stmt(s ast.Stmt) {
 	switch s := s.(type) {
 	case *ast.ExprStmt:
@@ -37,7 +167,7 @@ func (t *pkgT) stmt(s ast.Stmt) {
 		t.emitAssign(s)
 	case *ast.IncDecStmt:
 		if ix, ok := ast.Unparen(s.X).(*ast.IndexExpr); ok {
-			if _, pm := isPMap(t.typeOf(ix.X)); pm {
+			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 				op := "+"
 				if s.Tok.String() == "--" {
 					op = "-"
@@ -45,6 +175,14 @@ func (t *pkgT) stmt(s ast.Stmt) {
 				t.pmapStore(ix, t.expr(ix)+" "+op+" 1")
 				return
 			}
+		}
+		if _, ok := t.foreignGlobalObj(s.X); ok {
+			op := "+"
+			if s.Tok.String() == "--" {
+				op = "-"
+			}
+			t.globalStore(s.X, t.expr(s.X)+" "+op+" 1")
+			return
 		}
 		t.p("%s%s", t.expr(s.X), s.Tok.String())
 	case *ast.DeclStmt:
@@ -80,6 +218,11 @@ func (t *pkgT) stmt(s ast.Stmt) {
 		case token.CONTINUE:
 			t.p("continue%s", lbl)
 		case token.GOTO:
+			if t.redoVLabel != "" && lbl == " "+t.redoVLabel {
+				t.p("continue %s", t.redoVLabel) // re-enter the wrapper loop
+				return
+			}
+			t.warn(s, "goto may miscompile in V (backward jumps and jumps over declarations are broken)")
 			t.p("goto%s", lbl)
 		case token.FALLTHROUGH:
 			t.warn(s, "fallthrough not supported here")
@@ -100,7 +243,7 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.GoStmt:
 		t.emitGo(s)
 	case *ast.SendStmt:
-		t.p("%s <- %s", t.expr(s.Chan), t.sendValue(s.Value))
+		t.emitSend(s)
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
@@ -285,8 +428,10 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s)) {
-			// V rejects derefs in parallel assignment: go through temps
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs)) {
+			// V rejects derefs in parallel assignment, foreign globals must
+			// store through their setters, and call results cannot be
+			// assigned twice: go through temps
 			var tmps []string
 			for i, r := range s.Rhs {
 				tmp := t.tmp("pa")
@@ -320,11 +465,16 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		t.p("%s &= ~(%s)", t.expr(s.Lhs[0]), t.expr(s.Rhs[0]))
 	default:
 		if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
-			if _, pm := isPMap(t.typeOf(ix.X)); pm {
+			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 				op := strings.TrimSuffix(s.Tok.String(), "=")
 				t.pmapStore(ix, t.expr(ix)+" "+op+" ("+t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)+")")
 				return
 			}
+		}
+		if _, ok := t.foreignGlobalObj(s.Lhs[0]); ok {
+			op := strings.TrimSuffix(s.Tok.String(), "=")
+			t.globalStore(s.Lhs[0], t.expr(s.Lhs[0])+" "+op+" ("+t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)+")")
+			return
 		}
 		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
 	}
@@ -346,15 +496,7 @@ func (t *pkgT) isSelfReslice(l, base ast.Expr) bool {
 // silently extending matches the common reuse idiom).
 func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 	st := t.typeOf(l).Underlying().(*types.Slice)
-	elem := t.vType(st.Elem())
-	tps := ""
-	if hasTypeParam(st.Elem()) {
-		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
-	}
-	fn := "go2v_reslice_" + mangle(elem)
-	if _, done := t.helpers[fn]; !done {
-		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(a []%s%s, lo int, hi int) []%s {\n\tmut r := unsafe { a }\n\tif hi > r.len {\n\t\tr << []%s{len: hi - r.len}\n\t}\n\treturn r[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
-	}
+	fn := t.resliceFn(st)
 	intOf := func(e ast.Expr) string {
 		s := t.expr(e)
 		if b, ok := t.typeOf(e).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 && b.Kind() == types.Int {
@@ -366,12 +508,16 @@ func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 	if sl.Low != nil {
 		lo = intOf(sl.Low)
 	}
-	t.emitStore(l, fn+"("+t.expr(sl.X)+", "+lo+", "+intOf(sl.High)+")")
+	base := "mut " + t.expr(sl.X)
+	t.emitStore(l, fn+"("+base+", "+lo+", "+intOf(sl.High)+")")
 }
 
 // emitStore assigns val to an lvalue.
 func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if t.pmapStore(l, val) {
+		return
+	}
+	if t.globalStore(l, val) {
 		return
 	}
 	if st, ok := ast.Unparen(l).(*ast.StarExpr); ok && t.derefdIdent(st.X) {
@@ -395,8 +541,11 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
 		switch ast.Unparen(l).(type) {
 		case *ast.IndexExpr, *ast.SelectorExpr:
-			// V cannot prove the pointer escapes to the heap
-			t.p("unsafe { %s = %s }", t.lvalueExpr(l), val)
+			// V cannot prove the pointer escapes to the heap; strip nested
+			// unsafe{nil} - V rejects unsafe inside unsafe
+			t.p("unsafe { %s = %s }",
+				strings.ReplaceAll(t.lvalueExpr(l), "unsafe { nil }", "nil"),
+				strings.ReplaceAll(val, "unsafe { nil }", "nil"))
 			return
 		}
 	}
@@ -427,7 +576,7 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 		return false
 	}
 	if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
-		if _, pm := isPMap(t.typeOf(ix.X)); pm {
+		if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 			return false // PMap reads return copies
 		}
 	}
@@ -478,7 +627,7 @@ func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) 
 	m := t.expr(r.X)
 	k := t.valueExpr(r.Index, mt.Key(), false)
 	vl, okl := s.Lhs[0], s.Lhs[1]
-	if _, pm := isPMap(mt); pm {
+	if _, pm := t.isPMap(mt); pm {
 		lv, lo := t.lhsName(vl, define), t.lhsName(okl, define)
 		op := "="
 		if define && (t.isNewDef(vl) || t.isNewDef(okl)) {
@@ -673,6 +822,16 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 	t.p("%s %s %s", strings.Join(names, ", "), op, rhs)
 }
 
+// stripTemplateOr removes a trailing `or { zero }` that a mapped-method
+// template appended to a result call, so the V propagate shorthand
+// `call!` can be attached to the bare call.
+func (t *pkgT) stripTemplateOr(c string) string {
+	if orIdx := strings.LastIndex(c, " or {"); orIdx >= 0 && strings.HasSuffix(c, "}") {
+		return c[:orIdx]
+	}
+	return c
+}
+
 // emitPattern emits a folded `call or { body }` form.
 func (t *pkgT) emitPattern(pat *errPattern) {
 	as := pat.assign
@@ -682,11 +841,11 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 	c := t.rawExpr(call)
 	var rhs string
 	if t.isPropagateOnly(pat.ifs.Body, pat.errObj) {
-		rhs = c + "!"
+		rhs = t.stripTemplateOr(c) + "!"
 	} else {
 		saved := t.out
 		savedInd := t.ind
-		t.out = newBuf()
+		t.out = &bytes.Buffer{}
 		t.ind = savedInd + 1
 		if t.fn.errRename == nil {
 			t.fn.errRename = map[types.Object]string{}
@@ -760,7 +919,7 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	// result function
 	if len(results) == 1 && sig.Results().Len() > 1 {
 		// return f() where f returns the same tuple
-		t.p("return %s!", t.rawExpr(results[0]))
+		t.p("return %s!", t.stripTemplateOr(t.rawExpr(results[0])))
 		return
 	}
 	if len(results) == 0 {
@@ -1007,7 +1166,7 @@ func (t *pkgT) simpleStmt(s ast.Stmt) (string, bool) {
 	}
 	saved := t.out
 	savedInd := t.ind
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = 0
 	t.stmt(s)
 	out := strings.TrimSpace(t.out.String())
@@ -1106,7 +1265,7 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			t.p("%sfor %s, %s in %s {", lbl, k, v, x)
 		}
 	case *types.Map:
-		if _, pm := isPMap(xt); pm {
+		if _, pm := t.isPMap(xt); pm {
 			pk := t.tmp("pk")
 			vv := v
 			if vv == "_" && k == "_" {
@@ -1623,7 +1782,7 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 			at = pt
 		}
 		mutArg := sig != nil && i < sig.Params().Len() && t.mutParam[sig.Params().At(i)] && !t.copyParm[sig.Params().At(i)]
-		if _, pm := isPMap(t.typeOf(a)); pm {
+		if _, pm := t.isPMap(t.typeOf(a)); pm {
 			mutArg = true // PMap operations take a mut receiver
 		}
 		if mutArg {

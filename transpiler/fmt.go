@@ -26,20 +26,26 @@ type fmtFlags struct {
 	prec  string // "" when absent, otherwise ".N"
 	minus bool
 	zero  bool
+	hash  bool // %#v: Go-syntax rendering (also %#x/%#o/%#X prefixes, %#q backquotes)
+	space bool // " ": sign-space on integers, per-byte hex on strings/[]byte
 }
 
 func flagsOf(p fmtPiece) fmtFlags {
-	return fmtFlags{width: p.width, prec: p.prec, minus: strings.Contains(p.flags, "-"), zero: strings.Contains(p.flags, "0")}
+	return fmtFlags{width: p.width, prec: p.prec, minus: strings.Contains(p.flags, "-"), zero: strings.Contains(p.flags, "0"), hash: strings.Contains(p.flags, "#"), space: strings.Contains(p.flags, " ")}
 }
 
 func (f fmtFlags) plain() bool { return f.width == "" && f.prec == "" }
 
 // key renders the flags for use inside a helper name ("" when default).
 func (f fmtFlags) key() string {
-	if f.plain() && !f.minus && !f.zero {
+	if f.plain() && !f.minus && !f.zero && !f.hash {
 		return ""
 	}
-	k := "w" + f.width + strings.Replace(f.prec, ".", "p", 1)
+	k := ""
+	if f.hash {
+		k += "h"
+	}
+	k += "w" + f.width + strings.Replace(f.prec, ".", "p", 1)
 	if f.minus {
 		k += "m"
 	}
@@ -156,8 +162,8 @@ func (t *pkgT) fmtFinish(x string, strish bool, f fmtFlags) string {
 		x = "go2v_trunc(" + x + ", " + n + ")"
 	}
 	if f.width != "" {
-		t.addHelper("pad", "fn go2v_pad(s string, w int, left bool) string {\n\tn := s.runes().len\n\tif n >= w {\n\t\treturn s\n\t}\n\tif left {\n\t\treturn s + ' '.repeat(w - n)\n\t}\n\treturn ' '.repeat(w - n) + s\n}\n")
-		x = fmt.Sprintf("go2v_pad(%s, %s, %v)", x, f.width, f.minus)
+		t.addHelper("pad", "fn go2v_pad(s string, w int, left bool, zero bool) string {\n\tn := s.runes().len\n\tif n >= w {\n\t\treturn s\n\t}\n\tch := if zero { '0' } else { ' ' }\n\tif left {\n\t\treturn s + ch.repeat(w - n)\n\t}\n\treturn ch.repeat(w - n) + s\n}\n")
+		x = fmt.Sprintf("go2v_pad(%s, %s, %v, %v)", x, f.width, f.minus, f.zero)
 	}
 	return x
 }
@@ -212,7 +218,7 @@ func validLeafVerb(t *pkgT, tt types.Type, verb rune) bool {
 	case b.Info()&types.IsInteger != 0:
 		return verb == 'd' || verb == 'c' || verb == 'o' || verb == 'b' || verb == 'x' || verb == 'X' || verb == 'q' || verb == 'U'
 	case b.Info()&types.IsFloat != 0:
-		return verb == 'f' || verb == 'F' || verb == 'e' || verb == 'E' || verb == 'g' || verb == 'G' || verb == 'x' || verb == 'X'
+		return verb == 'f' || verb == 'F' || verb == 'e' || verb == 'E' || verb == 'g' || verb == 'G' || verb == 'x' || verb == 'X' || verb == 'b'
 	}
 	return true
 }
@@ -243,11 +249,14 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		}
 		return t.fmtFinish(m, true, f)
 	}
+	if f.hash && verb == 'v' {
+		return t.fmtHash(x, tt, f)
+	}
 	if !validLeafVerb(t, tt, verb) {
 		return t.fmtBad(x, tt, verb, plus, f)
 	}
 	if verb == 'v' || verb == 's' || verb == 'q' || verb == 'x' || verb == 'X' {
-		if _, pm := isPMap(tt); pm {
+		if _, pm := t.isPMap(tt); pm {
 			for _, mn := range []string{"Error", "String"} {
 				if obj, _, _ := types.LookupFieldOrMethod(tt, true, t.pkg, mn); obj != nil {
 					if f2, ok := obj.(*types.Func); ok {
@@ -318,6 +327,42 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			return t.fmtFinish(x+".str()", false, f)
 		case u.Info()&types.IsFloat != 0:
 			t.ensureFloatHelper()
+			if verb == 'x' || verb == 'X' {
+				// hexadecimal float: exact mantissa, renormalized subnormals;
+				// with precision: fixed digit count, half-even rounding —
+				// both from the shared go2v module (strconv fmtX port)
+				t.ensureHexfloatHelper()
+				upper := strconv.FormatBool(verb == 'X')
+				if f.prec != "" {
+					n := strings.TrimPrefix(f.prec, ".")
+					if u.Kind() == types.Float32 {
+						return t.fmtFinish("go2v.fmt_hexfloat32("+x+", "+n+", "+upper+")", false, f)
+					}
+					return t.fmtFinish("go2v.fmt_hexfloat64("+x+", "+n+", "+upper+")", false, f)
+				}
+				if u.Kind() == types.Float32 {
+					return t.fmtFinish("go2v.fmt_hexfloat32("+x+", -1, "+upper+")", false, f)
+				}
+				return t.fmtFinish("go2v.fmt_hexfloat64("+x+", -1, "+upper+")", false, f)
+			}
+			if verb == 'b' {
+				// decimal mantissa times a power of two
+				t.ensureHexfloatHelper()
+				if u.Kind() == types.Float32 {
+					return t.fmtFinish("go2v.fmt_bfloat32("+x+")", false, f)
+				}
+				return t.fmtFinish("go2v.fmt_bfloat64("+x+")", false, f)
+			}
+			if (verb == 'v' || verb == 'g' || verb == 'G') && f.prec != "" {
+				// %.Nv behaves like %.Ng: prec significant digits,
+				// half-even rounding on the exact value
+				t.ensurePrecHelper()
+				n := strings.TrimPrefix(f.prec, ".")
+				if u.Kind() == types.Float32 {
+					return t.fmtFinish("go2v.fmt_g_prec32("+x+", "+n+")", false, f)
+				}
+				return t.fmtFinish("go2v.fmt_g_prec64("+x+", "+n+")", false, f)
+			}
 			switch verb {
 			case 'f', 'F':
 				prec := f.prec
@@ -345,8 +390,11 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			// i64-cast when V cannot format the type directly
 			vt := t.vType(tt)
 			vx := x
-			if _, named := tt.(*types.Named); named || vt == "rune" || vt == "u8" {
+			if _, named := tt.(*types.Named); named || vt == "u8" {
 				vx = "i64(" + x + ")"
+			}
+			if vt == "rune" {
+				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			switch verb {
 			case 'c':
@@ -355,7 +403,18 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				t.ensureQuoteHelper()
 				return t.fmtFinish("go2v_quote_rune(rune("+x+"))", false, f)
 			case 'x', 'X', 'o', 'b':
-				return "'${" + vx + ":" + f.spec() + string(verb) + "}'"
+				r := "'${" + vx + ":" + f.spec() + string(verb) + "}'"
+				if f.hash && verb != 'b' {
+					t.addHelper("hashp", "fn go2v_hashp(s string, p string) string {\n\tif s.starts_with('-') {\n\t\treturn '-' + p + s[1..]\n\t}\n\treturn p + s\n}\n")
+					pfx := "0x"
+					if verb == 'X' {
+						pfx = "0X"
+					} else if verb == 'o' {
+						pfx = "0"
+					}
+					r = "go2v_hashp(" + r + ", '" + pfx + "')"
+				}
+				return r
 			case 'U':
 				return t.fmtFinish("'U+' + '${i64("+x+"):04X}'", false, f)
 			case 'd':
@@ -364,14 +423,32 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				}
 				return "'${" + vx + ":" + f.spec() + "d}'"
 			}
-			// 'v'
+			// 'v' (the + flag never signs %v, even for integers)
+			// precision on integers means minimum digits, zero-padded
+			dig := ""
+			if f.prec != "" {
+				t.addHelper("digpad", "fn go2v_digpad(s string, n int) string {\n\tif s.len >= n {\n\t\treturn s\n\t}\n\treturn '0'.repeat(n - s.len) + s\n}\n")
+				dig = "go2v_digpad(" + "$STR" + ", " + strings.TrimPrefix(f.prec, ".") + ")"
+			}
 			if vt == "rune" || vt == "u8" {
-				return t.fmtFinish("int("+x+").str()", false, f)
+				s := "int(" + x + ").str()"
+				if dig != "" {
+					s = strings.Replace(dig, "$STR", s, 1)
+				}
+				return t.fmtFinish(s, false, f)
 			}
 			if _, named := tt.(*types.Named); named {
-				return t.fmtFinish(t.vType(u)+"("+x+").str()", false, f)
+				s := t.vType(u) + "(" + x + ").str()"
+				if dig != "" {
+					s = strings.Replace(dig, "$STR", s, 1)
+				}
+				return t.fmtFinish(s, false, f)
 			}
-			return t.fmtFinish(x+".str()", false, f)
+			s := x + ".str()"
+			if dig != "" {
+				s = strings.Replace(dig, "$STR", s, 1)
+			}
+			return t.fmtFinish(s, false, f)
 		}
 	case *types.Pointer:
 		if _, isStruct := u.Elem().Underlying().(*types.Struct); isStruct {
@@ -408,6 +485,9 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			case 'q':
 				return t.fmtQuote(x+".bytestr()", f)
 			case 'x', 'X':
+				if f.space {
+					return t.fmtFinish(t.hexspace(x+".bytestr()", false), false, f)
+				}
 				h := x + ".hex()"
 				if verb == 'X' {
 					h += ".to_upper()"
@@ -425,7 +505,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		return name + "(" + x + ")"
 	case *types.Map:
 		name := t.fmtHelperName(tt, verb, plus, f)
-		if pm, ok := isPMap(tt); ok {
+		if pm, ok := t.isPMap(tt); ok {
 			if _, done := t.helpers[name]; !done {
 				t.addHelper(name, "")
 				// unsorted: identity keys have no stable order
@@ -460,7 +540,18 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
 					}
 				} else {
-					p = t.fmtOf("s."+t.objName(fld), fld.Type(), verb, plus, f)
+					// Go's + flag adds field names, never signs: propagate it
+					// only into (pointers to) struct fields
+					fp := false
+					fu := fld.Type().Underlying()
+					if _, ok := fu.(*types.Struct); ok {
+						fp = plus
+					} else if pt, ok := fu.(*types.Pointer); ok {
+						if _, ok := pt.Elem().Underlying().(*types.Struct); ok {
+							fp = plus
+						}
+					}
+					p = t.fmtOf("s."+t.objName(fld), fld.Type(), verb, fp, f)
 				}
 				if plus {
 					p = vQuote(fld.Name()+":") + " + " + p
@@ -517,7 +608,12 @@ func (f fmtFlags) specWithoutPrec() string {
 }
 
 func (t *pkgT) fmtHelperName(tt types.Type, verb rune, plus bool, f fmtFlags) string {
+	// V forbids uppercase letters in function names, so uppercase verbs get
+	// a decimal code suffix to stay unique against their lowercase twin.
 	suffix := string(verb)
+	if verb >= 'A' && verb <= 'Z' {
+		suffix = string(verb-'A'+'a') + strconv.Itoa(int(verb))
+	}
 	if plus {
 		suffix += "p"
 	}
@@ -564,6 +660,29 @@ func anyNamedOk(named *types.Named) bool {
 	switch named.Underlying().(type) {
 	case *types.Struct:
 		return true
+	}
+	return false
+}
+
+// mentionsArray reports whether tt is or contains a fixed array type: V's
+// parser cannot pass slice-of-array types as generic arguments
+// (unbox2[Any, []][2]string] reads as two index expressions).
+func mentionsArray(tt types.Type) bool {
+	switch x := tt.(type) {
+	case *types.Array:
+		return true
+	case *types.Slice:
+		return mentionsArray(x.Elem())
+	case *types.Map:
+		return mentionsArray(x.Key()) || mentionsArray(x.Elem())
+	case *types.Pointer:
+		return mentionsArray(x.Elem())
+	case *types.Struct:
+		for i := 0; i < x.NumFields(); i++ {
+			if mentionsArray(x.Field(i).Type()) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -634,10 +753,10 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 		}
 		// Pointer/interface-keyed maps become private synthesized PMap
 		// structs, which unbox2 monomorphization cannot name either.
-		if _, pm := isPMap(tt); pm {
+		if _, pm := t.isPMap(tt); pm {
 			continue
 		}
-		if mentionsAnon(tt) || anyArmUnsafe(tt) {
+		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) {
 			continue
 		}
 		if !types.AssignableTo(tt, iface) || !t.visibleType(tt) {
@@ -696,6 +815,171 @@ func (t *pkgT) visibleType(tt types.Type) bool {
 	return false
 }
 
+// hashStringExpr renders a string-typed expression as a plain V string
+// (named string types are cast), for %q/#q handling.
+func (t *pkgT) hashStringExpr(x string, tt types.Type) string {
+	if _, named := tt.(*types.Named); named {
+		if strings.HasSuffix(x, ")") {
+			return "'${" + x + "}'" // V cannot cast a call result by address
+		}
+		return "string(" + x + ")"
+	}
+	return x
+}
+
+// hexspace renders per-byte hex with single spaces (Go's "% x"/"% X" on
+// strings and byte slices; lowercase even for %X, matching fmt's quirk).
+func (t *pkgT) hexspace(expr string, upper bool) string {
+	t.addHelper("hexspace", "fn go2v_hexspace(s string, upper bool) string {\n\tmut parts := []string{}\n\tfor b in s.bytes() {\n\t\tmut h := '${b:02x}'\n\t\tif upper {\n\t\t\th = h.to_upper()\n\t\t}\n\t\tparts << h\n\t}\n\treturn parts.join(' ')\n}\n")
+	return "go2v_hexspace(" + expr + ", false)"
+}
+
+// spaceSign prefixes a space to non-negative signed renderings (Go's space
+// flag).
+func (t *pkgT) spaceSign(expr string) string {
+	t.addHelper("spacesign", "fn go2v_sp(s string) string {\n\tif s.starts_with('-') || s.starts_with('+') || s.starts_with(' ') {\n\t\treturn s\n\t}\n\treturn ' ' + s\n}\n")
+	return "go2v_sp(" + expr + ")"
+}
+
+// hashPrefix wraps an integer/byte-string rendering with Go's %#x/%#X/%#o
+// prefix, placed after any sign.
+func (t *pkgT) hashPrefix(expr string, pfx string) string {
+	t.addHelper("hashp", "fn go2v_hashp(s string, p string) string {\n\tif s.starts_with('-') {\n\t\treturn '-' + p + s[1..]\n\t}\n\treturn p + s\n}\n")
+	return "go2v_hashp(" + expr + ", '" + pfx + "')"
+}
+
+// fmtHash renders Go-syntax (%#v) output for concrete types: structs as
+// main.Point{X:1, Y:2}, slices/maps/arrays as Go literals with ", "
+// separators, []byte elements as 0x-hex, named basic types bare, and no
+// String()/Error() invocation.
+func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		if u.Info()&types.IsString != 0 {
+			t.ensureQuoteHelper()
+			return t.fmtFinish("go2v_quote("+t.hashStringExpr(x, tt)+")", false, f)
+		}
+		if u.Info()&types.IsBoolean != 0 {
+			return t.fmtFinish(x+".str()", false, f)
+		}
+		if u.Info()&types.IsFloat != 0 {
+			t.ensureFloatHelper()
+			if u.Kind() == types.Float32 {
+				return t.fmtFinish("go2v_fmt_f32("+x+")", false, f)
+			}
+			return t.fmtFinish("go2v_fmt_f64(f64("+x+"))", false, f)
+		}
+		if u.Info()&types.IsInteger != 0 {
+			vt := t.vType(tt)
+			if vt == "rune" || vt == "u8" {
+				return t.fmtFinish("int("+x+").str()", false, f)
+			}
+			if _, named := tt.(*types.Named); named {
+				return t.fmtFinish(t.vType(u)+"("+x+").str()", false, f)
+			}
+			return t.fmtFinish(x+".str()", false, f)
+		}
+	case *types.Interface:
+		// dynamic types resolve through the enumerated any-helper with
+		// hash-flavored arms
+		return t.fmtIface(x, tt, 'v', false, f)
+	case *types.Slice:
+		elem := u.Elem()
+		byteElem := false
+		if b, ok := elem.Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+			byteElem = true
+		}
+		hdr := goTypeName(tt)
+		if byteElem {
+			if _, named := tt.(*types.Named); !named {
+				// Go's %#v spells plain byte slices as []byte (unlike %T's []uint8)
+				hdr = "[]byte"
+			}
+		}
+		name := t.fmtHelperName(tt, 'v', false, f)
+		if _, done := t.helpers[name]; !done {
+			t.addHelper(name, "")
+			var elemExpr string
+			if byteElem {
+				elemExpr = "'0x' + '${x:02x}'"
+			} else {
+				elemExpr = t.fmtOf("x", elem, 'v', false, f)
+			}
+			t.helpers[name] = fmt.Sprintf("fn %s(a %s) string {\n\tmut parts := []string{}\n\tfor x in a {\n\t\tparts << %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, t.vType(tt), elemExpr, hdr)
+		}
+		return name + "(" + x + ")"
+	case *types.Array:
+		elem := u.Elem()
+		byteElem := false
+		if b, ok := elem.Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+			byteElem = true
+		}
+		name := t.fmtHelperName(tt, 'v', false, f)
+		if _, done := t.helpers[name]; !done {
+			t.addHelper(name, "")
+			var elemExpr string
+			if byteElem {
+				elemExpr = "'0x' + '${x:02x}'"
+			} else {
+				elemExpr = t.fmtOf("x", elem, 'v', false, f)
+			}
+			hdr := goTypeName(tt)
+			if byteElem {
+				hdr = "[" + strconv.FormatInt(u.Len(), 10) + "]byte"
+			}
+			t.helpers[name] = fmt.Sprintf("fn %s(a %s) string {\n\tmut parts := []string{}\n\tfor x in a {\n\t\tparts << %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, t.vType(tt), elemExpr, hdr)
+		}
+		return name + "(" + x + ")"
+	case *types.Map:
+		if _, pm := t.isPMap(tt); pm {
+			// identity-keyed maps keep the plain rendering
+			return t.fmtOf(x, tt, 'v', false, fmtFlags{})
+		}
+		name := t.fmtHelperName(tt, 'v', false, f)
+		if _, done := t.helpers[name]; !done {
+			t.addHelper(name, "")
+			arg := t.vType(tt)
+			kExpr := t.fmtOf("k", u.Key(), 'v', false, f)
+			vExpr := t.fmtOf("m[k]", u.Elem(), 'v', false, f)
+			t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort()\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, arg, kExpr, vExpr, goTypeName(tt))
+		}
+		return name + "(" + x + ")"
+	case *types.Struct:
+		if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil && (!t.isTranslated(named.Obj().Pkg().Path()) || (named.Obj().Pkg() != t.pkg && !named.Obj().Exported())) {
+			return "'{}'"
+		}
+		name := t.fmtHelperName(tt, 'v', false, f)
+		if _, done := t.helpers[name]; !done {
+			t.addHelper(name, "")
+			var parts []string
+			for i := 0; i < u.NumFields(); i++ {
+				fld := u.Field(i)
+				var p string
+				if _, isPtr := fld.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(fld.Type(), "String") && !t.hasMethod(fld.Type(), "Error") {
+					if fld.Embedded() {
+						p = "'0x' + u64(voidptr(&s." + t.objName(fld) + ")).hex()"
+					} else {
+						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
+					}
+				} else {
+					p = t.fmtOf("s."+t.objName(fld), fld.Type(), 'v', false, f)
+				}
+				parts = append(parts, vQuote(fld.Name()+":")+" + "+p)
+			}
+			joined := "''"
+			if len(parts) > 0 {
+				joined = "[" + strings.Join(parts, ", ") + "].join(', ')"
+			}
+			t.helpers[name] = fmt.Sprintf("fn %s(s_ %s) string {\n\tmut s := unsafe { s_ }\n\treturn '%s{' + %s + '}'\n}\n", name, t.vType(tt), goTypeName(tt), joined)
+		}
+		return name + "(" + x + ")"
+	case *types.Pointer:
+		// Go prints (*main.T)(0x…): addresses cannot match, keep plain form
+		return t.fmtOf(x, tt, 'v', false, fmtFlags{})
+	}
+	return t.fmtOf(x, tt, 'v', false, fmtFlags{})
+}
+
 // fmtIface formats an interface value by testing for known implementers.
 func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool, f fmtFlags) string {
 	iface := tt.Underlying().(*types.Interface)
@@ -748,6 +1032,29 @@ func (t *pkgT) hasMethod(tt types.Type, name string) bool {
 		}
 	}
 	return false
+}
+
+// ensurePrecHelper adds Go's exact decimal rounding for floats:
+// %.Nv/%.Ng (precision = significant digits, half-even ties, trailing
+// zeros stripped, %e/%f style switch at the same thresholds as strconv)
+// and exact %f with fixed decimals. The value m*2^e2 is expanded into a
+// little-endian decimal digit array by multiplying with 2 or 5 per binary
+// exponent step, which is exact by construction.
+// ensurePrecHelper marks the go2v import: %.Nf/%.Ne/%.Ng precision
+// rendering delegates to the shared exact-decimal engine in the go2v
+// module (fmt_g_prec64/fmt_f_prec64/fmt_e_prec64 and f32 variants).
+func (t *pkgT) ensurePrecHelper() {
+	t.imports["go2v"] = true
+}
+
+// ensureHexfloatHelper adds Go's %x/%X hexadecimal float rendering:
+// normalized 0x1.<frac>p<exp> with the exact mantissa (trailing zero
+// nibbles stripped), subnormals renormalized like Go.
+// ensureHexfloatHelper marks the go2v import: %x/%X/%b on floats render
+// through the shared strconv-fmtX port in the go2v module
+// (fmt_hexfloat64/fmt_hexfloat32/fmt_bfloat64/fmt_bfloat32).
+func (t *pkgT) ensureHexfloatHelper() {
+	t.imports["go2v"] = true
 }
 
 func (t *pkgT) ensureFloatHelper() {
@@ -950,12 +1257,18 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 	case 'd':
 		if basic != nil && basic.Info()&types.IsInteger != 0 {
 			vx := x
-			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
+			if _, named := tt.(*types.Named); named || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+			}
+			if t.vType(tt) == "rune" {
+				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			if strings.Contains(p.flags, "+") {
 				t.addHelper("plus", "fn go2v_plus(n i64) string {\n\treturn if n >= 0 { '+' + n.str() } else { n.str() }\n}\n")
-				return t.fmtFinish("go2v_plus(i64("+x+"))", false, f)
+				return t.fmtFinish("go2v_plus(i64(int("+x+")))", false, f)
+			}
+			if f.space {
+				return t.fmtFinish(t.spaceSign(vx+".str()"), false, f)
 			}
 			if f.plain() {
 				return vx + ".str()"
@@ -965,25 +1278,48 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, 'd', false, f)
 	case 'f', 'F':
 		if basic != nil && basic.Info()&types.IsFloat != 0 {
-			prec := p.prec
-			if prec == "" {
-				prec = ".6"
+			t.ensurePrecHelper()
+			n := strings.TrimPrefix(p.prec, ".")
+			if n == "" {
+				n = "6"
 			}
-			return "'${f64(" + x + "):" + f.specWithoutPrec() + prec + "f}'"
+			if basic.Kind() == types.Float32 {
+				return t.fmtFinish("go2v.fmt_f_prec32("+x+", "+n+")", false, f)
+			}
+			return t.fmtFinish("go2v.fmt_f_prec64("+x+", "+n+")", false, f)
 		}
 		return t.fmtOf(x, tt, p.verb, plus, f)
 	case 'e', 'E':
 		if basic != nil && basic.Info()&types.IsFloat != 0 {
-			prec := p.prec
-			if prec == "" {
-				prec = ".6"
+			t.ensurePrecHelper()
+			n := strings.TrimPrefix(p.prec, ".")
+			if n == "" {
+				n = "6"
 			}
-			return "'${f64(" + x + "):" + f.specWithoutPrec() + prec + string(p.verb) + "}'"
+			if basic.Kind() == types.Float32 {
+				return t.fmtFinish("go2v.fmt_e_prec32("+x+", "+n+", "+strconv.FormatBool(p.verb == 'E')+")", false, f)
+			}
+			return t.fmtFinish("go2v.fmt_e_prec64("+x+", "+n+", "+strconv.FormatBool(p.verb == 'E')+")", false, f)
 		}
 		return t.fmtOf(x, tt, p.verb, plus, f)
 	case 'g', 'G':
 		if basic != nil && basic.Info()&types.IsFloat != 0 {
+			if p.prec != "" {
+				t.ensurePrecHelper()
+				n := strings.TrimPrefix(p.prec, ".")
+				if basic.Kind() == types.Float32 {
+					return t.fmtFinish("go2v.fmt_g_prec32("+x+", "+n+")", false, f)
+				}
+				r := "go2v.fmt_g_prec64(" + x + ", " + n + ")"
+				if p.verb == 'G' {
+					r += ".replace('e', 'E')"
+				}
+				return t.fmtFinish(r, false, f)
+			}
 			t.ensureFloatHelper()
+			if basic.Kind() == types.Float32 {
+				return t.fmtFinish("go2v_fmt_f32("+x+")", false, f)
+			}
 			return t.fmtFinish("go2v_fmt_f64(f64("+x+"))", false, f)
 		}
 		return t.fmtOf(x, tt, p.verb, plus, f)
@@ -1002,12 +1338,25 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			t.ensureQuoteHelper()
 			return t.fmtFinish("go2v_quote_rune(rune("+x+"))", false, f)
 		}
+		if f.hash {
+			// %#q: backquoted when the string can be raw
+			t.ensureQuoteHelper()
+			ex := t.hashStringExpr(x, tt)
+			t.addHelper("bq", "fn go2v_backquote(s string) string {\n\tif s.contains(\"`\") || s.contains(\"\\n\") || s.contains(\"\\r\") {\n\t\treturn go2v_quote(s)\n\t}\n\treturn \"`\" + s + \"`\"\n}\n")
+			return t.fmtFinish("go2v_backquote("+ex+")", false, f)
+		}
 		return t.fmtOf(x, tt, 'q', false, f)
 	case 'x', 'X':
 		if basic != nil && basic.Info()&types.IsString != 0 {
+			if f.space {
+				return t.fmtFinish(t.hexspace(x, false), false, f)
+			}
 			h := x + ".bytes().hex()"
 			if p.verb == 'X' {
 				h += ".to_upper()"
+			}
+			if f.hash {
+				h = t.hashPrefix(h, "0x")
 			}
 			return t.fmtFinish(h, false, f)
 		}
@@ -1016,7 +1365,18 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
 			}
-			return "'${" + vx + ":" + f.spec() + string(p.verb) + "}'"
+			r := "'${" + vx + ":" + f.spec() + string(p.verb) + "}'"
+			if f.hash {
+				pfx := "0x"
+				if p.verb == 'X' {
+					pfx = "0X"
+				}
+				r = t.hashPrefix(r, pfx)
+			}
+			if f.space {
+				r = t.spaceSign(r)
+			}
+			return r
 		}
 		return t.fmtOf(x, tt, p.verb, plus, f)
 	case 'o':
@@ -1026,9 +1386,17 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 				vx = "i64(" + x + ")"
 			}
 			if f.plain() {
-				return "'${" + x + ":o}'"
+				r := "'${" + x + ":o}'"
+				if f.hash {
+					r = t.hashPrefix(r, "0")
+				}
+				return r
 			}
-			return "'${" + vx + ":" + f.spec() + "o}'"
+			r := "'${" + vx + ":" + f.spec() + "o}'"
+			if f.hash {
+				r = t.hashPrefix(r, "0")
+			}
+			return r
 		}
 		return t.fmtOf(x, tt, 'o', false, f)
 	case 'b':
@@ -1045,23 +1413,47 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, 'b', false, f)
 	case 'U':
 		if basic != nil && basic.Info()&types.IsInteger != 0 {
-			return t.fmtFinish("'U+' + '${i64("+x+"):04X}'", false, f)
+			if strings.Contains(p.flags, "#") {
+				// Go %#U: U+XXXX 'c' (quote the printable form of the rune)
+				t.ensureQuoteHelper()
+				return t.fmtFinish("'U+' + '${i64(int("+x+")):04X}' + ' ' + go2v_quote_rune(rune(int("+x+")))", false, f)
+			}
+			return t.fmtFinish("'U+' + '${i64(int("+x+")):04X}'", false, f)
 		}
 		return t.fmtOf(x, tt, 'U', false, f)
 	case 'T':
 		if types.IsInterface(tt) && !isErrorType(tt) {
 			return t.fmtFinish(t.dynTypeName(x, tt), false, f)
 		}
-		return t.fmtFinish(vQuote(goTypeString(tt, t.pkg)), false, f)
+		return t.fmtFinish(vQuote(goTypeName(tt)), false, f)
 	case 'p':
 		if types.IsInterface(tt) {
+			// pointer identity of the boxed value (addresses are not
+			// reproducible across runtimes; only nil is goldenable)
 			t.imports["go2v"] = true
+			// the address source is wrapper-aware (a wrapped pointer
+			// unwraps to the original); width applies to the whole result
 			if name := t.pptrHelper(tt); name != "" {
-				return "'0x' + u64(" + name + "(" + x + ")).hex()"
+				return t.fmtFinish("'0x' + u64("+name+"("+x+")).hex()", false, f)
 			}
-			return "'0x' + u64(go2v.ikey(" + x + ")).hex()"
+			return t.fmtFinish("'0x' + u64(go2v.ikey("+x+")).hex()", false, f)
 		}
-		return "'0x' + u64(voidptr(" + x + ")).hex()"
+		if tt != nil {
+			if _, isPtr := tt.Underlying().(*types.Pointer); isPtr {
+				// nil prints 0x0 exactly like Go; live addresses differ
+				return t.fmtFinish("'0x' + u64(voidptr("+x+")).hex()", false, f)
+			}
+			switch tt.Underlying().(type) {
+			case *types.Slice, *types.Map, *types.Signature:
+				// Go prints &s[0]-style addresses: not goldenable, keep an
+				// address-shaped value
+				t.imports["go2v"] = true
+				return t.fmtFinish("'0x' + u64(go2v.ikey("+x+")).hex()", false, f)
+			}
+			// non-pointer operand: Go's %!p(type=value) marker
+			return t.fmtBad(x, tt, 'p', plus, f)
+		}
+		return t.fmtBad(x, tt, 'p', plus, f)
 	case 'w':
 		// fmt.Errorf's %w formats its error operand exactly like %v (the
 		// wrap chain itself is not represented in the V output).
@@ -1072,7 +1464,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, 'v', false, f)
 	}
 	t.warn(a, "unsupported verb %%%c", p.verb)
-	return t.fmtOf(x, tt, 'v', false, f)
+	// keep the original verb: Go renders unknown verbs as %!verb(type=…)
+	// markers, recursing into composites element by element
+	return t.fmtOf(x, tt, p.verb, false, f)
 }
 
 func goTypeString(tt types.Type, pkg *types.Package) string {
@@ -1083,6 +1477,8 @@ func goTypeString(tt types.Type, pkg *types.Package) string {
 // it: byte→uint8, rune→int32, package-qualified named types ("main.Point").
 func goTypeName(tt types.Type) string {
 	switch x := tt.(type) {
+	case *types.Alias:
+		return goTypeName(types.Unalias(x))
 	case *types.Basic:
 		switch x.Kind() {
 		case types.Byte:
@@ -1114,6 +1510,10 @@ func goTypeName(tt types.Type) string {
 			return "struct {}"
 		}
 		return "struct { " + strings.Join(fs, "; ") + " }"
+	case *types.Interface:
+		if x.Empty() {
+			return "interface {}"
+		}
 	}
 	return types.TypeString(tt, func(p *types.Package) string { return p.Name() })
 }
@@ -1129,6 +1529,10 @@ func (t *pkgT) ensureQuoteHelper() {
 			`+"`\\n`"+` { b << '\\n'.bytes() }
 			`+"`\\t`"+` { b << '\\t'.bytes() }
 			`+"`\\r`"+` { b << '\\r'.bytes() }
+			`+"`\\a`"+` { b << '\\a'.bytes() }
+			`+"`\\b`"+` { b << '\\b'.bytes() }
+			`+"`\\v`"+` { b << '\\v'.bytes() }
+			`+"`\\f`"+` { b << '\\f'.bytes() }
 			else {
 				if r < 32 || r == 127 {
 					b << '\\x'.bytes()
@@ -1245,15 +1649,115 @@ func (t *pkgT) dynSprintf(c *ast.CallExpr, fmtArg ast.Expr, args []ast.Expr) str
 	anyT := types.Universe.Lookup("any").Type()
 	var vs []string
 	for _, a := range args {
-		at := t.typeOf(a)
-		if at != nil && !types.IsInterface(at) && (t.hasMethod(at, "String") || t.hasMethod(at, "Error")) {
-			vs = append(vs, "go2v.Any("+t.fmtOf(t.expr(a), at, 'v', false, fmtFlags{})+")")
-			continue
-		}
-		vs = append(vs, t.valueExpr(a, anyT, false))
+		vs = append(vs, t.dynArgExpr(a, anyT))
 	}
 	if len(vs) == 0 {
 		return "go2v.sprintf(" + f + ", []go2v.Any{})"
 	}
 	return "go2v.sprintf(" + f + ", [" + strings.Join(vs, ", ") + "])"
+}
+
+// dynArgExpr renders one argument of a run-time format call. Basic values
+// pass through go2v.Any (fmt_arg knows them); composites, Stringer/error
+// values and non-empty interfaces are wrapped in a generated DynFormatter so
+// go2v.sprintf resolves every verb exactly like the static helpers do.
+func (t *pkgT) dynArgExpr(a ast.Expr, anyT types.Type) string {
+	at := t.typeOf(a)
+	if at == nil {
+		return t.valueExpr(a, anyT, false)
+	}
+	if isErrorType(at) {
+		return t.dynWrapper(at, t.expr(a))
+	}
+	if types.IsInterface(at) {
+		if isEmptyIface(at) {
+			return t.valueExpr(a, anyT, false) // resolved by fmt_arg at run time
+		}
+		return t.dynWrapper(at, t.expr(a))
+	}
+	if b, ok := at.Underlying().(*types.Basic); ok && !t.hasMethod(at, "String") && !t.hasMethod(at, "Error") {
+		_ = b
+		if _, named := at.(*types.Named); !named {
+			// unnamed basics box cleanly and fmt_arg knows them
+			return t.valueExpr(a, anyT, false)
+		}
+		// named basic: V aliases box under the underlying type's identity,
+		// which fmt_arg cannot see — wrap so every verb resolves
+		return t.dynWrapper(at, t.expr(a))
+	}
+	switch at.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Struct, *types.Pointer:
+		return t.dynWrapper(at, t.expr(a))
+	}
+	if t.hasMethod(at, "String") || t.hasMethod(at, "Error") {
+		return t.dynWrapper(at, t.expr(a))
+	}
+	return t.valueExpr(a, anyT, false)
+}
+
+// dynWrapper generates (once per type) a wrapper struct implementing
+// go2v.DynFormatter plus a verb-dispatcher that reuses the static per-type
+// helpers, and returns the boxed wrapper expression.
+func (t *pkgT) dynWrapper(ct types.Type, val string) string {
+	t.imports["go2v"] = true
+	id := mangle(t.vType(ct))
+	w := "Go2vDynFmt_" + id
+	d := "go2v_dyn_" + id
+	tn := "?"
+	if !isErrorType(ct) {
+		tn = goTypeName(ct)
+	}
+	// leaf-string types (error / Stringer / Errorer) render to a single
+	// string, so precision truncates the whole result like Go; composites
+	// would need per-element truncation and ignore prec here.
+	// float-underlying named types resolve precision at run time (%.Ng etc)
+	fl, isFloatCt := ct.Underlying().(*types.Basic)
+	isFloatCt = isFloatCt && fl.Info()&types.IsFloat != 0
+	body := "return " + d + "(x.v, verb, plus, prec)"
+	if isErrorType(ct) || t.hasMethod(ct, "String") || t.hasMethod(ct, "Error") {
+		body = "mut s := " + d + "(x.v, verb, plus, prec)\n\tif prec >= 0 {\n\t\ts = go2v.dyn_trunc(s, prec)\n\t}\n\treturn s"
+	}
+	t.addHelper(w+"_wrap", "struct "+w+" {\n\tv "+t.vType(ct)+"\n}\n\nfn (x "+w+") go2v_dyn_fmt(verb u8, plus bool, prec int) string {\n\t"+body+"\n}\n\nfn (x "+w+") go2v_dyn_type() string {\n\treturn '"+tn+"'\n}\n")
+	if _, done := t.helpers[d]; !done {
+		t.addHelper(d, "")
+		var b strings.Builder
+		b.WriteString("fn " + d + "(v " + t.vType(ct) + ", verb u8, plus bool, prec int) string {\n\tmatch verb {\n")
+		verbs := []rune{'v', 's', 'q', 'd', 'c', 'o', 'b', 'x', 'X', 't', 'f', 'e', 'E', 'g', 'G', 'U'}
+		for _, vr := range verbs {
+			body := t.fmtOf("v", ct, vr, false, fmtFlags{})
+			if isFloatCt && (vr == 'g' || vr == 'f' || vr == 'e' || vr == 'E' || vr == 'G' || vr == 'x' || vr == 'X') {
+				// run-time precision selects the exact renderer
+				fnName := "go2v.fmt_g_prec64"
+				uc := "false"
+				extra := ""
+				if vr == 'f' {
+					fnName = "go2v.fmt_f_prec64"
+				} else if vr == 'e' || vr == 'E' {
+					fnName = "go2v.fmt_e_prec64"
+					if vr == 'E' {
+						uc = "true"
+					}
+					extra = ", " + uc
+				} else if vr == 'x' || vr == 'X' {
+					fnName = "go2v.fmt_hexfloat64"
+					uc = strconv.FormatBool(vr == 'X')
+					extra = ", " + uc
+				}
+				b.WriteString("\t\t`" + string(vr) + "` { if prec >= 0 { return " + fnName + "(f64(v), prec" + extra + ") } return " + body + " }\n")
+				continue
+			}
+			if vr == 'v' {
+				bodyPlus := t.fmtOf("v", ct, 'v', true, fmtFlags{})
+				if bodyPlus != body {
+					b.WriteString("\t\t`v` {\n\t\t\tif plus {\n\t\t\t\treturn " + bodyPlus + "\n\t\t\t}\n\t\t\treturn " + body + "\n\t\t}\n")
+					continue
+				}
+			}
+			b.WriteString("\t\t`" + string(vr) + "` { return " + body + " }\n")
+		}
+		b.WriteString("\t\telse { return " + t.fmtOf("v", ct, 'v', false, fmtFlags{}) + " }\n")
+		b.WriteString("\t}\n}\n")
+		t.helpers[d] = b.String()
+	}
+	return "go2v.Any(" + w + "{v: " + val + "})"
 }

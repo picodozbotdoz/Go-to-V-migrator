@@ -41,14 +41,16 @@ V=/path/to/v go test ./transpiler/     # full suite (skips if V is missing)
 V=/path/to/v scripts/golden.sh calc    # loop named program(s): transpile, run V, diff vs Go
 V=/path/to/v scripts/golden.sh --quick # every program: one build, PASS/FAIL table with timings
 scripts/golden.sh                      # no args: just list the golden program names
+scripts/status.sh                      # quick health check: suite verdict, fail/skip summary, self-host scorecard trend
+scripts/gate.sh [--race]               # pre-merge gate: vet + two forced full-suite runs (+ race run)
+scripts/determinism.sh [--passes N]    # byte-determinism audit across transpile passes
 ```
 
-The `go test` suite runs golden programs **serially** and takes about 2.5 minutes:
-`TranspileDir` still resets package-global state (`refMaps`/`ifaceMethods`) per call, so
-concurrent subtests corrupt each other's output until that state becomes per-Program
-(the proper fix is queued). Each test run also gets its own private V cache directory
-(`VCACHE`), so several `go test` processes can run concurrently without corrupting each
-other's compiled modules.
+The `go test` suite runs golden programs **serially** (~1.5-2.5 min): `TranspileDir`
+still resets package-global state (`refMaps`/`ifaceMethods`) per call, so concurrent
+subtests corrupt each other's output until that state becomes per-Program (queued).
+Each test run gets its own private V cache directory (`VCACHE`), so several `go test`
+processes can run concurrently without corrupting each other's compiled modules.
 
 The golden names encode the area they cover (`strs`, `defers`, `ptrmaps`, ...). Shim
 modules are exercised the same way as translated code: `go_sync` runs both directly
@@ -90,8 +92,11 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
   would panic (`hi > cap`) the helper extends silently.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
-- `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover
-  generic functions and types as far as go/types needs them.
+- `recover` returns nil (a warning is printed). Backward `goto` lowers to a labeled-loop
+  wrapper under static safety checks (no jumps into the region, single label, region ends
+  in a return); other shapes warn and keep V's `goto`, which may miscompile — forward
+  `goto` remains unsupported. Generics cover generic functions and types as far as
+  go/types needs them.
 - Inside an interface V reports the value type index for `T` and `*T` alike, so the two forms
   cannot be told apart at run time: when a type switch lists both `case T` and `case *T`, the
   pointer case wins and `T` values follow it (byte-identical as long as only pointers of such
@@ -113,12 +118,17 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   the pointer identity. (Pure `error == error` and mixed error/concrete comparisons
   otherwise match Go.)
 - Go `uint` and `uint64` both map to V `u64`, so the two types are not distinguishable
-  at run time inside interfaces (same `%T`/`type_idx`).
+  at run time inside interfaces (same `%T`/`type_idx`); content-keyed `map[any]V` keys
+  collapse the same way (one entry for `uint(5)` and `uint64(5)` where Go keeps two),
+  as do NaN float keys (NaN != NaN in Go, string-equal in V).
 - `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
   for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
 - Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
-  golden-tested single-goroutine (`chan_*`); real concurrency remains untested
-  (milestone 3).
+  golden-tested (`chan_*` single-goroutine plus real concurrency in `chan_sync`).
+  Sends on closed channels panic like Go (`go2v_chsend`); remaining divergences:
+  select send arms need bare-identifier values (hoisted), and select receive arms
+  cannot express comma-ok at all (V parser limitation — probed matrix in
+  `transpiler/chanhelpers.go`).
 
 ## Roadmap
 

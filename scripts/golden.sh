@@ -22,6 +22,10 @@ BIN="$TMPBASE/go2v-bin"
 ERR="$TMPBASE/go2v-err"
 VERR="$TMPBASE/go2v-verr"
 export VCACHE="${VCACHE:-$TMPBASE/vcache}"
+# V's transient build temp follows TMPDIR — keep it on root disk, off the
+# shared tmpfs (2GB /tmp overflowed under 10 concurrent agents).
+export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"
+mkdir -p "$TMPDIR"
 
 all_names() {
   local d

@@ -119,8 +119,11 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() {
 			continue // unexported foreign methods cannot be named
 		}
+		if t.skippedStdMethod(m) {
+			continue // excluded by skipFuncs: absent from the V type too
+		}
 		sig := m.Type().(*types.Signature)
-		params, args, fok := t.forwardParams(sig, "b")
+		params, args, fok := t.forwardParams(sig, "b", m)
 		if !fok {
 			continue // method signatures referencing unmapped types
 		}
@@ -217,7 +220,10 @@ func (t *pkgT) pptrHelper(tt types.Type) string {
 // that collides with recvName. ok is false when a parameter or result type
 // is not nameable in V (e.g. types of mapped-only packages), which callers
 // treat as "skip this method".
-func (t *pkgT) forwardParams(sig *types.Signature, recvName string) (string, string, bool) {
+// forwardParams renders the parameter list of a forwarder for m. The
+// method is passed so a parameter the method's own V signature declares mut
+// to satisfy a shim interface is declared mut by the forwarder too.
+func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Func) (string, string, bool) {
 	var ps, as []string
 	for i := 0; i < sig.Params().Len(); i++ {
 		v := sig.Params().At(i)
@@ -237,6 +243,11 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string) (string, str
 			nm = fmt.Sprintf("p%d_", i)
 		}
 		switch {
+		case m != nil && t.shimIfaceMutParam(m, i):
+			// the method implements a shim interface whose V signature
+			// declares this parameter mut (io.Reader.Read); a forwarder
+			// must match it to keep satisfying the interface
+			nm = "mut " + nm
 		case t.copyParm[v]:
 			// the method reassigns a copy; forwarding by value preserves
 			// its V contract, so no mut anywhere
@@ -276,7 +287,9 @@ func (t *pkgT) typeNameable(tt types.Type) bool {
 		if pp == nil {
 			return false
 		}
-		if pp.Mode == modeTranslate {
+		// shim types render as their module-qualified name (go_io.Writer),
+		// so a forwarder may name them like any translated type
+		if pp.Mode == modeTranslate || pp.Mode == modeShim {
 			return true
 		}
 		if _, mapped := stdTypes[x.Obj().Pkg().Path()+"."+x.Obj().Name()]; mapped {
@@ -541,6 +554,9 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() {
 			continue // foreign unexported methods cannot be named
 		}
+		if t.skippedStdMethod(m) {
+			continue // the base was skipped; do not forward to a missing fn
+		}
 		// walk the embedding path; forward only when it crosses an
 		// embedded pointer field (plain and interface embeds keep V's
 		// native promotion, which is value-exact for them)
@@ -587,7 +603,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	}
 	t.addHelper(key, "")
 	sig := m.Type().(*types.Signature)
-	params, args, ok := t.forwardParams(sig, fwdRecv)
+	params, args, ok := t.forwardParams(sig, fwdRecv, m)
 	if !ok {
 		return // method signatures referencing unmapped types
 	}
@@ -618,5 +634,9 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 		ret = "return "
 	}
 	body := "\t" + ret + call + "\n"
-	t.helpers[key] = fmt.Sprintf("fn %s %s %s {\n%s}\n", recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
+	pub := ""
+	if m.Exported() {
+		pub = "pub "
+	}
+	t.helpers[key] = fmt.Sprintf("%sfn %s %s %s {\n%s}\n", pub, recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
 }

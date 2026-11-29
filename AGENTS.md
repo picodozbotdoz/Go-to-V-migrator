@@ -28,12 +28,17 @@ go test ./...                  # golden tests skip silently if V is missing
 scripts/golden.sh calc         # named program(s): transpile, run V, diff vs Go
 scripts/golden.sh --quick      # all golden programs: one build, PASS/FAIL table
 scripts/golden.sh              # no args: list the golden program names only
+scripts/status.sh              # fleet one-pager: single-run suite verdict + fail/skip summary + self-host scorecard trend (~2.5 min)
+scripts/gate.sh                # pre-merge gate: vet + two forced full-suite runs, fail-on-skip, per-golden attribution, flaky-vs-deterministic split
+scripts/gate.sh --race         # gate plus a third run under -race
+scripts/determinism.sh [--passes N]   # byte-determinism audit across N independent transpile passes
+scripts/selfhost_scorecard.sh  # milestone-2 frontier tracker (transpile/V-compile verdicts + regression watcher + trend)
 ./go2v -o out/ <pkgdir> && (cd out && v -enable-globals run .)
 ```
 
 V resolves module imports relative to the working directory — always run V **inside** the output dir. `-enable-globals` is needed only when package-level vars are mutated.
 
-The `go test` golden suite is **serial** (~2.5 min): `TranspileDir` resets package-global state per call, so concurrent subtests are unsafe until `refMaps`/`ifaceMethods` become per-Program state (queued). Each run gets a private `VCACHE` dir, so parallel `go test` processes are safe.
+The `go test` golden suite is **serial** (~1.5-2.5 min): `TranspileDir` resets package-global state per call, so concurrent subtests are unsafe until `refMaps`/`ifaceMethods` become per-Program state (queued). Each run gets a private `VCACHE` dir, so parallel `go test` processes are safe.
 
 ## Architecture rules
 
@@ -46,10 +51,11 @@ The `go test` golden suite is **serial** (~2.5 min): `TranspileDir` resets packa
 ## Golden tests are the contract
 
 Every behavioral change needs a golden test: a Go program in `testdata/golden/<name>/` whose V output must produce **byte-identical stdout** to `go run` (enforced by `transpiler/golden_test.go` and `scripts/golden.sh`). Multi-package tests live under `testdata/golden/pkgs/`.
+Multi-package goldens: copy import paths from `testdata/golden/pkgs/main.go`, never from doc prose — import paths must match go.mod's module path in CASE as well as spelling (`github.com/picodozbotdoz/go-to-v-migrator`, lowercase v); a wrong-case import fails the build with "case-insensitive import collision" (layout is otherwise `main.go` at the golden dir root plus sibling subpackage dirs).
 
 ## Known constraints (see README "Known gaps" for the full list)
 
 - V `int` is 32-bit; Go `int` maps to V `int` (use `int64` in Go where 64-bit matters).
 - Partial results returned with a non-nil error are dropped; `recover` returns nil (warns); `goto` unsupported.
 - Inside interfaces V can't distinguish `T` from `*T`; type switches/`%T` assume `*T` for pointer-receiver structs.
-- Goroutines/channels/select have an untested first-pass mapping (milestone 3). Milestone 2 is self-hosting (go2v translates itself).
+- Goroutines/channels/select are golden-tested (`chan_*`: spawn, select, close, plus real-concurrency `chan_sync`); send-on-closed panics via the `go2v_chsend` helper, select send arms hoist non-identifier values, and select receive arms cannot express comma-ok (V parser limitation — probed matrix in `chanhelpers.go`). Milestone 2 is self-hosting (go2v translates itself).

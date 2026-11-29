@@ -45,6 +45,9 @@ type pkgT struct {
 	globalInit map[types.Object][]string // init statements of __global vars
 	initFns    []string                  // translated Go init functions, in order
 
+	embedData map[string]string // go:embed files, embed.FS-relative name -> content
+	embedRoot string            // output directory the embedded tree is written to
+
 	// per-function state
 	fn    *funcCtx
 	out   *bytes.Buffer
@@ -72,6 +75,10 @@ type pkgT struct {
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
 	callFun        ast.Expr              // the Fun of the call being rendered
+	redoVLabel     string                // V loop name standing in for a backward goto label
+	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
+	slicedArrays   map[string]bool       // Go fixed arrays sliced in this package (lowered to V slices)
+	shimMutParm    map[types.Object]bool // params forced mut by a shim interface declaration
 }
 
 func (t *pkgT) markDerefd(o types.Object) {
@@ -105,13 +112,16 @@ type funcCtx struct {
 
 // Result is a translated package.
 type Result struct {
-	Files    map[string]string // file name -> V source
-	Warnings []string
+	Files     map[string]string // file name -> V source
+	DataFiles map[string]string // go:embed tree: written to the output root
+	Warnings  []string
 }
 
-// transpileMu serializes whole-program transpilations: refMaps and
-// ifaceMethods are package-level, so two concurrent TranspileDir calls would
-// otherwise reset each other's state mid-translation and produce wrong V.
+// transpileMu serializes whole-program transpilations. Since the
+// per-program state moved onto Program (refMaps, ifaceMethods,
+// initCounter, names, ...) TranspileDir is reentrant and the lock is
+// conservative belt-and-braces; kept until the harness decides on
+// parallel golden runs.
 var transpileMu sync.Mutex
 
 // TranspileDir loads the Go package in dir with its dependencies and returns
@@ -142,7 +152,6 @@ func TranspileDir(dir string) (*Result, error) {
 	if err := addShim("go2v"); err != nil {
 		return nil, err
 	}
-	refMaps = map[string]bool{}
 	prog.markRefMaps()
 	ts := map[*Package]*pkgT{}
 	for _, pk := range prog.Pkgs {
@@ -197,6 +206,9 @@ func TranspileDir(dir string) (*Result, error) {
 		}
 		for name, src := range r.Files {
 			res.Files[prefix+name] = src
+		}
+		for name, src := range r.DataFiles {
+			res.Files[name] = src // go:embed tree: never module-prefixed
 		}
 		res.Warnings = append(res.Warnings, r.Warnings...)
 	}
@@ -264,8 +276,39 @@ func (t *pkgT) isMapped(path string) bool {
 // analyze names objects and infers mutability and error handling. All
 // packages are analyzed before any is emitted, so facts found in a later
 // package (an implementer's mutable receiver) reach earlier ones.
+// findSlicedArrays records anonymous fixed-array types that the package
+// slices anywhere. V cannot slice into a fixed array without copying, but
+// Go slices alias the original storage (e.g. buf[b:e] handed to a reader),
+// so those arrays are lowered to V slices of the same length.
+func (t *pkgT) findSlicedArrays() {
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			sl, ok := n.(*ast.SliceExpr)
+			if !ok {
+				return true
+			}
+			at, ok := t.typeOf(sl.X).(*types.Array)
+			if !ok {
+				return true
+			}
+			if t.slicedArrays == nil {
+				t.slicedArrays = map[string]bool{}
+			}
+			t.slicedArrays[types.TypeString(at, nil)] = true
+			return true
+		})
+	}
+}
+
+// loweredArray reports whether this anonymous fixed array must become a
+// V slice (see findSlicedArrays).
+func (t *pkgT) loweredArray(x *types.Array) bool {
+	return t.slicedArrays[types.TypeString(x, nil)]
+}
+
 func (t *pkgT) analyze() {
 	t.assignPackage()
+	t.findSlicedArrays()
 	for _, f := range t.files {
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok {
@@ -334,6 +377,14 @@ func (t *pkgT) assemble() *Result {
 		}
 		hdr.WriteString("\n")
 		res.Files["go2v_helpers.v"] = hdr.String() + b.String()
+	}
+	// go:embed data: the embedded tree is written under .go2v_data (V
+	// ignores dot-directories) and the generated embed FS reads it from
+	// disk relative to the working directory. Data files bypass the module
+	// prefix TranspileDir applies to Files.
+	res.DataFiles = map[string]string{}
+	for name, content := range t.embedData {
+		res.DataFiles[filepath.ToSlash(filepath.Join(t.embedRoot, name))] = content
 	}
 	res.Warnings = t.warns
 	return res
@@ -465,11 +516,9 @@ func (t *pkgT) packageInit() string {
 	return "fn init() {\n" + b.String() + "}\n"
 }
 
-var initCounter int
-
 func (t *pkgT) tmpInit() string {
-	initCounter++
-	return fmt.Sprintf("go2v_init_%d", initCounter)
+	t.prog.initCounter++
+	return fmt.Sprintf("go2v_init_%d", t.prog.initCounter)
 }
 
 func (t *pkgT) emitGenDecl(d *ast.GenDecl, top bool) {
@@ -515,7 +564,7 @@ func (t *pkgT) emitGenDecl(d *ast.GenDecl, top bool) {
 		for _, s := range d.Specs {
 			vs := s.(*ast.ValueSpec)
 			if top {
-				t.emitGlobalVar(vs)
+				t.emitGlobalVar(vs, d.Doc)
 			} else {
 				t.emitLocalVarSpec(vs)
 			}
@@ -557,7 +606,11 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	}
 	switch u := obj.Type().Underlying().(type) {
 	case *types.Struct:
-		if t.heapTypes[obj] {
+		// hoisted local structs are heap-allocated: V refuses to store or
+		// pass fields of a stack struct through interfaces (V: "might be
+		// stored on stack"), and Go escapes such locals to the heap anyway
+		heap := t.heapTypes[obj] || t.fn != nil
+		if heap {
 			t.p("@[heap]")
 		}
 		t.p("%sstruct %s%s {", pub, name, tparams)
@@ -749,7 +802,10 @@ func derefType(tt types.Type) types.Type {
 
 // fieldDefault gives a default for field types V cannot zero-initialise.
 func (t *pkgT) fieldDefault(tt types.Type) string {
-	if _, ok := isPMap(tt); ok {
+	if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
+		return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
+	}
+	if _, ok := t.isPMap(tt); ok {
 		return "unsafe { nil }" // nil map
 	}
 	switch u := tt.Underlying().(type) {
@@ -767,19 +823,254 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 	return ""
 }
 
-func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
+// emitEmbedFS translates a go:embed variable. The //go:embed patterns are
+// resolved against the package directory at transpile time; the files are
+// copied into the output under t.embedRoot (a dot-directory, which V never
+// scans) and the variable becomes a Go2vEmbedFS reading that tree through
+// the mapped os module at run time.
+func (t *pkgT) emitEmbedFS(vs *ast.ValueSpec, doc *ast.CommentGroup, obj types.Object) {
+	pats := embedPatterns(doc, vs.Doc)
+	if len(pats) == 0 || len(vs.Names) != 1 {
+		t.warn(vs, "go:embed variable %s: no //go:embed directive, skipped", vs.Names[0].Name)
+		return
+	}
+	pkgDir := filepath.Dir(t.fset.Position(vs.Pos()).Filename)
+	files, err := resolveEmbedPatterns(pkgDir, pats)
+	if err != nil {
+		t.warn(vs, "go:embed %s: %v", vs.Names[0].Name, err)
+		return
+	}
+	if t.embedData == nil {
+		t.embedData = map[string]string{}
+		t.embedRoot = ".go2v_data"
+		if t.vpkg.VMod != "main" {
+			t.embedRoot += "/" + t.vpkg.VMod
+		}
+	}
+	// one tree per variable: different patterns (all: vs not) must not see
+	// each other's files
+	sub := t.objName(obj)
+	for name, content := range files {
+		t.embedData[sub+"/"+name] = content
+	}
+	t.addHelper("go2v_embedfs", go2vEmbedFSHelper)
+	t.p("%sconst %s = Go2vEmbedFS{root: '%s/%s'}", pubIf(vs.Names[0].Name), t.objName(obj), t.embedRoot, sub)
+	t.p("")
+}
+
+// embedLitValue bakes a go:embed variable of type string or []byte into a
+// compile-time literal (single-file patterns only).
+func (t *pkgT) embedLitValue(pats []string, vs *ast.ValueSpec, tt types.Type) (string, bool) {
+	if len(pats) != 1 || len(vs.Names) != 1 {
+		return "", false
+	}
+	pkgDir := filepath.Dir(t.fset.Position(vs.Pos()).Filename)
+	files, err := resolveEmbedPatterns(pkgDir, pats)
+	if err != nil || len(files) != 1 {
+		return "", false
+	}
+	content := ""
+	for _, v := range files {
+		content = v
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		if u.Info()&types.IsString != 0 {
+			return vQuote(content), true
+		}
+	case *types.Slice:
+		if b, ok := u.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+			return vQuote(content) + ".bytes()", true
+		}
+	}
+	return "", false
+}
+
+// embedPatterns extracts the paths of //go:embed directives from the var's
+// doc comments (go:embed accepts several lines, each with several patterns).
+func embedPatterns(docs ...*ast.CommentGroup) []string {
+	var pats []string
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		for _, c := range doc.List {
+			text := strings.TrimSpace(strings.TrimPrefix(c.Text, "//"))
+			if !strings.HasPrefix(text, "go:embed") {
+				continue
+			}
+			pats = append(pats, strings.Fields(strings.TrimPrefix(text, "go:embed"))...)
+		}
+	}
+	return pats
+}
+
+// resolveEmbedPatterns reads the files matched by the patterns relative to
+// pkgDir. Directory patterns walk recursively, skipping "_"- and "."
+// -prefixed names unless the pattern carried the all: prefix, matching
+// go:embed's rules for the subset go2v uses.
+// resolveEmbedPatterns reads the files matched by the patterns relative to
+// pkgDir. Directory patterns are walked with os.ReadDir recursion - kept
+// off filepath.WalkDir/Rel and os.Stat so the self-hosted transpiler needs
+// no V shims for them; the V-side tree is written by Result.DataFiles.
+// "_"- and "."-prefixed names are skipped unless the pattern carried the
+// all: prefix, matching go:embed's rules for the subset go2v uses. Glob
+// patterns still use filepath.Glob (self-hosting needs a V glob shim then).
+func resolveEmbedPatterns(pkgDir string, pats []string) (map[string]string, error) {
+	files := map[string]bool{}
+	keep := func(rel string, all bool) bool {
+		if all {
+			return true
+		}
+		for _, el := range strings.Split(rel, "/") {
+			if strings.HasPrefix(el, ".") || strings.HasPrefix(el, "_") {
+				return false
+			}
+		}
+		return true
+	}
+	// isDir probes by listing: a directory lists, a file (or missing path)
+	// does not.
+	isDir := func(rel string) bool {
+		_, err := os.ReadDir(filepath.Join(pkgDir, filepath.FromSlash(rel)))
+		return err == nil
+	}
+	var walk func(relDir string, all bool) error
+	walk = func(relDir string, all bool) error {
+		ents, err := os.ReadDir(filepath.Join(pkgDir, filepath.FromSlash(relDir)))
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			rel := e.Name()
+			if relDir != "" {
+				rel = relDir + "/" + e.Name()
+			}
+			if isDir(rel) {
+				if all || keep(rel, false) {
+					if err := walk(rel, all); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if keep(rel, all) {
+				files[rel] = true
+			}
+		}
+		return nil
+	}
+	for _, p := range pats {
+		all := strings.HasPrefix(p, "all:")
+		if all {
+			p = strings.TrimPrefix(p, "all:")
+		}
+		if strings.ContainsAny(p, "*?[") {
+			ms, err := filepath.Glob(filepath.Join(pkgDir, filepath.FromSlash(p)))
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range ms {
+				rel, err := filepath.Rel(pkgDir, m)
+				if err != nil {
+					continue
+				}
+				rel = filepath.ToSlash(rel)
+				if isDir(rel) {
+					continue
+				}
+				if keep(rel, all) {
+					files[rel] = true
+				}
+			}
+			continue
+		}
+		if isDir(p) {
+			// a pattern naming a hidden root embeds nothing, like Go
+			if !keep(p, all) {
+				continue
+			}
+			if err := walk(p, all); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if keep(p, all) {
+			files[p] = true
+		}
+	}
+	out := map[string]string{}
+	for _, name := range sortedNames(files) {
+		b, err := os.ReadFile(filepath.Join(pkgDir, filepath.FromSlash(name)))
+		if err != nil {
+			return nil, err
+		}
+		out[name] = string(b)
+	}
+	return out, nil
+}
+
+func sortedNames(m map[string]bool) []string {
+	var ns []string
+	for n := range m {
+		ns = append(ns, n)
+	}
+	sort.Strings(ns)
+	return ns
+}
+
+// go2vEmbedFSHelper is the inline V type backing embed.FS variables. It
+// covers the io/fs surface go2v-mapped code uses: ReadFile (method form),
+// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir; fs.ReadDir
+// returns sorted names so fs.DirEntry.Name renders as the string itself;
+// stat returns V's os.Stat so the mapped io/fs.FileInfo zero agrees).
+const go2vEmbedFSHelper = `pub struct Go2vEmbedFS {
+pub:
+	root string
+}
+
+pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
+	return os.read_bytes(os.join_path(efs.root, name)) or {
+		return error('open ' + name + ': file does not exist')
+	}
+}
+
+pub fn (efs Go2vEmbedFS) stat(name string) !os.Stat {
+	full := os.join_path(efs.root, name)
+	if os.exists(full) {
+		st := os.stat(full) or {
+			return error('stat ' + name + ': file does not exist')
+		}
+		return st
+	}
+	return error('stat ' + name + ': file does not exist')
+}
+
+pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]string {
+	mut ns := os.ls(os.join_path(efs.root, dir)) or {
+		return error('open ' + dir + ': file does not exist')
+	}
+	ns.sort()
+	return ns
+}
+
+`
+
+func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 	for i, id := range vs.Names {
 		if id.Name == "_" {
 			continue
 		}
 		obj := t.info.Defs[id]
 		if isEmbedFSType(obj.Type()) {
-			// go:embed cannot be translated: the data is not in the output.
-			t.warn(vs, "go:embed variable %s is not supported yet", id.Name)
+			t.emitEmbedFS(vs, doc, obj)
 			continue
 		}
 		var val string
-		if len(vs.Values) == len(vs.Names) {
+		if v, ok := t.embedLitValue(embedPatterns(doc, vs.Doc), vs, obj.Type()); ok {
+			// go:embed into string or []byte: content baked in at compile time
+			val = v
+		} else if len(vs.Values) == len(vs.Names) {
 			val = t.exprTo(vs.Values[i], obj.Type())
 		} else if len(vs.Values) == 0 {
 			val = t.zeroValue(obj.Type())
@@ -796,7 +1087,7 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 			if named, ok := obj.Type().(*types.Named); ok {
 				switch named.Underlying().(type) {
 				case *types.Map, *types.Slice:
-					if _, pm := isPMap(named); !pm && !strings.HasPrefix(val, t.vType(named)+"(") {
+					if _, pm := t.isPMap(named); !pm && !strings.HasPrefix(val, t.vType(named)+"(") {
 						val = t.vType(named) + "(" + val + ")"
 					}
 				}
@@ -807,9 +1098,20 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 			gt := t.vType(obj.Type())
 			t.p("__global %s %s", t.objName(obj), gt)
 			if t.prog.globalFns[obj] {
-				// V forbids pub globals: give other modules a read accessor.
+				// V forbids pub globals: give other modules a read accessor
+				// and a setter (assignments go through globalStore).
 				t.p("pub fn go2v_g_%s() %s {", t.objName(obj), gt)
 				t.p("\treturn %s", t.objName(obj))
+				t.p("}")
+				t.p("")
+				t.p("pub fn go2v_g_%s_set(v %s) {", t.objName(obj), gt)
+				if _, isSl := obj.Type().Underlying().(*types.Slice); isSl {
+					// V rejects array = array; Go's assignment aliases the
+					// source slice, which unsafe preserves (clone would not)
+					t.p("\t%s = unsafe { v }", t.objName(obj))
+				} else {
+					t.p("\t%s = v", t.objName(obj))
+				}
 				t.p("}")
 				t.p("")
 			}
@@ -970,6 +1272,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
+	t.markShimIfaceMutParams(obj)
 	params, pcopies := t.paramList(sig, d.Type.Params)
 	copies = append(copies, pcopies...)
 	ret := t.resultString(sig)
@@ -1039,7 +1342,16 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 	}
 	t.emitDeferSetup(d.Body)
+	savedRedo := t.redoVLabel // labels do not reach into other function bodies
+	t.redoVLabel = ""
+	t.redoWrapped = false
 	t.stmtList(d.Body.List)
+	t.redoVLabel = savedRedo
+	if t.redoWrapped {
+		// the wrapper is a breakable-looking `for {}`: V demands a terminator
+		t.p("panic('go2v: unreachable')")
+		t.redoWrapped = false
+	}
 	if len(ctx.named) > 0 && !terminates(d.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
 	} else if sig.Results().Len() > 0 && endsInfiniteFor(d.Body.List) {
@@ -1067,7 +1379,18 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.vType(ty.(*types.Slice).Elem())
 		}
+		forced := t.shimMutParm[v]
 		switch {
+		case forced && t.copyParm[v]:
+			// the interface wants a mut param; re-alias into a plain
+			// mutable local: `mut p := unsafe { p_ }` would type p as
+			// &[]u8 in V, breaking by-value uses
+			cp := t.copyName(name)
+			parts = append(parts, "mut "+cp+" "+typ)
+			copies = append(copies, fmt.Sprintf("mut %s := %s{}", name, typ))
+			copies = append(copies, fmt.Sprintf("%s = unsafe { %s }", name, cp))
+		case forced:
+			parts = append(parts, "mut "+name+" "+typ)
 		case t.copyParm[v]:
 			cp := t.copyName(name)
 			parts = append(parts, cp+" "+typ)
@@ -1087,6 +1410,89 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 	}
 	return strings.Join(parts, ", "), copies
+}
+
+// markShimIfaceMutParams forces a V-mut first parameter on methods that
+// implement a shim interface whose V signature declares it mut (recorded
+// as "pkg.Iface.Method" in stdMutCalls, e.g. io.Reader.Read). V matches
+// interfaces structurally, so the implementer's param mut-ness must equal
+// the interface's.
+// markShimIfaceMutParams forces a V-mut first parameter on methods that
+// implement a shim interface whose V signature declares it mut.
+func (t *pkgT) markShimIfaceMutParams(obj *types.Func) {
+	if t.shimIfaceMutParam(obj, 0) {
+		if t.shimMutParm == nil {
+			t.shimMutParm = map[types.Object]bool{}
+		}
+		t.shimMutParm[obj.Type().(*types.Signature).Params().At(0)] = true
+	}
+}
+
+// shimIfaceMutParam reports whether parameter idx of method m (which may be
+// a promoted method) must be V-mut because m implements a shim interface
+// whose V signature declares that param mut (stdMutCalls key
+// "pkg.Iface.Method" marks the first parameter). V matches interfaces
+// structurally, so the implementer's param mut-ness must equal the
+// interface's.
+func (t *pkgT) shimIfaceMutParam(m *types.Func, idx int) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil || sig.Recv() == nil || idx != 0 {
+		return false
+	}
+	// The receiver type as Go declares it already carries the right method
+	// set (*T includes value-receiver methods); also try the pointer for
+	// value-receiver implementers, which V always passes as references.
+	recvT := sig.Recv().Type()
+	ptrT := types.NewPointer(derefType(recvT))
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeShim || pk.Types == nil {
+			continue
+		}
+		for _, tname := range pk.Types.Scope().Names() {
+			tobj := pk.Types.Scope().Lookup(tname)
+			tn, ok := tobj.(*types.TypeName)
+			if !ok || !tn.Exported() {
+				continue
+			}
+			iface, ok := tn.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			if !(types.Implements(recvT, iface) || types.Implements(ptrT, iface)) {
+				continue
+			}
+			for i := 0; i < iface.NumMethods(); i++ {
+				im := iface.Method(i)
+				if im.Name() != m.Name() {
+					continue
+				}
+				key := pk.Path + "." + tn.Name() + "." + im.Name()
+				if stdMutCalls[key] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// skippedStdMethod reports whether m matches a skipFuncs entry
+// ("pkg.Func" or "pkg.Type.Method"), including promoted methods whose base
+// was skipped: their forwarders would call a function that was not emitted.
+func (t *pkgT) skippedStdMethod(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil {
+		return false
+	}
+	if sig.Recv() == nil {
+		return skipFuncs[m.Pkg().Path()+"."+m.Name()]
+	}
+	recv := derefType(sig.Recv().Type())
+	named, ok := recv.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	return skipFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()]
 }
 
 func (t *pkgT) aliasIfRef(v string, ty types.Type) string {

@@ -5,9 +5,34 @@ pub const eof = error('EOF')
 
 pub const err_short_write = error('short write')
 
+pub const err_unexpected_eof = error('unexpected EOF')
+
+pub const err_no_progress = error('multiple Read calls return no data or error')
+
 pub interface Writer {
 mut:
 	write(p []u8) !int
+}
+
+pub interface StringWriter {
+mut:
+	write_string(s string) !int
+}
+
+pub interface WriterTo {
+mut:
+	write_to(mut w Writer) !i64
+}
+
+pub interface ReaderFrom {
+mut:
+	read_from(mut r Reader) !i64
+}
+
+pub interface WriteCloser {
+Writer
+mut:
+	close() !
 }
 
 pub interface Reader {

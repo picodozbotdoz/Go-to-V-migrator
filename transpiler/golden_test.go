@@ -8,6 +8,26 @@ import (
 	"testing"
 )
 
+// TestMain keeps this package's scratch (per-run V caches, tcc objects) off
+// the shared /tmp tmpfs: bare `go test ./...` inherits the environment's
+// TMPDIR, and the default 2GB tmpfs has cramped under fleet-wide parallel
+// runs (V-compiler SIGSEGVs were one symptom). scripts/golden.sh and
+// gate.sh already export their own TMPDIR; this covers direct go test.
+func TestMain(m *testing.M) {
+	d := filepath.Join("..", "scripts", ".tmp", "tmp")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		d = os.TempDir()
+	}
+	if ad, err := filepath.Abs(d); err == nil {
+		// absolute: t.TempDir() puts the V working dirs INSIDE TMPDIR, and
+		// the child V process would resolve a relative TMPDIR against its
+		// own cwd, breaking cache/tcc paths.
+		d = ad
+	}
+	os.Setenv("TMPDIR", d)
+	os.Exit(m.Run())
+}
+
 // vBinary finds the V compiler: $V, then PATH.
 func vBinary(t *testing.T) string {
 	if v := os.Getenv("V"); v != "" {
@@ -47,10 +67,10 @@ func TestGolden(t *testing.T) {
 		}
 		dir := dir
 		t.Run(filepath.Base(dir), func(t *testing.T) {
-			// Serial on purpose: TranspileDir mutates package-level state
-			// (refMaps/ifaceMethods are reset per call in transpiler.go and
-			// pmap.go), so concurrent subtests corrupt each other's output.
-			// Stopgap until those become per-Program fields.
+			// Serial on purpose: go test -race proved TranspileDir calls
+			// still contend (goldenSem gates the V builds); the shared state
+			// itself is per-Program now, so relaxing this is a harness
+			// decision, not a correctness one.
 			want, err := exec.Command("go", "run", "./"+dir).CombinedOutput()
 			if err != nil {
 				t.Fatalf("go run: %v\n%s", err, want)

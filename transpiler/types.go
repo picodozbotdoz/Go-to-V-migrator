@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"bytes"
 	"fmt"
 	"go/constant"
 	"go/types"
@@ -14,6 +15,15 @@ var stdTypes = map[string]string{
 	"time.Duration":   "i64",
 	"bytes.Buffer":    "strings.Builder",
 	"strings.Reader":  "go2v.StrReader",
+	// go:embed: valid in packages that declare an embed.FS variable, whose
+	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
+	// FileInfo maps to bool because Go2vEmbedFS.stat reports existence;
+	// DirEntry reduces to its name (read_dir returns sorted names).
+	"embed.FS":       "Go2vEmbedFS",
+	"io/fs.FS":       "Go2vEmbedFS",
+	"io/fs.DirEntry": "string",
+	"io/fs.FileInfo": "os.Stat",
+	"io/fs.FileMode": "u32",
 }
 
 func (t *pkgT) vType(tt types.Type) string {
@@ -26,7 +36,7 @@ func (t *pkgT) vType(tt types.Type) string {
 		if isErrorType(x) {
 			return "IError"
 		}
-		if pm, ok := isPMap(x); ok && x.Obj().Pkg() != nil {
+		if pm, ok := t.isPMap(x); ok && x.Obj().Pkg() != nil {
 			// V passes an alias of a reference type by address to methods
 			// of the referenced struct, so named PMaps use the PMap type
 			return t.pmapType(pm)
@@ -64,9 +74,13 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Slice:
 		return "[]" + t.elemType(x.Elem())
 	case *types.Array:
+		if t.loweredArray(x) {
+			// V slices alias like Go; fixed arrays cannot (see findSlicedArrays)
+			return "[]" + t.elemType(x.Elem())
+		}
 		return fmt.Sprintf("[%d]%s", x.Len(), t.elemType(x.Elem()))
 	case *types.Map:
-		if pm, ok := isPMap(x); ok {
+		if pm, ok := t.isPMap(x); ok {
 			return t.pmapType(pm)
 		}
 		return "map[" + t.vType(x.Key()) + "]" + t.elemType(x.Elem())
@@ -149,7 +163,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 	}
 	t.anon[key] = name + tps
 	saved, savedInd := t.out, t.ind
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = 0
 	switch u := tt.(type) {
 	case *types.Struct:
@@ -277,6 +291,12 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	if isErrorType(tt) {
 		return "IError(none)"
 	}
+	if tp, ok := tt.(*types.TypeParam); ok {
+		// generic zero: V has no cast form for a type parameter; the
+		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
+		// type params). Covers map reads with comma-ok inside generics.
+		return t.vType(tp) + "{}"
+	}
 	if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil {
 		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {
 			t.needImportsFor(z)
@@ -304,11 +324,14 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Pointer:
 		return t.vType(tt) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
-		if pm, ok := isPMap(tt); ok {
+		if pm, ok := t.isPMap(tt); ok {
 			return t.pmapNil(pm) // nil map, like Go
 		}
 		return t.vType(tt) + "{}"
 	case *types.Array:
+		if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
+			return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
+		}
 		return t.vType(tt) + "{}"
 	case *types.Struct:
 		return t.vType(tt) + "{}"
@@ -319,6 +342,18 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Interface:
 		if z := t.nilIfaceValue(tt); z != "" {
 			return z
+		}
+		// a mapped interface (stdTypes) may resolve to a V builtin: bool for
+		// io/fs.FileInfo (embed stat), for example - use the builtin zero
+		switch vt := t.vType(tt); vt {
+		case "bool":
+			return "false"
+		case "string":
+			return "''"
+		case "f64":
+			return "0.0"
+		case "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize":
+			return "0"
 		}
 		t.warn(nil, "zero value of interface type %s is not representable in V", tt)
 		return t.vType(tt) + "(unsafe { nil })"
@@ -359,6 +394,11 @@ func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 					f, _ := constant.Float64Val(v)
 					return "f64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")"
 				}
+			}
+			// typed Go int constants: widen too (Go's int is 64-bit on the
+			// checked platform, V's is 32-bit — comparisons stay valid)
+			if i, ok := constant.Int64Val(v); ok && (i > 1<<31-1 || i < -1<<31) {
+				return "i64(" + s + ")"
 			}
 			return s
 		}
