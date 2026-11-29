@@ -1234,3 +1234,4 @@ pub fn new_replacer(pairs ...string) &GoReplacer {
 pub fn (r &GoReplacer) replace(s string) string {
 	return s.replace_each(r.pairs)
 }
+

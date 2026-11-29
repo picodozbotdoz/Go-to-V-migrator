@@ -1,10 +1,29 @@
 // Shim for Go's path/filepath (Unix semantics).
 module go_path_filepath
 
+import os
+
 pub const separator = `/`
 
 pub fn is_abs(path string) bool {
 	return path.starts_with('/')
+}
+
+// abs is filepath.Abs: clean(path) when path is absolute, otherwise
+// clean(cwd + '/' + path) — the same as Go's Clean(Join(Getwd(), path)).
+// Getwd cannot fail in V, so the result error is never set; the `!` keeps
+// the signature shaped like Go's for translated or {}-folds.
+pub fn abs(path string) !string {
+	if is_abs(path) {
+		return clean(path)
+	}
+	return clean(os.getwd() + '/' + path)
+}
+
+// from_slash is filepath.FromSlash. On Unix the separator is '/', so every
+// slash is already native and the string is returned unchanged.
+pub fn from_slash(p string) string {
+	return p
 }
 
 // clean is a port of Go's path.Clean.
