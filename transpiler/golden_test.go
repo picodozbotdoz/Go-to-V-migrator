@@ -44,7 +44,9 @@ func TestGolden(t *testing.T) {
 			if err := res.WriteDir(out); err != nil {
 				t.Fatal(err)
 			}
-			cmd := exec.Command(v, "-enable-globals", "-w", "run", out)
+			// V resolves module imports relative to the working directory.
+			cmd := exec.Command(v, "-enable-globals", "-w", "run", ".")
+			cmd.Dir = out
 			cmd.Env = append(os.Environ(), "VCACHE="+filepath.Join(os.TempDir(), "go2v-vcache"))
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout

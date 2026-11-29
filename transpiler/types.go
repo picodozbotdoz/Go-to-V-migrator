@@ -37,19 +37,10 @@ func (t *pkgT) vType(tt types.Type) string {
 				}
 				return v
 			}
-			mod := safeIdent(snake(obj.Pkg().Name()))
-			t.imports[mod] = true
-			return mod + "." + pascal(obj.Name())
+			mod := t.modRef(obj.Pkg())
+			return mod + "." + t.objName(obj) + t.typeArgs(x)
 		}
-		name := t.objName(obj)
-		if x.TypeArgs().Len() > 0 {
-			var as []string
-			for i := 0; i < x.TypeArgs().Len(); i++ {
-				as = append(as, t.vType(x.TypeArgs().At(i)))
-			}
-			name += "[" + strings.Join(as, ", ") + "]"
-		}
-		return name
+		return t.objName(obj) + t.typeArgs(x)
 	case *types.Pointer:
 		return "&" + t.vType(x.Elem())
 	case *types.Slice:
@@ -66,8 +57,8 @@ func (t *pkgT) vType(tt types.Type) string {
 		return pascal(x.Obj().Name())
 	case *types.Interface:
 		if x.Empty() {
-			t.warn(nil, "empty interface used as a type; mapped to voidptr")
-			return "voidptr"
+			t.imports["go2v"] = true
+			return "go2v.Any"
 		}
 		return t.anonType(x)
 	case *types.Struct:
@@ -137,6 +128,8 @@ func (t *pkgT) anonType(tt types.Type) string {
 			t.p("\t%s%s", t.objName(m), t.sigString(m.Type().(*types.Signature), false))
 		}
 		t.p("}")
+		t.p("")
+		t.emitNilStruct("", name, u)
 	}
 	t.hoisted = append(t.hoisted, t.out.String())
 	t.out, t.ind = saved, savedInd
@@ -224,6 +217,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Chan:
 		return t.vType(tt) + "{}"
 	case *types.Interface:
+		if z := t.nilIfaceValue(tt); z != "" {
+			return z
+		}
 		t.warn(nil, "zero value of interface type %s is not representable in V", tt)
 		return t.vType(tt) + "(unsafe { nil })"
 	}
@@ -328,4 +324,15 @@ func vQuote(s string) string {
 	}
 	b.WriteByte('\'')
 	return b.String()
+}
+
+func (t *pkgT) typeArgs(x *types.Named) string {
+	if x.TypeArgs().Len() == 0 {
+		return ""
+	}
+	var as []string
+	for i := 0; i < x.TypeArgs().Len(); i++ {
+		as = append(as, t.vType(x.TypeArgs().At(i)))
+	}
+	return "[" + strings.Join(as, ", ") + "]"
 }

@@ -11,7 +11,25 @@ v -enable-globals run out/
 ```
 
 `-enable-globals` is needed only when the Go package mutates package-level variables
-(they become V `__global`s; read-only ones become `const`).
+(they become V `__global`s; read-only ones become `const`). Run V from inside the output
+directory: V resolves module imports relative to the working directory.
+
+## Packages
+
+go2v type-checks the whole import graph from source and decides per package how it
+reaches V:
+
+| Mode | Which packages | Output |
+|---|---|---|
+| translate | every non-standard package, plus the std allowlist in `transpiler/load.go` (`go/token`, `go/scanner`, `unicode/utf8`) | a V module translated from the Go source |
+| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`) | the shim, copied verbatim |
+| mapped | the remaining std packages (`fmt`, `strings`, `strconv`, `os`, ...) | calls rewritten to V builtins by the templates in `stdlib.go` |
+
+Each translated or shimmed package becomes a subdirectory module of the output:
+`go/token` is `go_token/`, `sync` is `go_sync/`, a local package `example.com/app/geo`
+is `geo/`. Shims follow go2v's naming rules (Go `Lock` is `lock_`, `RLock` is `r_lock`),
+so call sites translate exactly like calls into translated packages. The `go2v/` module
+holds shared runtime types.
 
 ## Testing
 
@@ -23,7 +41,7 @@ V=/path/to/v go test ./transpiler/     # full suite (skips if V is missing)
 V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 ```
 
-## What is covered (milestone 1)
+## What is covered
 
 | Area | Go | V output |
 |---|---|---|
@@ -39,6 +57,8 @@ V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 | defer | function-scoped, args evaluated at defer time, defers in loops | V `defer {}` or a per-function defer stack |
 | fmt | Println/Printf/Sprintf/Errorf with `%v %+v %d %s %q %x %f %t %c %T`, widths, precision | string expressions that reproduce Go's exact output (float `%v` rules, `[a b]`, `map[k:v]` with sorted keys, `{f1 f2}`, Stringer/Error methods) |
 | stdlib | strings, strconv, sort, math, unicode, os basics, strings.Builder | V builtins / modules, small generated helpers |
+| any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers |
+| packages | multi-package programs, Go std packages translated from source | one V module per package (see above) |
 
 Mutability is inferred: a variable, parameter or receiver is `mut` only when the Go code
 assigns it, mutates through it, takes its address or calls a mutating method on it.
@@ -47,9 +67,10 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 
 - V `int` is 32-bit; Go `int` maps to V `int`. Use `int64` in Go where 64-bit range matters.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
-- `interface{}`/`any`, nil interface values, `recover`, `goto` and generics are not supported yet.
+- `recover`, `goto` and generics are not supported yet. Comparing two interface values
+  with `==`, and maps keyed by interfaces or pointers, are not supported yet.
+- `fmt` verbs on `any` values whose dynamic type is only known at run time are limited.
 - Goroutines/channels/select have a first-pass mapping (`spawn`, `chan`) but are untested (milestone 3).
-- Single-package translation; cross-package imports and the wider stdlib come next.
 
 ## Roadmap
 

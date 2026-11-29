@@ -1,0 +1,78 @@
+// Shim for Go's sync package. Method names follow go2v naming rules
+// (Lock -> lock_, RLock -> r_lock).
+module go_sync
+
+import sync
+
+pub struct Mutex {
+mut:
+	m sync.Mutex
+}
+
+pub fn (mut m Mutex) lock_() {
+	m.m.lock()
+}
+
+pub fn (mut m Mutex) unlock() {
+	m.m.unlock()
+}
+
+pub fn (mut m Mutex) try_lock() bool {
+	return m.m.try_lock()
+}
+
+pub struct RWMutex {
+mut:
+	m sync.RwMutex
+}
+
+pub fn (mut m RWMutex) lock_() {
+	m.m.lock()
+}
+
+pub fn (mut m RWMutex) unlock() {
+	m.m.unlock()
+}
+
+pub fn (mut m RWMutex) r_lock() {
+	m.m.rlock()
+}
+
+pub fn (mut m RWMutex) r_unlock() {
+	m.m.runlock()
+}
+
+pub struct Once {
+mut:
+	done bool
+	m    sync.Mutex
+}
+
+pub fn (mut o Once) do(f fn ()) {
+	if o.done {
+		return
+	}
+	o.m.lock()
+	if !o.done {
+		o.done = true
+		f()
+	}
+	o.m.unlock()
+}
+
+pub struct WaitGroup {
+mut:
+	wg sync.WaitGroup
+}
+
+pub fn (mut w WaitGroup) add(n int) {
+	w.wg.add(n)
+}
+
+pub fn (mut w WaitGroup) done() {
+	w.wg.done()
+}
+
+pub fn (mut w WaitGroup) wait() {
+	w.wg.wait()
+}

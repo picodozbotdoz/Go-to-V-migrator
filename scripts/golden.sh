@@ -12,7 +12,7 @@ for n in "${names[@]}"; do
   rm -rf "$out"; mkdir -p "$out"
   if ! /tmp/go2v-bin -q -o "$out" "$d" 2>/tmp/go2v-err; then echo "FAIL $n (transpile)"; head -5 /tmp/go2v-err; fail=1; continue; fi
   want=$(cd "$d" && go run . 2>&1)
-  got=$("$V" -enable-globals -w run "$out" 2>/tmp/go2v-verr)
+  got=$(cd "$out" && "$V" -enable-globals -w run . 2>/tmp/go2v-verr)
   if [ $? -ne 0 ]; then echo "FAIL $n (v)"; grep -E 'error:|^\s+[0-9]+ \|' /tmp/go2v-verr | grep -A1 error: | head -${LINES_MAX:-12}; fail=1; continue; fi
   if [ "$want" != "$got" ]; then echo "FAIL $n (output)"; diff <(echo "$want") <(echo "$got") | head -${LINES_MAX:-12}; fail=1; else echo "ok   $n"; fi
 done

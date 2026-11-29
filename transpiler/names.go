@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"sort"
 	"strings"
 	"unicode"
 )
@@ -62,6 +63,9 @@ func snake(s string) string {
 		}
 	}
 	out := b.String()
+	if strings.Trim(out, "_") == "" {
+		return "x_"
+	}
 	for strings.HasPrefix(out, "_") {
 		out = out[1:] + "_"
 	}
@@ -155,16 +159,42 @@ func fieldName(f *types.Var) string {
 }
 
 func (t *pkgT) nameMethods(named *types.Named) {
+	if _, done := t.nm.names[named.Obj()]; done && named.NumMethods() > 0 {
+		if _, m := t.nm.names[named.Method(0)]; m {
+			return
+		}
+	}
 	implErr := types.Implements(named, errorIface) || types.Implements(types.NewPointer(named), errorIface)
+	used := map[string]bool{}
+	// exported methods first so they keep the plain name
+	var ms []*types.Func
 	for i := 0; i < named.NumMethods(); i++ {
-		m := named.Method(i)
+		ms = append(ms, named.Method(i))
+	}
+	sort.SliceStable(ms, func(i, j int) bool { return ms[i].Exported() && !ms[j].Exported() })
+	for _, m := range ms {
 		nm := safeIdent(snake(m.Name()))
 		if m.Name() == "Error" && implErr {
 			nm = "msg"
 		} else if m.Name() == "String" && m.Type().(*types.Signature).Params().Len() == 0 {
 			nm = "str"
 		}
+		for used[nm] {
+			nm += "_"
+		}
+		used[nm] = true
 		t.nm.names[m] = nm
+	}
+	// fields may not share a name with a method in V
+	if st, ok := named.Underlying().(*types.Struct); ok {
+		for i := 0; i < st.NumFields(); i++ {
+			f := st.Field(i)
+			fn := fieldName(f)
+			for used[fn] {
+				fn += "_"
+			}
+			t.nm.names[f] = fn
+		}
 	}
 }
 
@@ -207,11 +237,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			t.nm.names[obj] = v
 			if named, ok := o.Type().(*types.Named); ok {
 				t.nameMethods(named)
-				if st, ok := named.Underlying().(*types.Struct); ok {
-					for i := 0; i < st.NumFields(); i++ {
-						t.nm.names[st.Field(i)] = fieldName(st.Field(i))
-					}
-				}
+
 			}
 			return true
 		case *types.Label:

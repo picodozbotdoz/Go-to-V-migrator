@@ -5,11 +5,9 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/build"
-	"go/importer"
-	"go/parser"
 	"go/token"
 	"go/types"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +18,8 @@ var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Inte
 
 // pkgT holds the state for translating one Go package.
 type pkgT struct {
+	prog  *Program
+	vpkg  *Package
 	fset  *token.FileSet
 	pkg   *types.Package
 	info  *types.Info
@@ -60,6 +60,25 @@ type pkgT struct {
 	heapTypes      map[types.Object]bool
 	boxDeclared    map[types.Object]bool
 	pre            []string
+	lvalue         bool                  // rendering an assignment target
+	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
+}
+
+func (t *pkgT) markDerefd(o types.Object) {
+	if t.derefd == nil {
+		t.derefd = map[types.Object]bool{}
+	}
+	t.derefd[o] = true
+}
+
+// derefdIdent reports whether e names a pointer variable that V sees as the
+// pointee itself (so Go's *e is just e).
+func (t *pkgT) derefdIdent(e ast.Expr) bool {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	return t.derefd[t.info.Uses[id]]
 }
 
 type funcCtx struct {
@@ -77,40 +96,89 @@ type Result struct {
 	Warnings []string
 }
 
-// TranspileDir loads the Go package in dir and returns V sources.
+// TranspileDir loads the Go package in dir with its dependencies and returns
+// V sources. Translated and shimmed dependencies become V modules in
+// subdirectories named after their V module.
 func TranspileDir(dir string) (*Result, error) {
-	bp, err := build.ImportDir(dir, 0)
+	prog, err := Load(dir)
 	if err != nil {
 		return nil, err
 	}
-	fset := token.NewFileSet()
-	var files []*ast.File
-	names := append([]string{}, bp.GoFiles...)
-	sort.Strings(names)
-	for _, n := range names {
-		f, err := parser.ParseFile(fset, filepath.Join(dir, n), nil, parser.ParseComments)
+	res := &Result{Files: map[string]string{}}
+	addShim := func(vmod string) error {
+		ents, err := fs.ReadDir(vlib, "vlib/"+vmod)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		files = append(files, f)
+		for _, e := range ents {
+			b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+			if err != nil {
+				return err
+			}
+			res.Files[vmod+"/"+e.Name()] = string(b)
+		}
+		return nil
 	}
-	info := &types.Info{
-		Types:      map[ast.Expr]types.TypeAndValue{},
-		Defs:       map[*ast.Ident]types.Object{},
-		Uses:       map[*ast.Ident]types.Object{},
-		Implicits:  map[ast.Node]types.Object{},
-		Selections: map[*ast.SelectorExpr]*types.Selection{},
-		Scopes:     map[ast.Node]*types.Scope{},
-		Instances:  map[*ast.Ident]types.Instance{},
-	}
-	conf := types.Config{Importer: importer.ForCompiler(fset, "source", nil)}
-	pkg, err := conf.Check(bp.ImportPath, fset, files, info)
-	if err != nil {
+	if err := addShim("go2v"); err != nil {
 		return nil, err
 	}
-	t := &pkgT{fset: fset, pkg: pkg, info: info, files: files, nm: newNamer(),
-		localTypeUsed: map[string]bool{}, helpers: map[string]string{}}
-	return t.run()
+	for _, pk := range prog.Pkgs {
+		switch pk.Mode {
+		case modeShim:
+			if err := addShim(pk.VMod); err != nil {
+				return nil, err
+			}
+		case modeTranslate:
+			t := newPkgT(prog, pk)
+			r, err := t.run()
+			if err != nil {
+				return nil, err
+			}
+			prefix := ""
+			if pk.VMod != "main" {
+				prefix = pk.VMod + "/"
+			}
+			for name, src := range r.Files {
+				res.Files[prefix+name] = src
+			}
+			res.Warnings = append(res.Warnings, r.Warnings...)
+		}
+	}
+	return res, nil
+}
+
+func newPkgT(prog *Program, pk *Package) *pkgT {
+	return &pkgT{prog: prog, vpkg: pk, fset: prog.Fset, pkg: pk.Types, info: pk.Info, files: pk.Files,
+		nm: &namer{names: prog.names, pkgUsed: map[string]bool{}}, localTypeUsed: map[string]bool{}, helpers: map[string]string{}}
+}
+
+// modRef returns the V module qualifier for objects of package tp and
+// records the import.
+func (t *pkgT) modRef(tp *types.Package) string {
+	if pk := t.prog.pkgOf(tp); pk != nil && pk.Mode != modeMapped {
+		t.imports[pk.VMod] = true
+		return pk.VMod
+	}
+	mod := safeIdent(snake(tp.Name()))
+	t.imports[mod] = true
+	return mod
+}
+
+func (t *pkgT) isTranslated(path string) bool {
+	pk := t.prog.byPath[path]
+	return pk != nil && pk.Mode == modeTranslate
+}
+
+func (t *pkgT) isShim(path string) bool {
+	pk := t.prog.byPath[path]
+	return pk != nil && pk.Mode == modeShim
+}
+
+// isMapped reports whether package path is translated through stdlib.go
+// templates rather than as a V module.
+func (t *pkgT) isMapped(path string) bool {
+	pk := t.prog.byPath[path]
+	return pk == nil || pk.Mode == modeMapped
 }
 
 func (t *pkgT) run() (*Result, error) {
@@ -125,10 +193,7 @@ func (t *pkgT) run() (*Result, error) {
 	t.analyzeMut()
 	t.analyzeErrors()
 	res := &Result{Files: map[string]string{}}
-	modName := "main"
-	if t.pkg.Name() != "main" {
-		modName = safeIdent(snake(t.pkg.Name()))
-	}
+	modName := t.vpkg.VMod
 	for _, f := range t.files {
 		t.imports = map[string]bool{}
 		t.out = &bytes.Buffer{}
@@ -181,7 +246,13 @@ func (t *pkgT) helperImports() []string {
 	for _, k := range t.helperNm {
 		joined += t.helpers[k]
 	}
-	for _, m := range []string{"strings", "strconv", "math", "os"} {
+	cands := []string{"strings", "strconv", "math", "os", "go2v"}
+	for _, pk := range t.prog.Pkgs {
+		if pk.VMod != "main" && pk != t.vpkg {
+			cands = append(cands, pk.VMod)
+		}
+	}
+	for _, m := range cands {
 		if strings.Contains(joined, m+".") {
 			all = append(all, m)
 		}
@@ -381,12 +452,33 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		}
 		t.ind--
 		t.p("}")
+		if !u.Empty() {
+			t.p("")
+			t.emitNilStruct(pub, name, u)
+		}
 	default:
 		t.p("%stype %s = %s", pub, name, t.vType(u))
 	}
 	t.p("")
 	// error implementers need code()
 	named, _ := obj.Type().(*types.Named)
+	if named != nil && t.implementsError(named) && t.needsErrBox(named) {
+		// V cannot store non-struct types in IError; box them.
+		box := name + "ErrBox"
+		t.p("%sstruct %s {", pub, box)
+		t.p("pub:")
+		t.p("\tv %s", name)
+		t.p("}")
+		t.p("")
+		t.p("%sfn (b %s) msg() string {", pub, box)
+		t.p("\treturn b.v.msg()")
+		t.p("}")
+		t.p("")
+		t.p("%sfn (b %s) code() int {", pub, box)
+		t.p("\treturn 0")
+		t.p("}")
+		t.p("")
+	}
 	if named != nil && t.implementsError(named) {
 		if _, isStruct := named.Underlying().(*types.Struct); isStruct || true {
 			recv := "_"
@@ -463,6 +555,7 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 			return "none"
 		}
 		_ = u
+		return t.nilIfaceValue(tt)
 	case *types.Signature:
 		return "unsafe { nil }"
 	}
@@ -616,6 +709,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		switch {
 		case isPtr && t.mutRecvMethods[obj]:
 			recv = fmt.Sprintf("(mut %s %s) ", rname, base)
+			t.markDerefd(rv)
 		case isPtr:
 			recv = fmt.Sprintf("(%s &%s) ", rname, base)
 		case t.copyParm[rv]:
@@ -710,6 +804,7 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		case t.mutParam[v]:
 			if p, ok := ty.(*types.Pointer); ok {
 				typ = t.vType(p.Elem())
+				t.markDerefd(v)
 			}
 			parts = append(parts, "mut "+name+" "+typ)
 		default:
@@ -787,9 +882,38 @@ func (r *Result) WriteDir(outDir string) error {
 		return err
 	}
 	for name, src := range r.Files {
-		if err := os.WriteFile(filepath.Join(outDir, name), []byte(src), 0o644); err != nil {
+		p := filepath.Join(outDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// needsErrBox reports whether values of the named error type must be wrapped
+// in a struct before conversion to IError (V only supports structs there).
+func (t *pkgT) needsErrBox(named *types.Named) bool {
+	_, isStruct := named.Underlying().(*types.Struct)
+	_, isIface := named.Underlying().(*types.Interface)
+	return !isStruct && !isIface
+}
+
+// errBoxOf returns the V box type for ty when ty is a non-struct error type.
+func (t *pkgT) errBoxOf(ty types.Type) (string, bool) {
+	named, ok := ty.(*types.Named)
+	if !ok || !t.needsErrBox(named) || !t.implementsError(named) {
+		return "", false
+	}
+	return t.vType(named) + "ErrBox", true
+}
+
+// toError converts a V expression of concrete Go type from to IError.
+func (t *pkgT) toError(v string, from types.Type) string {
+	if box, ok := t.errBoxOf(from); ok {
+		return "IError(" + box + "{v: " + v + "})"
+	}
+	return "IError(" + v + ")"
 }
