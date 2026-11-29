@@ -216,6 +216,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		t.lvalue = lv
 		base := t.expr(x.X)
+		if p, ok := xt.(*types.Pointer); ok {
+			if _, isArr := p.Elem().Underlying().(*types.Array); isArr && !lv {
+				// Go auto-derefs pointer-to-array indexing; V needs unsafe
+				return "unsafe { " + base + "[" + idx + "] }"
+			}
+		}
 		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref && !lv {
 			// Go (*p)[i]: V only indexes through a pointer inside unsafe
 			return "unsafe { " + base + "[" + idx + "] }"
@@ -515,6 +521,10 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 	case token.AND:
 		if cl, ok := x.X.(*ast.CompositeLit); ok {
 			return "&" + t.compositeLit(cl)
+		}
+		if at, ok := t.typeOf(x.X).Underlying().(*types.Array); ok && !t.loweredArray(at) {
+			// V cannot reference a stack fixed array outside unsafe
+			return "unsafe { &" + t.expr(x.X) + " }"
 		}
 		if ix, ok := ast.Unparen(x.X).(*ast.IndexExpr); ok {
 			if _, isSl := t.typeOf(ix.X).Underlying().(*types.Slice); isSl {
