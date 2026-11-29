@@ -61,21 +61,32 @@ pub fn (mut o Once) do(f fn ()) {
 	o.m.unlock()
 }
 
+// WaitGroup mirrors sync.WaitGroup. The counter lives behind an inner pointer
+// that is created on first use, so the zero value works like Go's and struct
+// copies made when the WaitGroup crosses a `spawn` boundary keep sharing the
+// same counter (V closure captures and value params copy the outer struct).
 pub struct WaitGroup {
 mut:
-	wg sync.WaitGroup
+	wg &sync.WaitGroup = unsafe { nil }
 }
 
 pub fn (mut w WaitGroup) add(n int) {
+	if isnil(w.wg) {
+		w.wg = sync.new_waitgroup()
+	}
 	w.wg.add(n)
 }
 
 pub fn (mut w WaitGroup) done() {
-	w.wg.done()
+	if !isnil(w.wg) {
+		w.wg.done()
+	}
 }
 
 pub fn (mut w WaitGroup) wait() {
-	w.wg.wait()
+	if !isnil(w.wg) {
+		w.wg.wait()
+	}
 }
 
 // Pool is a simple free list (not per-thread). New is not supported.

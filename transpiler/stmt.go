@@ -97,9 +97,9 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.DeferStmt:
 		t.emitDefer(s)
 	case *ast.GoStmt:
-		t.p("spawn %s", t.expr(s.Call))
+		t.emitGo(s)
 	case *ast.SendStmt:
-		t.p("%s <- %s", t.expr(s.Chan), t.expr(s.Value))
+		t.p("%s <- %s", t.expr(s.Chan), t.sendValue(s.Value))
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
@@ -120,6 +120,12 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		} else {
 			t.p("_ := %s or { %s }", t.rawExpr(e), zeros)
 		}
+		return
+	}
+	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+		// a bare channel receive used as a statement: V requires the value
+		// to be used, so bind it to a throwaway
+		t.p("_ := %s", t.expr(e))
 		return
 	}
 	t.p("%s", t.expr(e))
@@ -501,18 +507,26 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 }
 
 func (t *pkgT) emitCommaOkRecv(s *ast.AssignStmt, r *ast.UnaryExpr, define bool) {
+	// Go's `a, b := <-ch` may redeclare only part of the pair; each side gets
+	// `:=` only when it is genuinely new, `=` otherwise.
+	vDefine := define && t.isNewDef(s.Lhs[0])
+	okDefine := define && t.isNewDef(s.Lhs[1])
 	op := "="
-	if define {
+	if vDefine {
 		op = ":="
 	}
-	okName := t.lhsName(s.Lhs[1], define)
-	vName := t.lhsName(s.Lhs[0], define)
+	okOp := "="
+	if okDefine {
+		okOp = ":="
+	}
+	okName := t.lhsName(s.Lhs[1], okDefine)
+	vName := t.lhsName(s.Lhs[0], vDefine)
 	ct := t.typeOf(r.X).Underlying().(*types.Chan)
 	tmpOk := t.tmp("ok")
 	t.p("mut %s := true", tmpOk)
 	t.p("%s %s <-%s or { %s = false; %s }", vName, op, t.expr(r.X), tmpOk, t.zeroValue(ct.Elem()))
 	if okName != "_" {
-		t.p("%s %s %s", okName, op, tmpOk)
+		t.p("%s %s %s", okName, okOp, tmpOk)
 	}
 }
 
@@ -1691,22 +1705,56 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 // ---- select ----
 
 func (t *pkgT) emitSelect(s *ast.SelectStmt) {
-	t.p("select {")
-	t.ind++
+	// V 0.5.2 crashes compiling a select whose send arms appear before a
+	// receive arm. Go polls ready arms in random order, so reordering arms
+	// (receive first, then send, then default) preserves Go semantics.
+	var recv, send, deft []*ast.CommClause
 	for _, c := range s.Body.List {
 		cc := c.(*ast.CommClause)
+		switch cc.Comm.(type) {
+		case nil:
+			deft = append(deft, cc)
+		case *ast.SendStmt:
+			send = append(send, cc)
+		default:
+			recv = append(recv, cc)
+		}
+	}
+	var prologue []string
+	type selArm struct {
+		cc   *ast.CommClause
+		head string
+	}
+	var arms []selArm
+	for _, cc := range append(append(recv, send...), deft...) {
+		var head string
 		switch comm := cc.Comm.(type) {
 		case nil:
-			t.p("else {")
+			head = "else {"
 		case *ast.SendStmt:
-			t.p("%s <- %s {", t.expr(comm.Chan), t.expr(comm.Value))
+			// hoist non-identifier send values; Go evaluates every select
+			// operand up front, so doing it before the select matches Go
+			pre, val := t.selectSendValue(comm.Value)
+			if pre != "" {
+				prologue = append(prologue, pre)
+			}
+			head = t.expr(comm.Chan) + " <- " + val + " {"
 		case *ast.ExprStmt:
-			t.p("_ := %s {", t.expr(comm.X))
+			head = "_ := " + t.expr(comm.X) + " {"
 		case *ast.AssignStmt:
 			lhs := t.lhsName(comm.Lhs[0], comm.Tok == token.DEFINE)
-			t.p("%s %s %s {", lhs, comm.Tok, t.expr(comm.Rhs[0]))
+			head = lhs + " " + comm.Tok.String() + " " + t.expr(comm.Rhs[0]) + " {"
 		}
-		t.block(cc.Body)
+		arms = append(arms, selArm{cc, head})
+	}
+	for _, p := range prologue {
+		t.p("%s", p)
+	}
+	t.p("select {")
+	t.ind++
+	for _, a := range arms {
+		t.p("%s", a.head)
+		t.block(a.cc.Body)
 		t.p("}")
 	}
 	t.ind--
