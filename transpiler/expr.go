@@ -202,6 +202,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 			}
 			if mt, ok := xt.Underlying().(*types.Map); ok {
 				idx = t.valueExpr(x.Index, mt.Key(), false)
+				if tp, isTP := mt.Elem().(*types.TypeParam); isTP && !lv {
+					// generic map read: a missing key yields the type
+					// parameter's zero, which in V is the composite form U{}
+					// (a go2v.Nil cast only works for interface type params)
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.vType(tp) + "{} })"
+				}
 				if z := t.nilIfaceValue(mt.Elem()); z != "" && !lv {
 					// a missing key yields Go's nil, not V's zero interface
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
@@ -746,9 +752,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				} else {
 					pt = pv.Type().(*types.Slice).Elem()
 				}
+				if o := pv.Origin(); o != nil {
+					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
+				}
 			case i < n:
 				pv = sig.Params().At(i)
 				pt = pv.Type()
+				if o := pv.Origin(); o != nil {
+					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
+				}
 			}
 		}
 		s := t.valueExpr(a, pt, false)
