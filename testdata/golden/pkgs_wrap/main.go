@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/picodozbotdoz/go-to-V-migrator/testdata/golden/pkgs_wrap/wlib"
+	"github.com/picodozbotdoz/go-to-v-migrator/testdata/golden/pkgs_wrap/wlib"
 )
 
 func main() {
