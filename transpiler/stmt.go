@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -214,6 +215,14 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if !define && t.emitAppendAssign(s.Lhs[0], s.Rhs[0]) {
 				return
 			}
+			// x = x[:n] — Go may extend the slice within its cap; V cannot
+			// slice beyond len, so grow explicitly first
+			if !define {
+				if sl, ok := ast.Unparen(s.Rhs[0]).(*ast.SliceExpr); ok && sl.High != nil && t.isSelfReslice(s.Lhs[0], sl.X) {
+					t.emitSelfReslice(s.Lhs[0], sl)
+					return
+				}
+			}
 			lt := t.typeOf(s.Lhs[0])
 			if define {
 				obj := t.info.Defs[s.Lhs[0].(*ast.Ident)]
@@ -276,7 +285,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && t.anyDeref(s.Lhs) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s)) {
 			// V rejects derefs in parallel assignment: go through temps
 			var tmps []string
 			for i, r := range s.Rhs {
@@ -319,6 +328,45 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
 	}
+}
+
+// isSelfReslice reports whether l is a slice resliced from itself (Go:
+// x = x[:n]). Go may extend within the slice's cap; V rejects slicing
+// beyond len, so the caller routes these through a grow-then-slice helper.
+func (t *pkgT) isSelfReslice(l, base ast.Expr) bool {
+	if _, ok := t.typeOf(l).Underlying().(*types.Slice); !ok {
+		return false
+	}
+	ls := t.lhsName(l, false)
+	return ls != "_" && ls == t.expr(base)
+}
+
+// emitSelfReslice lowers Go's x = x[lo:hi] for slices, extending with zero
+// elements first when hi runs past the current length (Go caps this at cap;
+// silently extending matches the common reuse idiom).
+func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
+	st := t.typeOf(l).Underlying().(*types.Slice)
+	elem := t.vType(st.Elem())
+	tps := ""
+	if hasTypeParam(st.Elem()) {
+		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+	}
+	fn := "go2v_reslice_" + mangle(elem)
+	if _, done := t.helpers[fn]; !done {
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(a []%s%s, lo int, hi int) []%s {\n\tmut r := unsafe { a }\n\tif hi > r.len {\n\t\tr << []%s{len: hi - r.len}\n\t}\n\treturn r[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+	}
+	intOf := func(e ast.Expr) string {
+		s := t.expr(e)
+		if b, ok := t.typeOf(e).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 && b.Kind() == types.Int {
+			return s
+		}
+		return "int(" + s + ")"
+	}
+	lo := "0"
+	if sl.Low != nil {
+		lo = intOf(sl.Low)
+	}
+	t.emitStore(l, fn+"("+t.expr(sl.X)+", "+lo+", "+intOf(sl.High)+")")
 }
 
 // emitStore assigns val to an lvalue.
@@ -1778,6 +1826,48 @@ func isBasicU(tt types.Type) bool {
 func (t *pkgT) anyDeref(lhs []ast.Expr) bool {
 	for _, l := range lhs {
 		if _, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// tupleCallOnTarget reports whether a parallel assignment calls a method on
+// one of the variables it assigns (Go: i, e = i-1, e.Next()). V 0.5.2 passes
+// the address of the target variable instead of its value to such a call, so
+// the caller must lower the right-hand side through temps.
+func (t *pkgT) tupleCallOnTarget(s *ast.AssignStmt) bool {
+	if len(s.Lhs) < 2 || len(s.Rhs) != len(s.Lhs) {
+		return false
+	}
+	targets := map[string]bool{}
+	for _, l := range s.Lhs {
+		targets[t.lhsName(l, false)] = true
+	}
+	for _, r := range s.Rhs {
+		hit := false
+		ast.Inspect(r, func(n ast.Node) bool {
+			if hit {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			ast.Inspect(sel.X, func(m ast.Node) bool {
+				if id, ok := m.(*ast.Ident); ok && targets[t.expr(id)] {
+					hit = true
+					return false
+				}
+				return !hit
+			})
+			return !hit
+		})
+		if hit {
 			return true
 		}
 	}

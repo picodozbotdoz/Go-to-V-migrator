@@ -164,6 +164,15 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if t.derefdIdent(x.X) {
 			return t.expr(x.X)
 		}
+		if pt, ok := t.typeOf(x.X).(*types.Pointer); ok {
+			if _, isSlice := pt.Elem().Underlying().(*types.Slice); isSlice {
+				if _, named := pt.Elem().(*types.Named); !named {
+					// unnamed []T: V treats a reference to the slice as the
+					// slice itself (len/append/index auto-deref)
+					return t.expr(x.X)
+				}
+			}
+		}
 		return "*" + t.expr(x.X)
 	case *ast.UnaryExpr:
 		return t.unary(x)
@@ -199,7 +208,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 			}
 		}
 		t.lvalue = lv
-		return t.expr(x.X) + "[" + idx + "]"
+		base := t.expr(x.X)
+		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref && !lv {
+			// Go (*p)[i]: V only indexes through a pointer inside unsafe
+			return "unsafe { " + base + "[" + idx + "] }"
+		}
+		return base + "[" + idx + "]"
 	case *ast.IndexListExpr:
 		return t.expr(x.X)
 	case *ast.SliceExpr:
@@ -216,6 +230,10 @@ func (t *pkgT) expr(e ast.Expr) string {
 				base = base + "[..]"
 				return base + "[" + lo + ".." + hi + "]"
 			}
+		}
+		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref {
+			// Go (*p)[lo:hi]: V needs unsafe to slice through a pointer
+			return "unsafe { " + base + "[" + lo + ".." + hi + "] }"
 		}
 		return base + "[" + lo + ".." + hi + "]"
 	case *ast.CompositeLit:
@@ -687,6 +705,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				continue
 			}
 			if u, ok := inner.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if _, isLit := ast.Unparen(u.X).(*ast.CompositeLit); isLit {
+					// &T{...} escapes in Go; keep it as the heap reference
+					// itself (V accepts &T where a mut T is expected) —
+					// a plain local copy would live on the V stack.
+					tmp := t.tmp("marg")
+					t.pre = append(t.pre, "mut "+tmp+" := "+s)
+					out = append(out, "mut "+tmp)
+					continue
+				}
 				s = t.expr(u.X)
 				inner = ast.Unparen(u.X)
 			}

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
@@ -105,10 +106,17 @@ type Result struct {
 	Warnings []string
 }
 
+// transpileMu serializes whole-program transpilations: refMaps and
+// ifaceMethods are package-level, so two concurrent TranspileDir calls would
+// otherwise reset each other's state mid-translation and produce wrong V.
+var transpileMu sync.Mutex
+
 // TranspileDir loads the Go package in dir with its dependencies and returns
 // V sources. Translated and shimmed dependencies become V modules in
 // subdirectories named after their V module.
 func TranspileDir(dir string) (*Result, error) {
+	transpileMu.Lock()
+	defer transpileMu.Unlock()
 	prog, err := Load(dir)
 	if err != nil {
 		return nil, err
