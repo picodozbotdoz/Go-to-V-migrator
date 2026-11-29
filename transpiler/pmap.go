@@ -1,8 +1,10 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/types"
+	"os"
 	"strings"
 )
 
@@ -139,18 +141,40 @@ func isPtrToIface(tt types.Type) bool {
 //
 // It returns "" for other maps.
 func (t *pkgT) pmapSpecial(m *types.Map) string {
+	owner := t
+	// the special copy is emitted into one canonical module: the value
+	// type's package when translated (the copy references both the key's
+	// and the value's modules; the value's module is a dependency of
+	// everything that uses the map), else the key interface's package
+	if vp := namedOwnerPkg(m.Elem()); vp != nil && t.translatedPkg(vp) {
+		if ot := t.prog.pkgTOf(vp); ot != nil {
+			owner = ot
+		}
+	} else if ipk := ifaceOwnerPkg(m.Key()); ipk != nil && t.translatedPkg(ipk) && ipk != t.pkg {
+		if ot := t.prog.pkgTOf(ipk); ot != nil {
+			owner = ot
+		}
+	}
 	mkeyCall := "go2v.mkey"
 	if !isPtrToIface(m.Key()) && !isPtrToIface(m.Elem()) {
-		h := t.ifaceKeyHelper(m.Key())
+		h := owner.ifaceKeyHelper(m.Key())
 		if h == "" {
 			return ""
 		}
 		mkeyCall = h
 	}
-	kt, vt := t.vType(m.Key()), t.elemType(m.Elem())
-	name := "Go2vPMap" + mangleUpper(mangle(kt+"_"+vt))
-	if _, ok := t.helpers[name]; ok {
-		return name
+	// canonical name from path-qualified type strings: every computing
+	// package derives the same name for the same map type
+	q := func(tt types.Type) string {
+		return types.TypeString(tt, func(p *types.Package) string { return p.Path() })
+	}
+	kt, vt := owner.vType(m.Key()), owner.elemType(m.Elem())
+	name := "Go2vPMap" + mangleUpper(mangle(q(m.Key())+"_"+q(m.Elem())))
+	if strings.Contains(name, "Scope") {
+		fmt.Fprintln(os.Stderr, "PMAPSPECIAL t="+t.pkg.Path()+" owner="+owner.pkg.Path()+" name="+name)
+	}
+	if _, ok := owner.helpers[name]; ok {
+		return t.qualifiedBox(name, owner)
 	}
 	src, err := vlib.ReadFile("vlib/go2v/go2v.v")
 	if err != nil {
@@ -162,8 +186,10 @@ func (t *pkgT) pmapSpecial(m *types.Map) string {
 	code = code[i:j]
 	code = strings.ReplaceAll(code, "pub fn new_pmap[K, V]() &PMap[K, V] {\n\treturn &PMap[K, V]{}\n}\n", "")
 	code = strings.ReplaceAll(code, "PMap[K, V]", name)
-	code = strings.ReplaceAll(code, "pub ", "")
-	code = strings.ReplaceAll(code, "mut:", "pub mut:")
+	// keep everything pub: the copy is referenced from other packages
+	code = strings.ReplaceAll(code, "pub mut:", "\x00M")
+	code = strings.ReplaceAll(code, "mut:", "\x00M")
+	code = strings.ReplaceAll(code, "\x00M", "pub mut:")
 	code = strings.ReplaceAll(code, "mkey(", mkeyCall+"(")
 	r := strings.NewReplacer(" K\n", " "+kt+"\n", " K)", " "+kt+")", "k K", "k "+kt, "]K\n", "]"+kt+"\n",
 		" V\n", " "+vt+"\n", " V {", " "+vt+" {", "zero V", "zero "+vt, "v V", "v "+vt, "(V, bool)", "("+vt+", bool)",
@@ -171,8 +197,30 @@ func (t *pkgT) pmapSpecial(m *types.Map) string {
 	code = r.Replace(code)
 	code = strings.ReplaceAll(code, "return zero", "return unsafe { zero }")
 	code = strings.ReplaceAll(code, "m.vals[p] = v", "unsafe { m.vals[p] = v }")
-	t.addHelper(name, code)
-	return name
+	owner.addHelper(name, code)
+	return t.qualifiedBox(name, owner)
+}
+
+// ifaceOwnerPkg returns the package declaring an interface type (nil for
+// non-named or universe interfaces).
+func ifaceOwnerPkg(tt types.Type) *types.Package {
+	if nt, ok := types.Unalias(tt).(*types.Named); ok {
+		return nt.Obj().Pkg()
+	}
+	return nil
+}
+
+// namedOwnerPkg returns the package declaring a named type, dereferencing
+// pointers (nil for non-named, universe or hoisted types).
+func namedOwnerPkg(tt types.Type) *types.Package {
+	if p, ok := tt.(*types.Pointer); ok {
+		tt = p.Elem()
+	}
+	nt, ok := types.Unalias(tt).(*types.Named)
+	if !ok || nt.Obj().Pkg() == nil {
+		return nil
+	}
+	return nt.Obj().Pkg()
 }
 
 // pmapIndex renders an rvalue m[k].
@@ -265,7 +313,14 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 	var cases []string
 	for i, nt := range implementers {
 		if ptrs[i] {
-			continue // pointer keys are identities: go2v.mkey is exact
+			// pointer holders carry their wrapper; key by the wrapped
+			// pointer's identity (go2v.mkey would see only the wrapper box)
+			if box := t.ptrBoxName(types.NewPointer(nt)); box != "" {
+				cond := "k.type_idx() == typeof[" + box + "]().idx"
+				key := "u64(unsafe { voidptr(go2v.unbox2[" + t.vType(tt) + ", " + box + "](k).p) }).str()"
+				cases = append(cases, "\tif "+cond+" {\n\t\treturn "+key+"\n\t}\n")
+			}
+			continue
 		}
 		prefix := mangleUpper(t.vType(nt))
 		switch u := nt.Underlying().(type) {
@@ -289,7 +344,11 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 			}
 			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn "+expr+"\n\t}\n")
 		case *types.Basic:
-			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn '"+prefix+"\\x1e${k}'\n\t}\n")
+			// V 0.5.2 miscompiles `is` smart casts of named basic types at
+			// C level; compare type indexes and unbox explicitly instead
+			cond := "k.type_idx() == typeof[" + t.vType(nt) + "]().idx"
+			extract := "go2v.unbox2[" + t.vType(tt) + ", " + t.vType(nt) + "](k).str()"
+			cases = append(cases, "\tif "+cond+" {\n\t\treturn '"+prefix+"\\x1e' + "+extract+"\n\t}\n")
 		}
 	}
 	if len(cases) == 0 {
