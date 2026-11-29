@@ -107,12 +107,15 @@ type Program struct {
 	errs   []error
 
 	// state shared by all package translations (keyed by globally unique objects)
-	names     map[types.Object]string
-	mutRecv   map[*types.Func]bool
-	mutParam  map[types.Object]bool
-	copyParm  map[types.Object]bool
-	heapTypes map[types.Object]bool
-	globalFns map[types.Object]bool // exported __global vars: cross-module reads go through a pub fn accessor
+	names        map[types.Object]string
+	mutRecv      map[*types.Func]bool
+	mutParam     map[types.Object]bool
+	copyParm     map[types.Object]bool
+	heapTypes    map[types.Object]bool
+	globalFns    map[types.Object]bool // exported __global vars: cross-module reads go through a pub fn accessor
+	refMaps      map[string]bool       // map types stored as elements of other maps (pmap.go)
+	ifaceMethods map[string]bool       // interface method names in the program (pmap.go)
+	initCounter  int                   // synthesized go2v_init_N names
 }
 
 // Load type-checks the package in dir and everything it imports, from source.
@@ -123,7 +126,8 @@ func Load(dir string) (*Program, error) {
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
 		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
-		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{}}
+		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{},
+		refMaps: map[string]bool{}, ifaceMethods: map[string]bool{}}
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
 	// Pure-Go variants of std packages that otherwise use assembly.

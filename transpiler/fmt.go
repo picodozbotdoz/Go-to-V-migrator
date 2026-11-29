@@ -247,7 +247,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		return t.fmtBad(x, tt, verb, plus, f)
 	}
 	if verb == 'v' || verb == 's' || verb == 'q' || verb == 'x' || verb == 'X' {
-		if _, pm := isPMap(tt); pm {
+		if _, pm := t.isPMap(tt); pm {
 			for _, mn := range []string{"Error", "String"} {
 				if obj, _, _ := types.LookupFieldOrMethod(tt, true, t.pkg, mn); obj != nil {
 					if f2, ok := obj.(*types.Func); ok {
@@ -425,7 +425,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		return name + "(" + x + ")"
 	case *types.Map:
 		name := t.fmtHelperName(tt, verb, plus, f)
-		if pm, ok := isPMap(tt); ok {
+		if pm, ok := t.isPMap(tt); ok {
 			if _, done := t.helpers[name]; !done {
 				t.addHelper(name, "")
 				// unsorted: identity keys have no stable order
@@ -670,7 +670,7 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 		}
 		// Pointer/interface-keyed maps become private synthesized PMap
 		// structs, which unbox2 monomorphization cannot name either.
-		if _, pm := isPMap(tt); pm {
+		if _, pm := t.isPMap(tt); pm {
 			continue
 		}
 		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) {
