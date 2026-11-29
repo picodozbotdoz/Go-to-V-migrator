@@ -111,20 +111,16 @@ func (p *Program) markRefMaps() {
 	}
 }
 
-// anyKeyStructs and anyKeyIfaces hold the value types seen as map[any]V key
-// expressions across all translated packages (struct types directly; other
-// interface types for one-level implementer expansion), keyed by their
-// types.TypeString form for dedup. The any-key helper enumerates only these
-// instead of every exported named struct type of the visible packages, so
-// generated output stays lean on large programs.
-var (
-	anyKeyStructs = map[string]*types.Named{}
-	anyKeyIfaces  = map[string]types.Type{}
-)
-
+// collectAnyKeyTypes fills Program.anyKeyStructs/anyKeyIfaces: the value
+// types seen as map[any]V key expressions across all translated packages
+// (struct types directly; other interface types for one-level implementer
+// expansion), keyed by their types.TypeString form for dedup. The any-key
+// helper enumerates only these instead of every exported named struct type
+// of the visible packages, so generated output stays lean on large
+// programs.
 func (p *Program) collectAnyKeyTypes() {
-	anyKeyStructs = map[string]*types.Named{}
-	anyKeyIfaces = map[string]types.Type{}
+	p.anyKeyStructs = map[string]*types.Named{}
+	p.anyKeyIfaces = map[string]types.Type{}
 	for _, pk := range p.Pkgs {
 		if (pk.Mode != modeTranslate && pk.Mode != modeShim) || pk.Info == nil {
 			continue
@@ -155,7 +151,7 @@ func (p *Program) collectAnyKeyTypes() {
 						if m, ok := mapType.Underlying().(*types.Map); ok && types.IsInterface(m.Key()) {
 							for _, el := range x.Elts {
 								if kv, ok := el.(*ast.KeyValueExpr); ok {
-									recordAnyKey(info, kv.Key, m)
+									p.recordAnyKey(info, kv.Key, m)
 								}
 							}
 						}
@@ -166,7 +162,7 @@ func (p *Program) collectAnyKeyTypes() {
 					return true
 				}
 				if m, ok := mapType.Underlying().(*types.Map); ok && types.IsInterface(m.Key()) {
-					recordAnyKey(info, key, m)
+					p.recordAnyKey(info, key, m)
 				}
 				return true
 			})
@@ -178,7 +174,7 @@ func (p *Program) collectAnyKeyTypes() {
 // types are exact under identity keying; struct types become content cases;
 // non-empty interfaces are remembered so their implementers can be expanded
 // when the helper is generated (pkgT-scoped visibility applies there).
-func recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
+func (p *Program) recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
 	tv, ok := info.Types[key]
 	if !ok || tv.Type == nil {
 		return
@@ -190,11 +186,11 @@ func recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
 		if nt, ok := t.(*types.Named); ok {
-			anyKeyStructs[types.TypeString(t, nil)] = nt
+			p.anyKeyStructs[types.TypeString(t, nil)] = nt
 		}
 	case *types.Interface:
 		if !u.Empty() {
-			anyKeyIfaces[types.TypeString(t, nil)] = t
+			p.anyKeyIfaces[types.TypeString(t, nil)] = t
 		}
 	}
 }
@@ -402,7 +398,13 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 	// this helper again. The placeholder memoizes that cycle and any
 	// cross-helper recursion.
 	name := "go2v_mkey_" + mangle(t.vType(tt))
-	if _, done := t.helpers[name]; done {
+	if body, done := t.helpers[name]; done {
+		if body == "" {
+			return name // placeholder: cycle in progress; an identity body is committed below so the reference stays valid
+		}
+		if !strings.Contains(body, "\tif k is ") {
+			return "" // finalized identity-only: identity keying, no specialization
+		}
 		return name
 	}
 	t.imports["go2v"] = true
@@ -426,7 +428,15 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 			}
 			parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
 		}
-		expr := "'" + mangleUpper(t.vType(nt)) + "\\x1e'"
+		// content-key prefix: same-named types from different packages must
+		// not produce equal keys, so foreign implementers carry their full
+		// package path (mangleUpper drops separators, keeping the path
+		// components distinct in the prefix).
+		pfx := t.vType(nt)
+		if obj := nt.Obj(); obj.Pkg() != nil && obj.Pkg() != t.pkg {
+			pfx = types.TypeString(nt, nil)
+		}
+		expr := "'" + mangleUpper(pfx) + "\\x1e'"
 		if len(parts) > 0 {
 			expr += " + " + strings.Join(parts, "+")
 		}
@@ -437,12 +447,12 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 		// in the program (collected at index, delete and composite sites),
 		// so the helper does not grow with unrelated exported types.
 		var ss []string
-		for s := range anyKeyStructs {
+		for s := range t.prog.anyKeyStructs {
 			ss = append(ss, s)
 		}
 		sort.Strings(ss)
 		for _, s := range ss {
-			nt := anyKeyStructs[s]
+			nt := t.prog.anyKeyStructs[s]
 			if obj := nt.Obj(); obj.Pkg() != nil && obj.Pkg() != t.pkg && !obj.Exported() {
 				continue // V cannot name another package's private type
 			}
@@ -451,12 +461,12 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 		// key expressions statically typed as other interfaces expand one
 		// level to their value-implemented struct types
 		var iss []string
-		for s := range anyKeyIfaces {
+		for s := range t.prog.anyKeyIfaces {
 			iss = append(iss, s)
 		}
 		sort.Strings(iss)
 		for _, s := range iss {
-			implementers, ptrs := t.implementerTypes(anyKeyIfaces[s].Underlying().(*types.Interface))
+			implementers, ptrs := t.implementerTypes(t.prog.anyKeyIfaces[s].Underlying().(*types.Interface))
 			for i, nt := range implementers {
 				if !ptrs[i] {
 					addStructCase(nt)
@@ -486,8 +496,13 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 		}
 	}
 	if len(cases) == 0 {
-		// identity keying already matches Go: drop the placeholder
-		delete(t.helpers, name)
+		// identity keying already matches Go. Do not drop the placeholder:
+		// while the cases were built, a recursive vType call may have met a
+		// named map with an interface key whose specialized PMap already
+		// references this helper by name - deleting would leave a dangling
+		// reference. Keep an identity body instead; it is simply unused
+		// when no map specializes through it.
+		t.helpers[name] = "fn " + name + "(k " + t.vType(tt) + ") string {\n\treturn go2v.mkey(k)\n}\n"
 		return ""
 	}
 	var b strings.Builder
