@@ -141,6 +141,13 @@ func (t *pkgT) analyzeErrors() {
 		})
 	}
 	for _, c := range cands {
+		if c.ifs.Init != c.assign && t.bodyUsesNewVals(c) {
+			// The error body reads a value variable that `or {}` would
+			// itself define (`v := call() or { ...v... }` is not valid V),
+			// so leave this one unfolded: the err variable becomes a real
+			// V variable via the scan below.
+			continue
+		}
 		okIdents[c.assign.Lhs[len(c.assign.Lhs)-1].(*ast.Ident)] = true
 		okIdents[ast.Unparen(c.ifs.Cond).(*ast.BinaryExpr).X.(*ast.Ident)] = true
 		// references in the body become V's implicit `err`, unless assigned
@@ -162,10 +169,14 @@ func (t *pkgT) analyzeErrors() {
 			return true
 		})
 	}
-	// any other reference to an error variable requires a real V variable
+	// any other reference to an error variable requires a real V variable.
+	// Package-level error variables are included: assignments like
+	// `gerr = eonly()` must keep storing the error, so they take the same
+	// unfolded path as locals (their declaration goes through emitGlobalVar,
+	// which does not consult errVar).
 	for id, obj := range t.info.Uses {
 		if obj != nil && isErrorType(obj.Type()) && !okIdents[id] {
-			if v, ok := obj.(*types.Var); ok && !v.IsField() && obj.Parent() != t.pkg.Scope() && obj.Parent() != types.Universe {
+			if v, ok := obj.(*types.Var); ok && !v.IsField() && obj.Parent() != types.Universe {
 				t.errVar[obj] = true
 			}
 		}
@@ -181,6 +192,38 @@ func (t *pkgT) analyzeErrors() {
 			t.consumed[c.ifs] = true
 		}
 	}
+}
+
+// bodyUsesNewVals reports whether the error branch of c reads any value that
+// the folded assignment would define (`:=`). Inside V's `or {}` block those
+// variables are not in scope yet, so such candidates must stay unfolded.
+func (t *pkgT) bodyUsesNewVals(c *errPattern) bool {
+	vals := c.assign.Lhs[:len(c.assign.Lhs)-1]
+	if len(vals) == 0 {
+		return false
+	}
+	newDefs := map[types.Object]bool{}
+	for _, v := range vals {
+		if id, ok := ast.Unparen(v).(*ast.Ident); ok && t.isNewDef(id) {
+			newDefs[t.info.Defs[id]] = true
+		}
+	}
+	if len(newDefs) == 0 {
+		return false
+	}
+	blocked := false
+	ast.Inspect(c.ifs.Body, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		if newDefs[t.info.Uses[id]] {
+			blocked = true
+			return false
+		}
+		return true
+	})
+	return blocked
 }
 
 // terminates reports whether a statement list always leaves the block.
