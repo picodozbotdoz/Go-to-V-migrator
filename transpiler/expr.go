@@ -784,8 +784,8 @@ func (t *pkgT) inferredTypeArgs(fun ast.Expr) string {
 	if !ok || fo.Pkg() == nil || !t.isTranslated(fo.Pkg().Path()) {
 		return ""
 	}
-	inst, ok := t.info.Instances[id]
-	if !ok || inst.TypeArgs.Len() == 0 {
+	inst, ok2 := t.info.Instances[id]
+	if !ok2 || inst.TypeArgs.Len() == 0 {
 		return ""
 	}
 	var as []string

@@ -541,8 +541,11 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
 		switch ast.Unparen(l).(type) {
 		case *ast.IndexExpr, *ast.SelectorExpr:
-			// V cannot prove the pointer escapes to the heap
-			t.p("unsafe { %s = %s }", t.lvalueExpr(l), val)
+			// V cannot prove the pointer escapes to the heap; strip nested
+			// unsafe{nil} - V rejects unsafe inside unsafe
+			t.p("unsafe { %s = %s }",
+				strings.ReplaceAll(t.lvalueExpr(l), "unsafe { nil }", "nil"),
+				strings.ReplaceAll(val, "unsafe { nil }", "nil"))
 			return
 		}
 	}

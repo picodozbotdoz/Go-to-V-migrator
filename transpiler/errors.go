@@ -45,12 +45,14 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 	if !ok {
 		return false
 	}
-	tv, ok := t.info.Types[c.Fun]
-	if !ok || tv.IsType() {
+	tv, okT := t.info.Types[c.Fun]
+	if !okT || tv.IsType() {
 		return false
 	}
-	sig, ok := tv.Type.Underlying().(*types.Signature)
-	if !ok {
+	// ok2: V 0.5.2 miscompiles comma-ok reuse (x, ok := then y, ok := emits
+	// a duplicate C symbol), so each comma-ok here gets a fresh name
+	sig, ok2 := tv.Type.Underlying().(*types.Signature)
+	if !ok2 {
 		return false
 	}
 	if id, ok := ast.Unparen(c.Fun).(*ast.Ident); ok {
