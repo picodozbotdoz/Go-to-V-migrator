@@ -177,7 +177,13 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 	if bp.Goroot {
 		base = stdVMod(bp.ImportPath)
 	} else {
-		base = safeIdent(snake(strings.ReplaceAll(path.Base(bp.ImportPath), "-", "_")))
+		name := path.Base(bp.ImportPath)
+		if name == "." || name == "/" || name == "" {
+			// ImportDir reports the root package as ImportPath "."; name the
+			// module after its directory instead.
+			name = path.Base(bp.Dir)
+		}
+		base = safeIdent(snake(strings.ReplaceAll(name, "-", "_")))
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
 		}
