@@ -26,7 +26,13 @@ pub fn mkey[T](x T) string {
 		mut s := ''
 		$for f in T.fields {
 			fv := x.$(f.name)
-			s += '${fv}' + '\x1f'
+			$if f.indirections > 0 {
+				// pointer fields compare by identity (formatting would
+				// walk, and depend on, the pointee)
+				s += u64(voidptr(fv)).hex() + '\x1f'
+			} $else {
+				s += '${fv}' + '\x1f'
+			}
 		}
 		return s
 	} $else $if T is string {

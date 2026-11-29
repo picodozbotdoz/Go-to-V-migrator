@@ -71,6 +71,7 @@ type pkgT struct {
 	pre            []string
 	lvalue         bool // rendering an assignment target
 	visible        map[*types.Package]bool
+	ifaceHooks     []ifaceHook // interface-assertion implementers registered with upstream helpers
 	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
@@ -489,6 +490,9 @@ func (t *pkgT) emitFile(f *ast.File) {
 // Go initialization order, then Go init functions.
 func (t *pkgT) packageInit() string {
 	var b strings.Builder
+	for _, l := range t.ifaceHookInits() {
+		b.WriteString("\t" + l + "\n")
+	}
 	done := map[types.Object]bool{}
 	emit := func(o types.Object) {
 		if lines, ok := t.globalInit[o]; ok && !done[o] {
