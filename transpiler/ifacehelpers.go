@@ -372,6 +372,25 @@ func (t *pkgT) boxWrap(st types.Type, s string) string {
 	switch x := st.(type) {
 	case *types.Pointer:
 		if name := t.ptrBoxName(x); name != "" {
+			// The box literal must sit in unsafe{} (V refuses storing
+			// possibly-stack references outside), but V heap-allocates an
+			// address-taken local only for &x outside unsafe - inside
+			// unsafe{} the pointee stays on the stack and the box outlives
+			// it. Bind the pointer in a hoisted statement first; V's
+			// address-taken analysis then moves the pointee to the heap and
+			// every later use of the local hits the same cell.
+			el := types.Unalias(x.Elem())
+			switch el.Underlying().(type) {
+			case *types.Struct, *types.Interface:
+				// V struct values are heap references already; interfaces
+				// are never boxed here
+			default:
+				if strings.HasPrefix(s, "&") {
+					tmp := t.tmp("pbx")
+					t.pre = append(t.pre, "mut "+tmp+" := "+s)
+					s = tmp
+				}
+			}
 			inner = name + "{p: " + s + "}"
 		}
 	case *types.Array:
