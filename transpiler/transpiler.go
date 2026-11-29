@@ -580,7 +580,11 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	}
 	switch u := obj.Type().Underlying().(type) {
 	case *types.Struct:
-		if t.heapTypes[obj] {
+		// hoisted local structs are heap-allocated: V refuses to store or
+		// pass fields of a stack struct through interfaces (V: "might be
+		// stored on stack"), and Go escapes such locals to the heap anyway
+		heap := t.heapTypes[obj] || t.fn != nil
+		if heap {
 			t.p("@[heap]")
 		}
 		t.p("%sstruct %s%s {", pub, name, tparams)
@@ -879,23 +883,61 @@ func embedPatterns(docs ...*ast.CommentGroup) []string {
 // pkgDir. Directory patterns walk recursively, skipping "_"- and "."
 // -prefixed names unless the pattern carried the all: prefix, matching
 // go:embed's rules for the subset go2v uses.
+// resolveEmbedPatterns reads the files matched by the patterns relative to
+// pkgDir. Directory patterns are walked with os.ReadDir recursion - kept
+// off filepath.WalkDir/Rel and os.Stat so the self-hosted transpiler needs
+// no V shims for them; the V-side tree is written by Result.DataFiles.
+// "_"- and "."-prefixed names are skipped unless the pattern carried the
+// all: prefix, matching go:embed's rules for the subset go2v uses. Glob
+// patterns still use filepath.Glob (self-hosting needs a V glob shim then).
 func resolveEmbedPatterns(pkgDir string, pats []string) (map[string]string, error) {
 	files := map[string]bool{}
+	keep := func(rel string, all bool) bool {
+		if all {
+			return true
+		}
+		for _, el := range strings.Split(rel, "/") {
+			if strings.HasPrefix(el, ".") || strings.HasPrefix(el, "_") {
+				return false
+			}
+		}
+		return true
+	}
+	// isDir probes by listing: a directory lists, a file (or missing path)
+	// does not.
+	isDir := func(rel string) bool {
+		_, err := os.ReadDir(filepath.Join(pkgDir, filepath.FromSlash(rel)))
+		return err == nil
+	}
+	var walk func(relDir string, all bool) error
+	walk = func(relDir string, all bool) error {
+		ents, err := os.ReadDir(filepath.Join(pkgDir, filepath.FromSlash(relDir)))
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			rel := e.Name()
+			if relDir != "" {
+				rel = relDir + "/" + e.Name()
+			}
+			if isDir(rel) {
+				if all || keep(rel, false) {
+					if err := walk(rel, all); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if keep(rel, all) {
+				files[rel] = true
+			}
+		}
+		return nil
+	}
 	for _, p := range pats {
 		all := strings.HasPrefix(p, "all:")
 		if all {
 			p = strings.TrimPrefix(p, "all:")
-		}
-		keep := func(rel string) bool {
-			if all {
-				return true
-			}
-			for _, el := range strings.Split(rel, "/") {
-				if strings.HasPrefix(el, ".") || strings.HasPrefix(el, "_") {
-					return false
-				}
-			}
-			return true
 		}
 		if strings.ContainsAny(p, "*?[") {
 			ms, err := filepath.Glob(filepath.Join(pkgDir, filepath.FromSlash(p)))
@@ -903,50 +945,32 @@ func resolveEmbedPatterns(pkgDir string, pats []string) (map[string]string, erro
 				return nil, err
 			}
 			for _, m := range ms {
-				if fi, err := os.Stat(m); err != nil || fi.IsDir() {
-					continue
-				}
 				rel, err := filepath.Rel(pkgDir, m)
 				if err != nil {
 					continue
 				}
 				rel = filepath.ToSlash(rel)
-				if keep(rel) {
+				if isDir(rel) {
+					continue
+				}
+				if keep(rel, all) {
 					files[rel] = true
 				}
 			}
 			continue
 		}
-		full := filepath.Join(pkgDir, filepath.FromSlash(p))
-		fi, err := os.Stat(full)
-		if err != nil {
-			return nil, fmt.Errorf("pattern %s: %v", p, err)
-		}
-		if !fi.IsDir() {
-			if keep(p) {
-				files[p] = true
+		if isDir(p) {
+			// a pattern naming a hidden root embeds nothing, like Go
+			if !keep(p, all) {
+				continue
+			}
+			if err := walk(p, all); err != nil {
+				return nil, err
 			}
 			continue
 		}
-		err = filepath.WalkDir(full, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() {
-				return nil
-			}
-			rel, err := filepath.Rel(pkgDir, path)
-			if err != nil {
-				return nil
-			}
-			rel = filepath.ToSlash(rel)
-			if keep(rel) {
-				files[rel] = true
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
+		if keep(p, all) {
+			files[p] = true
 		}
 	}
 	out := map[string]string{}
