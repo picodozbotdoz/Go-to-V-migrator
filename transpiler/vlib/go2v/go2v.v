@@ -573,6 +573,30 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 	if a.type_idx() == typeof[u32]().idx {
 		return fmt_uint_arg(u64(unbox2[Any, u32](a)), 'uint32', verb, plus, width, minus, zero)
 	}
+	if verb == `v` {
+		// generic JSON-shaped containers: []any and map[string]any
+		if a.type_idx() == typeof[[]Any]().idx {
+			xs := unbox2[Any, []Any](a)
+			mut parts := []string{cap: xs.len}
+			for x in xs {
+				parts << fmt_arg(x, verb, plus, prec, 0, false, false)
+			}
+			return fmt_pad('[' + parts.join(' ') + ']', width, minus, false)
+		}
+		if a.type_idx() == typeof[map[string]Any]().idx {
+			m := unbox2[Any, map[string]Any](a)
+			mut keys := m.keys()
+			keys.sort()
+			mut parts := []string{cap: keys.len}
+			for k in keys {
+				parts << k + ':' + fmt_arg(m[k] or { Any(Nil{}) }, verb, plus, prec, 0, false, false)
+			}
+			return fmt_pad('map[' + parts.join(' ') + ']', width, minus, false)
+		}
+		if a.type_idx() == typeof[[]string]().idx {
+			return fmt_pad('[' + unbox2[Any, []string](a).join(' ') + ']', width, minus, false)
+		}
+	}
 	return '%!' + verb.ascii_str() + '(?)'
 }
 
@@ -1912,4 +1936,14 @@ pub struct Empty {}
 
 pub fn (e Empty) str() string {
 	return '{}'
+}
+
+// fmt_any_fallback formats an Any whose dynamic type the static helper
+// does not enumerate (generic []any / map[string]any values).
+pub fn fmt_any_fallback(a Any, verb u8, plus bool) string {
+	s := fmt_arg(a, `v`, plus, -1, 0, false, false)
+	if s == '%!v(?)' {
+		return '?'
+	}
+	return s
 }

@@ -61,6 +61,7 @@ type pkgT struct {
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
 	swBreak        string
+	jsonTmp        int
 	swCont         string // flag set by an unlabeled continue inside a break wrapper
 	argOverride    []string
 	raw            ast.Expr
@@ -346,6 +347,7 @@ func (t *pkgT) emitAll() {
 		t.fileBody[f] = t.out.String()
 		t.fileImps[f] = imps
 	}
+	t.emitTaggedJSONTypes()
 	if pi := t.packageInit(); pi != "" {
 		t.hoisted = append(t.hoisted, pi)
 	}

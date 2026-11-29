@@ -380,6 +380,10 @@ func (t *pkgT) visiblePkgs() map[*types.Package]bool {
 			return
 		}
 		t.visible[p] = true
+		if pk := t.prog.pkgOf(p); pk == nil || pk.Mode != modeTranslate {
+			// a shim's Go imports never reach the V output
+			return
+		}
 		for _, q := range p.Imports() {
 			walk(q)
 		}

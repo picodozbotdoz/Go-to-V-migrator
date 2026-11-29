@@ -475,6 +475,9 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 				if stdMutCalls[pn.Imported().Path()+"."+sel.Sel.Name] && len(c.Args) > 0 {
 					markContent(c.Args[0])
 				}
+				if pn.Imported().Path() == jsonPkg && sel.Sel.Name == "Unmarshal" && len(c.Args) == 2 {
+					markContent(c.Args[1]) // decodes through the pointer
+				}
 			}
 		}
 	}
