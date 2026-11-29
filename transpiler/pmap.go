@@ -614,7 +614,17 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 		implementers, ptrs := t.implementerTypes(iface)
 		for i, nt := range implementers {
 			if ptrs[i] {
-				continue // pointer keys are identities: go2v.mkey is exact
+				// pointer holders carry their wrapper; key by the wrapped
+				// pointer's identity (go2v.mkey would see only the wrapper
+				// box, whose heap address differs per boxing). Pointers
+				// without a wrapper keep the legacy representation and stay
+				// on the identity fallback below.
+				if box := t.ptrBoxName(types.NewPointer(nt)); box != "" {
+					cond := "k.type_idx() == typeof[" + box + "]().idx"
+					key := "u64(unsafe { voidptr(go2v.unbox2[" + t.vType(tt) + ", " + box + "](k).p) }).str()"
+					cases = append(cases, "\tif "+cond+" {\n\t\treturn "+key+"\n\t}\n")
+				}
+				continue
 			}
 			switch nt.Underlying().(type) {
 			case *types.Struct:

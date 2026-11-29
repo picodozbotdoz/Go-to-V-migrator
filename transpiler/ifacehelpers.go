@@ -123,7 +123,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			continue // excluded by skipFuncs: absent from the V type too
 		}
 		sig := m.Type().(*types.Signature)
-		params, args, fok := t.forwardParams(sig, "b", m)
+		params, args, pre, fok := t.forwardParams(sig, "b", m)
 		if !fok {
 			continue // method signatures referencing unmapped types
 		}
@@ -156,7 +156,12 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if sig.Results().Len() > 0 {
 			ret = "return "
 		}
-		b.WriteString("fn " + recv + " " + t.objName(m) + "(" + params + ")" + t.resultString(sig) + " {\n\t" + ret + strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")\n}\n")
+		body := ""
+		for _, s := range pre {
+			body += s + "\n"
+		}
+		body += "\t" + ret + strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")\n"
+		b.WriteString("fn " + recv + " " + t.objName(m) + "(" + params + ")" + t.resultString(sig) + " {\n" + body + "}\n")
 	}
 	owner.hoisted = append(owner.hoisted, b.String())
 	return name
@@ -217,18 +222,21 @@ func (t *pkgT) pptrHelper(tt types.Type) string {
 
 // forwardParams renders the parameter list of sig (mirroring paramList's
 // copy/mut forms) and the matching argument list, renaming any parameter
-// that collides with recvName. ok is false when a parameter or result type
-// is not nameable in V (e.g. types of mapped-only packages), which callers
-// treat as "skip this method".
+// that collides with recvName. The returned prelude statements rebind
+// mutable reference parameters to fresh locals (see below). ok is false
+// when a parameter or result type is not nameable in V (e.g. types of
+// mapped-only packages), which callers treat as "skip this method".
 // forwardParams renders the parameter list of a forwarder for m. The
 // method is passed so a parameter the method's own V signature declares mut
 // to satisfy a shim interface is declared mut by the forwarder too.
-func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Func) (string, string, bool) {
-	var ps, as []string
+func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Func) (string, string, []string, bool) {
+	var ps, as, pre []string
+	taken := map[string]bool{}
+	arg := ""
 	for i := 0; i < sig.Params().Len(); i++ {
 		v := sig.Params().At(i)
 		if !t.typeNameable(v.Type()) {
-			return "", "", false
+			return "", "", nil, false
 		}
 		variadic := sig.Variadic() && i == sig.Params().Len()-1
 		ty := t.vType(v.Type())
@@ -242,12 +250,13 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 		if nm == "" || nm == recvName {
 			nm = fmt.Sprintf("p%d_", i)
 		}
+		mut := ""
 		switch {
 		case m != nil && t.shimIfaceMutParam(m, i):
 			// the method implements a shim interface whose V signature
 			// declares this parameter mut (io.Reader.Read); a forwarder
 			// must match it to keep satisfying the interface
-			nm = "mut " + nm
+			mut = "mut "
 		case t.copyParm[v]:
 			// the method reassigns a copy; forwarding by value preserves
 			// its V contract, so no mut anywhere
@@ -257,21 +266,38 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 			if p, pok := v.Type().(*types.Pointer); pok && !variadic {
 				ty = t.vType(p.Elem())
 			}
-			nm = "mut " + nm
+			mut = "mut "
 		}
-		if variadic {
-			as = append(as, "..."+nm)
+		if mut != "" && strings.HasPrefix(ty, "&") && !variadic {
+			// V 0.5.2 rejects a forwarder passing its own `mut x &T`
+			// parameter on as `mut x` (it compares the arg as &T against
+			// the callee's &&T), while the same call from a local
+			// variable compiles; rebinding to a fresh mutable local keeps
+			// the aliasing - the callee mutates the same pointee.
+			cp := nm + "cp"
+			for taken[cp] {
+				cp = "c" + cp
+			}
+			taken[cp] = true
+			pre = append(pre, "\tmut "+cp+" := "+nm)
+			arg = mut + cp
 		} else {
-			as = append(as, nm)
+			arg = mut + nm
 		}
-		ps = append(ps, nm+" "+ty)
+		taken[nm] = true
+		if variadic {
+			as = append(as, "..."+arg)
+		} else {
+			as = append(as, arg)
+		}
+		ps = append(ps, mut+nm+" "+ty)
 	}
 	for i := 0; i < sig.Results().Len(); i++ {
 		if !t.typeNameable(sig.Results().At(i).Type()) {
-			return "", "", false
+			return "", "", nil, false
 		}
 	}
-	return strings.Join(ps, ", "), strings.Join(as, ", "), true
+	return strings.Join(ps, ", "), strings.Join(as, ", "), pre, true
 }
 
 // typeNameable reports whether every named type inside tt can be rendered
@@ -603,7 +629,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	}
 	t.addHelper(key, "")
 	sig := m.Type().(*types.Signature)
-	params, args, ok := t.forwardParams(sig, fwdRecv, m)
+	params, args, pre, ok := t.forwardParams(sig, fwdRecv, m)
 	if !ok {
 		return // method signatures referencing unmapped types
 	}
@@ -633,7 +659,11 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	if sig.Results().Len() > 0 {
 		ret = "return "
 	}
-	body := "\t" + ret + call + "\n"
+	body := ""
+	for _, s := range pre {
+		body += s + "\n"
+	}
+	body += "\t" + ret + call + "\n"
 	pub := ""
 	if m.Exported() {
 		pub = "pub "
