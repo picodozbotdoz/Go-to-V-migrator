@@ -35,7 +35,7 @@ type Rect struct {
 }
 
 func (r Rect) Area() float64 { return r.W * r.H }
-func (r Rect) Kind() Kind     { return KindRect }
+func (r Rect) Kind() Kind    { return KindRect }
 
 type Circle struct {
 	R     float64
@@ -45,7 +45,7 @@ type Circle struct {
 func NewCircle(r float64) *Circle { return &Circle{R: r, scale: 1} }
 
 func (c *Circle) Area() float64 { return 3 * c.R * c.R * float64(c.scale) }
-func (c *Circle) Kind() Kind     { return KindCircle }
+func (c *Circle) Kind() Kind    { return KindCircle }
 
 // Scale doubles the circle's area factor.
 func (c *Circle) Scale() { c.scale *= 2 }

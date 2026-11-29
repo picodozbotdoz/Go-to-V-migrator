@@ -60,7 +60,8 @@ type pkgT struct {
 	heapTypes      map[types.Object]bool
 	boxDeclared    map[types.Object]bool
 	pre            []string
-	lvalue         bool                  // rendering an assignment target
+	lvalue         bool // rendering an assignment target
+	visible        map[*types.Package]bool
 	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
 }
 
@@ -88,6 +89,9 @@ type funcCtx struct {
 	errRename  map[types.Object]string // error object -> V name override (inside or-blocks)
 	deferStack string
 	parent     *funcCtx
+
+	defersBeforeReturn bool // named results + defer: run the stack before returning
+	inDeferReturn      bool
 }
 
 // Result is a translated package.
@@ -122,6 +126,13 @@ func TranspileDir(dir string) (*Result, error) {
 	if err := addShim("go2v"); err != nil {
 		return nil, err
 	}
+	ts := map[*Package]*pkgT{}
+	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeTranslate {
+			ts[pk] = newPkgT(prog, pk)
+			ts[pk].analyze()
+		}
+	}
 	for _, pk := range prog.Pkgs {
 		switch pk.Mode {
 		case modeShim:
@@ -129,7 +140,7 @@ func TranspileDir(dir string) (*Result, error) {
 				return nil, err
 			}
 		case modeTranslate:
-			t := newPkgT(prog, pk)
+			t := ts[pk]
 			r, err := t.run()
 			if err != nil {
 				return nil, err
@@ -181,7 +192,10 @@ func (t *pkgT) isMapped(path string) bool {
 	return pk == nil || pk.Mode == modeMapped
 }
 
-func (t *pkgT) run() (*Result, error) {
+// analyze names objects and infers mutability and error handling. All
+// packages are analyzed before any is emitted, so facts found in a later
+// package (an implementer's mutable receiver) reach earlier ones.
+func (t *pkgT) analyze() {
 	t.assignPackage()
 	for _, f := range t.files {
 		for _, d := range f.Decls {
@@ -192,6 +206,9 @@ func (t *pkgT) run() (*Result, error) {
 	}
 	t.analyzeMut()
 	t.analyzeErrors()
+}
+
+func (t *pkgT) run() (*Result, error) {
 	res := &Result{Files: map[string]string{}}
 	modName := t.vpkg.VMod
 	for _, f := range t.files {
@@ -309,6 +326,9 @@ func (t *pkgT) emitFile(f *ast.File) {
 		case *ast.GenDecl:
 			t.emitGenDecl(d, true)
 		case *ast.FuncDecl:
+			if d.Recv == nil && skipFuncs[t.pkg.Path()+"."+d.Name.Name] {
+				continue
+			}
 			if d.Recv == nil && d.Name.Name == "init" {
 				nm := t.tmpInit()
 				inits = append(inits, nm)
@@ -396,7 +416,7 @@ func pubIf(name string) string {
 func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	obj := t.info.Defs[ts.Name].(*types.TypeName)
 	name := t.objName(obj)
-	pub := pubIf(ts.Name.Name)
+	pub := "pub " // all types are pub: generic go2v helpers must be able to name them
 	if t.fn != nil {
 		pub = ""
 	}
@@ -405,7 +425,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		var ps []string
 		for _, f := range ts.TypeParams.List {
 			for _, n := range f.Names {
-				ps = append(ps, pascal(n.Name))
+				ps = append(ps, tpName(t.info.Defs[n].Type().(*types.TypeParam)))
 			}
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
@@ -462,6 +482,35 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	t.p("")
 	// error implementers need code()
 	named, _ := obj.Type().(*types.Named)
+	if _, isFn := obj.Type().Underlying().(*types.Signature); isFn && named != nil && named.NumMethods() > 0 {
+		// V function types cannot implement interfaces; box them.
+		box := name + "IBox"
+		t.p("%sstruct %s {", pub, box)
+		t.p("pub:")
+		t.p("\tv %s", name)
+		t.p("}")
+		t.p("")
+		for i := 0; i < named.NumMethods(); i++ {
+			m := named.Method(i)
+			msig := m.Type().(*types.Signature)
+			var args []string
+			for j := 0; j < msig.Params().Len(); j++ {
+				a := safeIdent(snake(msig.Params().At(j).Name()))
+				if a == "" || a == "x_" || msig.Params().At(j).Name() == "_" {
+					a = fmt.Sprintf("a%d", j)
+				}
+				args = append(args, a)
+			}
+			var ps []string
+			for j := 0; j < msig.Params().Len(); j++ {
+				ps = append(ps, args[j]+" "+t.vType(msig.Params().At(j).Type()))
+			}
+			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
+			t.p("\treturn b.v.%s(%s)", t.objName(m), strings.Join(args, ", "))
+			t.p("}")
+			t.p("")
+		}
+	}
 	if named != nil && t.implementsError(named) && t.needsErrBox(named) {
 		// V cannot store non-struct types in IError; box them.
 		box := name + "ErrBox"
@@ -547,6 +596,9 @@ func derefType(tt types.Type) types.Type {
 
 // fieldDefault gives a default for field types V cannot zero-initialise.
 func (t *pkgT) fieldDefault(tt types.Type) string {
+	if pm, ok := isPMap(tt); ok {
+		return t.pmapNew(pm)
+	}
 	switch u := tt.Underlying().(type) {
 	case *types.Pointer:
 		return "unsafe { nil }"
@@ -702,7 +754,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		if named, ok := derefType(rt).(*types.Named); ok && named.TypeParams().Len() > 0 {
 			var ps []string
 			for i := 0; i < named.TypeParams().Len(); i++ {
-				ps = append(ps, pascal(named.TypeParams().At(i).Obj().Name()))
+				ps = append(ps, tpName(named.TypeParams().At(i)))
 			}
 			base = t.objName(named.Obj()) + "[" + strings.Join(ps, ", ") + "]"
 		}
@@ -729,7 +781,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	if sig.TypeParams().Len() > 0 {
 		var ps []string
 		for i := 0; i < sig.TypeParams().Len(); i++ {
-			ps = append(ps, pascal(sig.TypeParams().At(i).Obj().Name()))
+			ps = append(ps, tpName(sig.TypeParams().At(i)))
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
@@ -742,6 +794,20 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	}
 	if name == "main" && sig.Recv() == nil {
 		pub = ""
+	}
+	if sig.Recv() != nil {
+		if fname, ok := t.pmapMethodFunc(obj); ok {
+			// V cannot attach methods to a PMap alias; emit a free function
+			r := strings.TrimSuffix(strings.TrimPrefix(recv, "("), ") ")
+			r = strings.TrimPrefix(r, "mut ")
+			if params != "" {
+				params = r + ", " + params
+			} else {
+				params = r
+			}
+			recv = ""
+			name = fname
+		}
 	}
 	t.p("%sfn %s%s%s(%s)%s {", pub, recv, name, tparams, params, ret)
 	t.ind++
@@ -758,6 +824,11 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			if r.Name() == "_" {
 				continue
 			}
+			if t.boxed[r] {
+				t.p("%s", t.defineLine(r, t.zeroValue(r.Type())))
+				t.errVar[r] = isErrorType(r.Type())
+				continue
+			}
 			if isErrorType(r.Type()) {
 				t.p("mut %s := IError(none)", t.objName(r))
 				t.errVar[r] = true
@@ -770,6 +841,9 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.stmtList(d.Body.List)
 	if len(ctx.named) > 0 && !terminates(d.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
+	} else if sig.Results().Len() > 0 && endsInfiniteFor(d.Body.List) {
+		// e.g. a final `for {}`: Go knows it never falls through, V does not
+		t.p("panic('go2v: unreachable')")
 	}
 	t.ind--
 	t.p("}")
@@ -916,4 +990,20 @@ func (t *pkgT) toError(v string, from types.Type) string {
 		return "IError(" + box + "{v: " + v + "})"
 	}
 	return "IError(" + v + ")"
+}
+
+func endsInfiniteFor(list []ast.Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	last := list[len(list)-1]
+	for {
+		l, ok := last.(*ast.LabeledStmt)
+		if !ok {
+			break
+		}
+		last = l.Stmt
+	}
+	f, ok := last.(*ast.ForStmt)
+	return ok && f.Cond == nil
 }

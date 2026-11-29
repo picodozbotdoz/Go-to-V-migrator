@@ -37,6 +37,11 @@ func (t *pkgT) vType(tt types.Type) string {
 				}
 				return v
 			}
+			if pk := t.prog.pkgOf(obj.Pkg()); pk == nil || pk.Mode == modeMapped {
+				if _, isSig := x.Underlying().(*types.Signature); isSig {
+					return t.vType(x.Underlying()) // e.g. iter.Seq[T]
+				}
+			}
 			mod := t.modRef(obj.Pkg())
 			return mod + "." + t.objName(obj) + t.typeArgs(x)
 		}
@@ -48,13 +53,16 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Array:
 		return fmt.Sprintf("[%d]%s", x.Len(), t.elemType(x.Elem()))
 	case *types.Map:
+		if pm, ok := isPMap(x); ok {
+			return t.pmapType(pm)
+		}
 		return "map[" + t.vType(x.Key()) + "]" + t.elemType(x.Elem())
 	case *types.Chan:
 		return "chan " + t.elemType(x.Elem())
 	case *types.Signature:
 		return t.sigString(x, true)
 	case *types.TypeParam:
-		return pascal(x.Obj().Name())
+		return tpName(x)
 	case *types.Interface:
 		if x.Empty() {
 			t.imports["go2v"] = true
@@ -207,6 +215,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Pointer:
 		return "&" + t.vType(u.Elem()) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
+		if pm, ok := isPMap(tt); ok {
+			return t.pmapNew(pm)
+		}
 		return t.vType(tt) + "{}"
 	case *types.Array:
 		return t.vType(tt) + "{}"
@@ -335,4 +346,10 @@ func (t *pkgT) typeArgs(x *types.Named) string {
 		as = append(as, t.vType(x.TypeArgs().At(i)))
 	}
 	return "[" + strings.Join(as, ", ") + "]"
+}
+
+// tpName names a type parameter: V requires single capital letters.
+func tpName(tp *types.TypeParam) string {
+	const letters = "TUWXYZABCDEFGHIJKLMNOPQRS"
+	return string(letters[tp.Index()%len(letters)])
 }

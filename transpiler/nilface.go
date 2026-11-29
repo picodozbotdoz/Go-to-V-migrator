@@ -97,14 +97,15 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 	it := iface.Underlying().(*types.Interface)
 	seen := map[string]bool{}
 	var out []string
+	vis := t.visiblePkgs()
 	for _, pk := range t.prog.Pkgs {
-		if pk.Mode != modeTranslate {
+		if pk.Mode != modeTranslate || !vis[pk.Types] {
 			continue
 		}
 		sc := pk.Types.Scope()
 		for _, n := range sc.Names() {
 			tn, ok := sc.Lookup(n).(*types.TypeName)
-			if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) {
+			if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) || (!tn.Exported() && pk.Types != t.pkg) {
 				continue
 			}
 			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
