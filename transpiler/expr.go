@@ -429,6 +429,9 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 	lt := t.typeOf(x.X)
 	rt := t.typeOf(x.Y)
 	if x.Op == token.EQL || x.Op == token.NEQ {
+		if s, ok := t.errCompare(x, lt, rt); ok {
+			return s
+		}
 		if s, ok := t.ifaceCompare(x, lt, rt); ok {
 			return s
 		}
