@@ -103,6 +103,8 @@ var stdFuncs = map[string]string{
 	"os.Getpid":                            "go2v.getpid()",
 	"os.Rename":                            "go2v.os_rename($0, $1)",
 	"os.UserHomeDir":                       "go2v.user_home_dir()",
+	"maps.Keys":                            "$0.keys()", // iter.Seq lowered to an array
+	"maps.Values":                          "$0.values()",
 	"os.Exit":                              "exit($0)",
 	"os.Getenv":                            "os.getenv($0)",
 	"os.ReadFile":                          "os.read_bytes($0)",

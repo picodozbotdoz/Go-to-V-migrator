@@ -247,3 +247,16 @@ pub fn is_sorted[E](s []E) bool {
 	}
 	return true
 }
+
+// sorted is slices.Sorted over an iterator that go2v lowers to an array
+// (maps.Keys / maps.Values).
+pub fn sorted[E](s []E) []E {
+	mut c := s.clone()
+	sort_(mut c)
+	return c
+}
+
+// collect is slices.Collect over a lowered iterator.
+pub fn collect[E](s []E) []E {
+	return s.clone()
+}

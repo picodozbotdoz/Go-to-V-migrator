@@ -1280,6 +1280,8 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			t.derefdVal[rv] = true
 		case isPtr:
 			recv = fmt.Sprintf("(%s &%s) ", rname, base)
+		case t.mutRecvMethods[obj] && isMapType(rt):
+			recv = fmt.Sprintf("(mut %s %s) ", rname, base)
 		case t.copyParm[rv]:
 			cp := t.copyName(rname)
 			recv = fmt.Sprintf("(%s %s) ", cp, base)
@@ -1761,4 +1763,9 @@ func isStringMethod(f *types.Func) bool {
 // a marker method that only translated String methods provide.
 func stringerOnly(u *types.Interface) bool {
 	return u.NumMethods() == 1 && isStringMethod(u.Method(0))
+}
+
+func isMapType(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Map)
+	return ok
 }

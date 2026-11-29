@@ -59,6 +59,7 @@ var translateStd = map[string]bool{
 	"bufio":                 true,
 	"encoding/base64":       true,
 	"hash/fnv":              true,
+	"net/url":               true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -307,7 +308,11 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		// std internals may use features the default Go version disallows
 		conf.Error = func(error) {}
 	}
-	tp, err := conf.Check(bp.ImportPath, p.Fset, pk.Files, pk.Info)
+	// NewChecker + Files rather than conf.Check: the package must survive
+	// a (tolerated) type error even in the self-hosted build, whose
+	// result-or-error calls drop partial results
+	tp := types.NewPackage(bp.ImportPath, bp.Name)
+	err := types.NewChecker(&conf, p.Fset, tp, pk.Info).Files(pk.Files)
 	if err != nil && pk.Mode == modeTranslate {
 		return nil, err
 	}

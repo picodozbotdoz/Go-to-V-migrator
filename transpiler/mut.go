@@ -184,6 +184,13 @@ func (t *pkgT) analyzeMut() {
 						t.mutRecvMethods[pi.fn] = true
 						changed = true
 					}
+				} else if _, isMap := obj.Type().Underlying().(*types.Map); isMap {
+					// a value-receiver method writing its map must reach the
+					// caller's map (a V copy may not): make the receiver mut
+					if !t.mutRecvMethods[pi.fn] {
+						t.mutRecvMethods[pi.fn] = true
+						changed = true
+					}
 				} else if !t.copyParm[obj] {
 					t.copyParm[obj] = true
 				}
