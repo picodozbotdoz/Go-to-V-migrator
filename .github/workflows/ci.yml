@@ -3,6 +3,10 @@ on:
   push:
     branches: [main]
   pull_request:
+env:
+  # Pin V so golden output can't drift when a new V release lands.
+  # Override by changing this value; local dev baseline is V 0.5.2.
+  V_VERSION: "0.5.2"
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -11,10 +15,24 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.24"
-      - name: Install V
+      - name: Install V (${{ env.V_VERSION }})
         run: |
-          curl -sSL -o /tmp/v.zip https://github.com/vlang/v/releases/latest/download/v_linux.zip
+          curl -sSL -f -o /tmp/v.zip "https://github.com/vlang/v/releases/download/${V_VERSION}/v_linux.zip"
           unzip -q /tmp/v.zip -d $HOME
           echo "V=$HOME/v/v" >> $GITHUB_ENV
+      - name: V works
+        run: '"$V" version'
+      - name: Build go2v
+        run: go build -o go2v ./cmd/go2v
       - run: go vet ./...
-      - run: go test ./...
+      # -v + SKIP gate: golden tests must RUN here, never silently skip
+      # (golden_test.go skips when $V is missing, which plain `go test` hides).
+      - name: Test (unit + golden)
+        run: |
+          set -o pipefail
+          go test -v ./... | tee /tmp/gotest.log
+          if grep -q -- '--- SKIP' /tmp/gotest.log; then
+            echo '::error::A test was skipped in CI (golden tests must run):'
+            grep -- '--- SKIP' /tmp/gotest.log
+            exit 1
+          fi
