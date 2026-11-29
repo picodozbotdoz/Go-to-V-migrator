@@ -611,7 +611,23 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		}
 	}
 	l := t.operand(x.X, rt, x.Op)
+	npre := len(t.pre)
 	r := t.operand(x.Y, lt, x.Op)
+	if (x.Op == token.LAND || x.Op == token.LOR) && len(t.pre) > npre {
+		// the right operand's pre-statements must only run when Go would
+		// evaluate it (short-circuit)
+		ypre := append([]string(nil), t.pre[npre:]...)
+		t.pre = t.pre[:npre]
+		sc := t.tmp("sc")
+		cond := sc
+		if x.Op == token.LOR {
+			cond = "!" + sc
+		}
+		t.pre = append(t.pre, "mut "+sc+" := "+l, "if "+cond+" {")
+		t.pre = append(t.pre, ypre...)
+		t.pre = append(t.pre, sc+" = "+r, "}")
+		return sc
+	}
 	// V rejects mixed && / || without parens; parenthesise lower-precedence children
 	if b, ok := x.X.(*ast.BinaryExpr); ok && b.Op.Precedence() != x.Op.Precedence() && t.info.Types[b].Value == nil {
 		l = "(" + l + ")"

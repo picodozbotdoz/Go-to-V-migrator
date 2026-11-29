@@ -945,7 +945,11 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 		if len(s.Results) > 0 {
 			var lhs []ast.Expr
 			for _, r := range ctx.named {
-				id := ast.NewIdent(r.Name())
+				nm := r.Name()
+				if nm == "_" {
+					nm = "ret_" // blank result: a non-blank ident so the store isn't dropped (renamed via Uses)
+				}
+				id := ast.NewIdent(nm)
 				t.info.Uses[id] = r
 				t.info.Types[id] = types.TypeAndValue{Type: r.Type()}
 				lhs = append(lhs, id)
