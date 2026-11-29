@@ -57,6 +57,8 @@ var translateStd = map[string]bool{
 	"container/ring":        true,
 	"encoding/hex":          true,
 	"bufio":                 true,
+	"encoding/base64":       true,
+	"hash/fnv":              true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -78,7 +80,11 @@ var skipFuncs = map[string]bool{
 	"go/parser.ParseDir":       true,
 	"bufio.Writer.WriteString": true, // nil compare on the io.StringWriter shim interface (see nilface)
 	"bufio.Writer.WriteRune":   true, // calls WriteString
-	"encoding/hex.Dump":        true, // bytes.Buffer lacks the Close a WriteCloser needs
+	// fnv's 128-bit variants: New128 returns a pointer to a stack fixed
+	// array, which V cannot heap-allocate (dangles after return)
+	"hash/fnv.New128":   true,
+	"hash/fnv.New128a":  true,
+	"encoding/hex.Dump": true, // bytes.Buffer lacks the Close a WriteCloser needs
 	// fmt.Formatter / fmt.Scanner and math/rand support in math/big.
 	"math/big.Float.Format":          true,
 	"math/big.Float.Scan":            true,
