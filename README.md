@@ -92,6 +92,19 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
   would panic (`hi > cap`) the helper extends silently.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
+- `fmt.Errorf`'s `%w` builds the wrap chain only on the static path; dynamic (non-constant)
+  format strings render `%w` leaf-only like `%v`, and a nil `%w` operand is tolerated.
+  `errors.Unwrap` supports the single `Unwrap() error` form — multi-`%w` wrappers and
+  `Unwrap() []error` types return nil from `errors.Unwrap`, like Go. `errors.As` targets
+  are restricted to variables, fields and index expressions; named-interface and boxed
+  non-struct targets warn and skip, leaving the target untouched like a Go miss.
+- `errors.New` values with equal messages stay distinct under `==` (allocation identity
+  in `go_errors`; pinned by the errs8/errs2 goldens) — message-based identity is fixed.
+- Go's nil-vs-empty slice/map distinction is unrepresentable in V: `== nil` lowers to a
+  length test, except operands provably non-nil (composites, make, conversions) which fold
+  to Go's exact constants; cases the mapping cannot express are excluded (misc_nilslice).
+- `atomic.Value` does not replicate Go's `Store(nil)` or post-first-Store type-change
+  panics: a program bug in Go is silently accepted in V.
 - `recover` returns nil (a warning is printed). Backward `goto` lowers to a labeled-loop
   wrapper under static safety checks (no jumps into the region, single label, region ends
   in a return); other shapes warn and keep V's `goto`, which may miscompile — forward
