@@ -156,8 +156,8 @@ func (t *pkgT) fmtFinish(x string, strish bool, f fmtFlags) string {
 		x = "go2v_trunc(" + x + ", " + n + ")"
 	}
 	if f.width != "" {
-		t.addHelper("pad", "fn go2v_pad(s string, w int, left bool) string {\n\tn := s.runes().len\n\tif n >= w {\n\t\treturn s\n\t}\n\tif left {\n\t\treturn s + ' '.repeat(w - n)\n\t}\n\treturn ' '.repeat(w - n) + s\n}\n")
-		x = fmt.Sprintf("go2v_pad(%s, %s, %v)", x, f.width, f.minus)
+		t.addHelper("pad", "fn go2v_pad(s string, w int, left bool, zero bool) string {\n\tn := s.runes().len\n\tif n >= w {\n\t\treturn s\n\t}\n\tch := if zero { '0' } else { ' ' }\n\tif left {\n\t\treturn s + ch.repeat(w - n)\n\t}\n\treturn ch.repeat(w - n) + s\n}\n")
+		x = fmt.Sprintf("go2v_pad(%s, %s, %v, %v)", x, f.width, f.minus, f.zero)
 	}
 	return x
 }
@@ -364,7 +364,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				}
 				return "'${" + vx + ":" + f.spec() + "d}'"
 			}
-			// 'v'
+			// 'v' (the + flag never signs %v, even for integers)
 			if vt == "rune" || vt == "u8" {
 				return t.fmtFinish("int("+x+").str()", false, f)
 			}
@@ -460,7 +460,18 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
 					}
 				} else {
-					p = t.fmtOf("s."+t.objName(fld), fld.Type(), verb, plus, f)
+					// Go's + flag adds field names, never signs: propagate it
+					// only into (pointers to) struct fields
+					fp := false
+					fu := fld.Type().Underlying()
+					if _, ok := fu.(*types.Struct); ok {
+						fp = plus
+					} else if pt, ok := fu.(*types.Pointer); ok {
+						if _, ok := pt.Elem().Underlying().(*types.Struct); ok {
+							fp = plus
+						}
+					}
+					p = t.fmtOf("s."+t.objName(fld), fld.Type(), verb, fp, f)
 				}
 				if plus {
 					p = vQuote(fld.Name()+":") + " + " + p
@@ -514,7 +525,12 @@ func (f fmtFlags) specWithoutPrec() string {
 }
 
 func (t *pkgT) fmtHelperName(tt types.Type, verb rune, plus bool, f fmtFlags) string {
+	// V forbids uppercase letters in function names, so uppercase verbs get
+	// a decimal code suffix to stay unique against their lowercase twin.
 	suffix := string(verb)
+	if verb >= 'A' && verb <= 'Z' {
+		suffix = string(verb-'A'+'a') + strconv.Itoa(int(verb))
+	}
 	if plus {
 		suffix += "p"
 	}
@@ -561,6 +577,29 @@ func anyNamedOk(named *types.Named) bool {
 	switch named.Underlying().(type) {
 	case *types.Struct:
 		return true
+	}
+	return false
+}
+
+// mentionsArray reports whether tt is or contains a fixed array type: V's
+// parser cannot pass slice-of-array types as generic arguments
+// (unbox2[Any, []][2]string] reads as two index expressions).
+func mentionsArray(tt types.Type) bool {
+	switch x := tt.(type) {
+	case *types.Array:
+		return true
+	case *types.Slice:
+		return mentionsArray(x.Elem())
+	case *types.Map:
+		return mentionsArray(x.Key()) || mentionsArray(x.Elem())
+	case *types.Pointer:
+		return mentionsArray(x.Elem())
+	case *types.Struct:
+		for i := 0; i < x.NumFields(); i++ {
+			if mentionsArray(x.Field(i).Type()) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -634,7 +673,7 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 		if _, pm := isPMap(tt); pm {
 			continue
 		}
-		if mentionsAnon(tt) || anyArmUnsafe(tt) {
+		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) {
 			continue
 		}
 		if !types.AssignableTo(tt, iface) || !t.visibleType(tt) {
@@ -1049,7 +1088,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		if types.IsInterface(tt) && !isErrorType(tt) {
 			return t.fmtFinish(t.dynTypeName(x, tt), false, f)
 		}
-		return t.fmtFinish(vQuote(goTypeString(tt, t.pkg)), false, f)
+		return t.fmtFinish(vQuote(goTypeName(tt)), false, f)
 	case 'p':
 		if types.IsInterface(tt) {
 			t.imports["go2v"] = true
@@ -1066,7 +1105,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, 'v', false, f)
 	}
 	t.warn(a, "unsupported verb %%%c", p.verb)
-	return t.fmtOf(x, tt, 'v', false, f)
+	// keep the original verb: Go renders unknown verbs as %!verb(type=…)
+	// markers, recursing into composites element by element
+	return t.fmtOf(x, tt, p.verb, false, f)
 }
 
 func goTypeString(tt types.Type, pkg *types.Package) string {
@@ -1123,6 +1164,10 @@ func (t *pkgT) ensureQuoteHelper() {
 			`+"`\\n`"+` { b << '\\n'.bytes() }
 			`+"`\\t`"+` { b << '\\t'.bytes() }
 			`+"`\\r`"+` { b << '\\r'.bytes() }
+			`+"`\\a`"+` { b << '\\a'.bytes() }
+			`+"`\\b`"+` { b << '\\b'.bytes() }
+			`+"`\\v`"+` { b << '\\v'.bytes() }
+			`+"`\\f`"+` { b << '\\f'.bytes() }
 			else {
 				if r < 32 || r == 127 {
 					b << '\\x'.bytes()
@@ -1239,15 +1284,85 @@ func (t *pkgT) dynSprintf(c *ast.CallExpr, fmtArg ast.Expr, args []ast.Expr) str
 	anyT := types.Universe.Lookup("any").Type()
 	var vs []string
 	for _, a := range args {
-		at := t.typeOf(a)
-		if at != nil && !types.IsInterface(at) && (t.hasMethod(at, "String") || t.hasMethod(at, "Error")) {
-			vs = append(vs, "go2v.Any("+t.fmtOf(t.expr(a), at, 'v', false, fmtFlags{})+")")
-			continue
-		}
-		vs = append(vs, t.valueExpr(a, anyT, false))
+		vs = append(vs, t.dynArgExpr(a, anyT))
 	}
 	if len(vs) == 0 {
 		return "go2v.sprintf(" + f + ", []go2v.Any{})"
 	}
 	return "go2v.sprintf(" + f + ", [" + strings.Join(vs, ", ") + "])"
+}
+
+// dynArgExpr renders one argument of a run-time format call. Basic values
+// pass through go2v.Any (fmt_arg knows them); composites, Stringer/error
+// values and non-empty interfaces are wrapped in a generated DynFormatter so
+// go2v.sprintf resolves every verb exactly like the static helpers do.
+func (t *pkgT) dynArgExpr(a ast.Expr, anyT types.Type) string {
+	at := t.typeOf(a)
+	if at == nil {
+		return t.valueExpr(a, anyT, false)
+	}
+	if isErrorType(at) {
+		return t.dynWrapper(at, t.expr(a))
+	}
+	if types.IsInterface(at) {
+		if isEmptyIface(at) {
+			return t.valueExpr(a, anyT, false) // resolved by fmt_arg at run time
+		}
+		return t.dynWrapper(at, t.expr(a))
+	}
+	if b, ok := at.Underlying().(*types.Basic); ok && !t.hasMethod(at, "String") && !t.hasMethod(at, "Error") {
+		_ = b
+		return t.valueExpr(a, anyT, false)
+	}
+	switch at.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Struct, *types.Pointer:
+		return t.dynWrapper(at, t.expr(a))
+	}
+	if t.hasMethod(at, "String") || t.hasMethod(at, "Error") {
+		return t.dynWrapper(at, t.expr(a))
+	}
+	return t.valueExpr(a, anyT, false)
+}
+
+// dynWrapper generates (once per type) a wrapper struct implementing
+// go2v.DynFormatter plus a verb-dispatcher that reuses the static per-type
+// helpers, and returns the boxed wrapper expression.
+func (t *pkgT) dynWrapper(ct types.Type, val string) string {
+	t.imports["go2v"] = true
+	id := mangle(t.vType(ct))
+	w := "Go2vDynFmt_" + id
+	d := "go2v_dyn_" + id
+	tn := "?"
+	if !isErrorType(ct) {
+		tn = goTypeName(ct)
+	}
+	// leaf-string types (error / Stringer / Errorer) render to a single
+	// string, so precision truncates the whole result like Go; composites
+	// would need per-element truncation and ignore prec here.
+	body := "return " + d + "(x.v, verb, plus)"
+	if isErrorType(ct) || t.hasMethod(ct, "String") || t.hasMethod(ct, "Error") {
+		body = "mut s := " + d + "(x.v, verb, plus)\n\tif prec >= 0 {\n\t\ts = go2v.dyn_trunc(s, prec)\n\t}\n\treturn s"
+	}
+	t.addHelper(w+"_wrap", "struct "+w+" {\n\tv "+t.vType(ct)+"\n}\n\nfn (x "+w+") go2v_dyn_fmt(verb u8, plus bool, prec int) string {\n\t"+body+"\n}\n\nfn (x "+w+") go2v_dyn_type() string {\n\treturn '"+tn+"'\n}\n")
+	if _, done := t.helpers[d]; !done {
+		t.addHelper(d, "")
+		var b strings.Builder
+		b.WriteString("fn " + d + "(v " + t.vType(ct) + ", verb u8, plus bool) string {\n\tmatch verb {\n")
+		verbs := []rune{'v', 's', 'q', 'd', 'c', 'o', 'b', 'x', 'X', 't', 'f', 'e', 'g', 'U'}
+		for _, vr := range verbs {
+			body := t.fmtOf("v", ct, vr, false, fmtFlags{})
+			if vr == 'v' {
+				bodyPlus := t.fmtOf("v", ct, 'v', true, fmtFlags{})
+				if bodyPlus != body {
+					b.WriteString("\t\t`v` {\n\t\t\tif plus {\n\t\t\t\treturn " + bodyPlus + "\n\t\t\t}\n\t\t\treturn " + body + "\n\t\t}\n")
+					continue
+				}
+			}
+			b.WriteString("\t\t`" + string(vr) + "` { return " + body + " }\n")
+		}
+		b.WriteString("\t\telse { return " + t.fmtOf("v", ct, 'v', false, fmtFlags{}) + " }\n")
+		b.WriteString("\t}\n}\n")
+		t.helpers[d] = b.String()
+	}
+	return "go2v.Any(" + w + "{v: " + val + "})"
 }
