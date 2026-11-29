@@ -30,6 +30,11 @@ export V
 cd "$(dirname "$0")/.."
 TMPBASE="$PWD/scripts/.tmp"
 mkdir -p "$TMPBASE"
+# Keep every temp write on the worktree's root disk, off the shared tmpfs:
+# this also directs the child `go test` (golden_test.go's os.MkdirTemp V
+# caches honor TMPDIR) away from /tmp, which 10 concurrent agents overflow.
+export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"
+mkdir -p "$TMPDIR"
 
 race=0
 light=0
