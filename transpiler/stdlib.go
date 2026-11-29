@@ -100,6 +100,7 @@ var stdFuncs = map[string]string{
 	"os.WriteFile":                         "os.write_file($0, $1.bytestr())",
 	"os.MkdirAll":                          "os.mkdir_all($0)",
 	"os.Mkdir":                             "os.mkdir($0)",
+	"os.Chdir":                             "os.chdir($0)",
 	"os.Remove":                            "os.rm($0)",
 	"os.Stat":                              "os.stat($0)",
 	"os.TempDir":                           "os.temp_dir()",

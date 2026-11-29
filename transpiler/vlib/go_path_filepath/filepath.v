@@ -129,7 +129,51 @@ pub fn to_slash(path string) string {
 // escapes, [^...] negation). Malformed classes never match, which only
 // matters for patterns go2v never generates.
 pub fn match_(pattern string, name string) !bool {
+	if !pattern_form_well(pattern) {
+		return error('syntax error in pattern')
+	}
 	return match_seg(pattern, name)
+}
+
+// seg_form_well reports whether one pattern segment's [classes all close
+// (Go models an unclosed class as ErrBadPattern).
+fn seg_form_well(seg string) bool {
+	mut i := 0
+	for i < seg.len {
+		c := seg[i]
+		if c == `\\` {
+			i += 2
+			continue
+		}
+		if c == `[` {
+			mut j := i + 1
+			if j < seg.len && seg[j] == `^` {
+				j++
+			}
+			if j < seg.len && seg[j] == `]` {
+				j++
+			}
+			for j < seg.len && seg[j] != `]` {
+				j++
+			}
+			if j >= seg.len {
+				return false
+			}
+			i = j + 1
+			continue
+		}
+		i++
+	}
+	return true
+}
+
+fn pattern_form_well(pattern string) bool {
+	for seg in pattern.split('/') {
+		if !seg_form_well(seg) {
+			return false
+		}
+	}
+	return true
 }
 
 fn match_seg(pattern string, name string) bool {
@@ -232,17 +276,33 @@ fn has_meta(p string) bool {
 	return false
 }
 
-// glob is filepath.Glob: absolute-ized patterns, per-segment matching over
-// sorted directory listings, sorted results.
+// glob is filepath.Glob: relative patterns resolve against the working
+// directory and their results stay cwd-relative (like Go); per-segment
+// matching runs over sorted directory listings and results are sorted.
+// Malformed patterns ([ without a closing ]) fail with Go's ErrBadPattern
+// message.
 pub fn glob(pattern string) ![]string {
 	mut pat := pattern
+	mut strip := ''
 	if !pat.starts_with('/') {
-		pat = os.join_path(os.getwd(), pat)
+		wd := os.getwd()
+		pat = os.join_path(wd, pat)
+		strip = wd + '/'
+	}
+	if !pattern_form_well(pat) {
+		return error('syntax error in pattern')
 	}
 	segs := pat.split('/')
 	mut out := []string{}
 	glob_from('/', segs[1..], mut out)
 	out.sort()
+	if strip != '' {
+		for i, p in out {
+			if p.starts_with(strip) {
+				out[i] = p[strip.len..]
+			}
+		}
+	}
 	return out
 }
 
