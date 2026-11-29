@@ -79,6 +79,7 @@ type pkgT struct {
 	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
 	slicedArrays   map[string]bool       // Go fixed arrays sliced in this package (lowered to V slices)
 	shimMutParm    map[types.Object]bool // params forced mut by a shim interface declaration
+	derefdVal      map[types.Object]bool // receivers emitted as V mut values (not pointers)
 }
 
 func (t *pkgT) markDerefd(o types.Object) {
@@ -1245,10 +1246,21 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			}
 			base = t.objName(named.Obj()) + "[" + strings.Join(ps, ", ") + "]"
 		}
+		primRecv := false
+		if named0, ok := derefType(rt).(*types.Named); ok {
+			_, isBasic := named0.Underlying().(*types.Basic)
+			primRecv = isBasic && named0.Obj().Pkg() != nil && t.isTranslated(named0.Obj().Pkg().Path())
+		}
 		switch {
-		case isPtr && t.mutRecvMethods[obj]:
+		case isPtr && t.mutRecvMethods[obj] && !primRecv:
 			recv = fmt.Sprintf("(mut %s %s) ", rname, base)
 			t.markDerefd(rv)
+			// V mut value: the receiver variable IS the value, so Go's *s
+			// is a plain read and must not be wrapped in unsafe
+			if t.derefdVal == nil {
+				t.derefdVal = map[types.Object]bool{}
+			}
+			t.derefdVal[rv] = true
 		case isPtr:
 			recv = fmt.Sprintf("(%s &%s) ", rname, base)
 		case t.copyParm[rv]:

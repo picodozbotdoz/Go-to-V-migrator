@@ -389,7 +389,17 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				_, ptrIdent := ast.Unparen(s.Rhs[0]).(*ast.Ident)
 				ptrIdent = ptrIdent && t.isPtrExpr(s.Rhs[0])
 				if (star || ptrIdent) && (t.mut[obj] || t.boxed[obj]) && !strings.HasPrefix(val, "unsafe {") {
-					val = "unsafe { " + val + " }" // mutable copy of a pointee
+					skipWrap := false
+					if se, ok := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); ok {
+						if id, ok2 := ast.Unparen(se.X).(*ast.Ident); ok2 {
+							if u := t.info.Uses[id]; u != nil && t.derefdVal[u] {
+								skipWrap = true // V mut value receiver: *s is a plain read
+							}
+						}
+					}
+					if !skipWrap {
+						val = "unsafe { " + val + " }" // mutable copy of a pointee
+					}
 				}
 				t.p("%s", t.defineLine(obj, val))
 				return
@@ -475,6 +485,35 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			op := strings.TrimSuffix(s.Tok.String(), "=")
 			t.globalStore(s.Lhs[0], t.expr(s.Lhs[0])+" "+op+" ("+t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)+")")
 			return
+		}
+		// compound assigns on named primitive aliases (type Sum32 = u32)
+		// compile to broken C in V 0.5.2; desugar to a plain assignment
+		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+			if _, named := t.typeOf(s.Lhs[0]).(*types.Named); named {
+				if _, basic := t.typeOf(s.Lhs[0]).Underlying().(*types.Basic); basic {
+					op := strings.TrimSuffix(s.Tok.String(), "=")
+					l := t.expr(s.Lhs[0])
+					r := t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)
+					t.p("%s = %s %s %s", l, l, op, r)
+					return
+				}
+			}
+		}
+		// Go compound-assigns through a pointer-to-array (Go auto-derefs,
+		// e.g. fnv's s[1] ^= c): V has no `^=` and reads through the
+		// pointer need unsafe, so desugar to a plain assignment.
+		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+			if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
+				if p, ok2 := t.typeOf(ix.X).(*types.Pointer); ok2 {
+					if _, isArr := p.Elem().Underlying().(*types.Array); isArr {
+						l := t.expr(ix.X) + "[" + t.expr(ix.Index) + "]"
+						op := strings.TrimSuffix(s.Tok.String(), "=")
+						r := t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)
+						t.p("%s = unsafe { %s } %s %s", l, l, op, r)
+						return
+					}
+				}
+			}
 		}
 		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
 	}

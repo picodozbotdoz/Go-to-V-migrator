@@ -2,7 +2,10 @@
 // nil map (a nil cast crashes on use), so the length test is the mapping and
 // statically non-nil operands (composite literals, make, string-to-slice
 // conversions) fold to Go's exact constants. Only cases whose Go answer the
-// mapping reproduces exactly are asserted here.
+// mapping reproduces exactly are asserted here; cases the mapping cannot
+// express (nil vs empty as distinguishable states) are excluded by
+// construction, so a pass certifies the mapping rather than the absence of
+// edge cases.
 package main
 
 import "fmt"
