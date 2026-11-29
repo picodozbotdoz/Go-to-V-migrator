@@ -51,11 +51,22 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 				if isUntyped(tt) {
 					tt = types.Default(tt)
 				}
+				if !isErrorType(target) {
+					return t.vType(target) + "(" + t.constLit(tv.Value, tt) + ")"
+				}
 			}
 			return t.constLit(tv.Value, tt)
 		}
 	}
 	s := t.expr(e)
+	if st := t.typeOf(e); st != nil && types.IsInterface(target) && !isErrorType(target) {
+		if types.IsInterface(st) {
+			return t.ifaceConv(s, st, target)
+		}
+		if vt := t.vType(target); !strings.HasPrefix(s, vt+"(") {
+			return vt + "(" + s + ")"
+		}
+	}
 	if isErrorType(target) {
 		if st := t.typeOf(e); st != nil && !types.IsInterface(st) {
 			if _, ok := t.errBoxOf(st); ok {
@@ -89,6 +100,10 @@ func (t *pkgT) nilFor(target types.Type) string {
 		return t.vType(target) + "{}"
 	case *types.Pointer:
 		return "unsafe { nil }"
+	case *types.Interface:
+		if z := t.nilIfaceValue(target); z != "" {
+			return z
+		}
 	}
 	return "unsafe { nil }"
 }
@@ -134,12 +149,19 @@ func (t *pkgT) expr(e ast.Expr) string {
 			return t.constLit(tv.Value, tv.Type)
 		}
 		xt := t.typeOf(x.X)
+		lv := t.lvalue
+		t.lvalue = false
 		idx := t.expr(x.Index)
 		if xt != nil {
 			if mt, ok := xt.Underlying().(*types.Map); ok {
 				idx = t.valueExpr(x.Index, mt.Key(), false)
+				if z := t.nilIfaceValue(mt.Elem()); z != "" && !lv {
+					// a missing key yields Go's nil, not V's zero interface
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
+				}
 			}
 		}
+		t.lvalue = lv
 		return t.expr(x.X) + "[" + idx + "]"
 	case *ast.IndexListExpr:
 		return t.expr(x.X)
@@ -376,6 +398,12 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	case *types.Slice, *types.Map:
 		return s + ".len " + op + " 0"
 	case *types.Interface:
+		if n := t.nilIface(tt); n != "" {
+			if eq {
+				return s + " is " + n
+			}
+			return s + " !is " + n
+		}
 		t.warn(e, "nil comparison of interface value approximated")
 		return "voidptr(&" + s + ") " + op + " unsafe { nil }"
 	}
@@ -464,6 +492,9 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 		if i == 0 && t.shimMutCall(c) {
 			s = "mut " + s
 		} else if pv != nil && t.mutParam[pv] {
+			if vt := t.vType(pt) + "("; types.IsInterface(pt) && strings.HasPrefix(s, vt) && strings.HasSuffix(s, ")") {
+				s = s[len(vt) : len(s)-1] // V cannot pass a conversion as mut
+			}
 			if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
 				s = t.expr(u.X)
 			}

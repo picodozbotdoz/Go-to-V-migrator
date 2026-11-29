@@ -1,0 +1,135 @@
+package transpiler
+
+import (
+	"go/types"
+	"strings"
+)
+
+// Nil interface values.
+//
+// V interface values cannot be nil, so every translated interface type I
+// gets a sentinel struct Go2vNil<I> implementing I's methods (they panic like
+// a nil dereference in Go). A nil I is I(Go2vNil<I>{}); `x == nil` becomes
+// `x is Go2vNil<I>`. The empty interface maps to go2v.Any with go2v.Nil.
+// Conversions between interface types go through a helper that maps one
+// sentinel to the other, so nil-ness survives `var n Named = shape`.
+
+// nilIface returns the V sentinel type for interface type tt, or "" when tt
+// has no sentinel (error, interfaces of non-translated packages).
+func (t *pkgT) nilIface(tt types.Type) string {
+	if isErrorType(tt) {
+		return ""
+	}
+	tt = types.Unalias(tt)
+	iface, ok := tt.Underlying().(*types.Interface)
+	if !ok {
+		return ""
+	}
+	if iface.Empty() {
+		t.imports["go2v"] = true
+		return "go2v.Nil"
+	}
+	switch x := tt.(type) {
+	case *types.Named:
+		pk := t.prog.pkgOf(x.Obj().Pkg())
+		if pk == nil || pk.Mode != modeTranslate {
+			return ""
+		}
+		name := "Go2vNil" + t.objName(x.Obj())
+		if x.Obj().Pkg() != t.pkg {
+			return t.modRef(x.Obj().Pkg()) + "." + name
+		}
+		return name
+	case *types.Interface:
+		return "Go2vNil" + t.anonType(x)
+	}
+	return ""
+}
+
+// nilIfaceValue renders a nil value of interface type tt.
+func (t *pkgT) nilIfaceValue(tt types.Type) string {
+	if n := t.nilIface(tt); n != "" {
+		return t.vType(tt) + "(" + n + "{})"
+	}
+	return ""
+}
+
+// emitNilStruct declares the sentinel for interface `name` with method set u.
+func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
+	nm := "Go2vNil" + name
+	t.p("%sstruct %s {}", pub, nm)
+	t.p("")
+	for i := 0; i < u.NumMethods(); i++ {
+		m := u.Method(i)
+		recv := "_ " + nm
+		if t.ifaceMethodMut(m) {
+			recv = "mut _ " + nm
+		}
+		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), t.sigString(m.Type().(*types.Signature), false))
+		t.p("\tpanic('runtime error: invalid memory address or nil pointer dereference')")
+		t.p("}")
+		t.p("")
+	}
+}
+
+// ifaceConv converts V expression v of interface type from to interface
+// type to, preserving nil.
+func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
+	fromNil := t.nilIface(from)
+	if fromNil == "" || types.Identical(from, to) {
+		return v
+	}
+	toV := t.vType(to)
+	toNil := t.nilIface(to)
+	if toNil == "" {
+		return toV + "(" + v + ")"
+	}
+	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
+	fn := "go2v_" + strings.ToLower(key)
+	t.addHelper(key, "fn "+fn+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
+	return fn + "(" + v + ")"
+}
+
+// implementerNames lists the V match names of all translated named types
+// implementing interface iface. V cannot match an interface value against
+// another interface type, so such cases enumerate concrete types instead.
+func (t *pkgT) implementerNames(iface types.Type) []string {
+	it := iface.Underlying().(*types.Interface)
+	seen := map[string]bool{}
+	var out []string
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeTranslate {
+			continue
+		}
+		sc := pk.Types.Scope()
+		for _, n := range sc.Names() {
+			tn, ok := sc.Lookup(n).(*types.TypeName)
+			if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) {
+				continue
+			}
+			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
+				continue
+			}
+			if !types.Implements(tn.Type(), it) && !types.Implements(types.NewPointer(tn.Type()), it) {
+				continue
+			}
+			name := t.matchTypeName(tn.Type())
+			if !seen[name] {
+				seen[name] = true
+				out = append(out, name)
+			}
+		}
+	}
+	if len(out) == 0 {
+		if n := t.nilIface(iface); n != "" {
+			out = append(out, n) // never matches: nil values are normalised
+		}
+	}
+	return out
+}
+
+// isIfaceCase reports whether a type-switch/assertion target needs
+// implementer expansion.
+func (t *pkgT) isIfaceCase(target, subject types.Type) bool {
+	return types.IsInterface(target) && !isErrorType(target) && subject != nil && types.IsInterface(subject)
+}

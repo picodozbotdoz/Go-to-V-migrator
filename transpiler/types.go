@@ -57,8 +57,8 @@ func (t *pkgT) vType(tt types.Type) string {
 		return pascal(x.Obj().Name())
 	case *types.Interface:
 		if x.Empty() {
-			t.warn(nil, "empty interface used as a type; mapped to voidptr")
-			return "voidptr"
+			t.imports["go2v"] = true
+			return "go2v.Any"
 		}
 		return t.anonType(x)
 	case *types.Struct:
@@ -128,6 +128,8 @@ func (t *pkgT) anonType(tt types.Type) string {
 			t.p("\t%s%s", t.objName(m), t.sigString(m.Type().(*types.Signature), false))
 		}
 		t.p("}")
+		t.p("")
+		t.emitNilStruct("", name, u)
 	}
 	t.hoisted = append(t.hoisted, t.out.String())
 	t.out, t.ind = saved, savedInd
@@ -215,6 +217,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Chan:
 		return t.vType(tt) + "{}"
 	case *types.Interface:
+		if z := t.nilIfaceValue(tt); z != "" {
+			return z
+		}
 		t.warn(nil, "zero value of interface type %s is not representable in V", tt)
 		return t.vType(tt) + "(unsafe { nil })"
 	}

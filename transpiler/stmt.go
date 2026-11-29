@@ -152,7 +152,16 @@ func (t *pkgT) lhsName(e ast.Expr, define bool) string {
 		}
 		return t.expr(e)
 	}
-	return t.expr(e)
+	return t.lvalueExpr(e)
+}
+
+// lvalueExpr renders an assignment target.
+func (t *pkgT) lvalueExpr(e ast.Expr) string {
+	saved := t.lvalue
+	t.lvalue = true
+	s := t.expr(e)
+	t.lvalue = saved
+	return s
 }
 
 func (t *pkgT) emitAssign(s *ast.AssignStmt) {
@@ -272,18 +281,18 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 		if strings.HasPrefix(val, "unsafe { ") && strings.HasSuffix(val, " }") {
 			val = val[len("unsafe { ") : len(val)-2]
 		}
-		t.p("unsafe { *%s = %s }", t.expr(st.X), val)
+		t.p("unsafe { *%s = %s }", t.lvalueExpr(st.X), val)
 		return
 	}
 	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
 		switch ast.Unparen(l).(type) {
 		case *ast.IndexExpr, *ast.SelectorExpr:
 			// V cannot prove the pointer escapes to the heap
-			t.p("unsafe { %s = %s }", t.expr(l), val)
+			t.p("unsafe { %s = %s }", t.lvalueExpr(l), val)
 			return
 		}
 	}
-	t.p("%s = %s", t.expr(l), val)
+	t.p("%s = %s", t.lvalueExpr(l), val)
 }
 
 func (t *pkgT) typeOf(e ast.Expr) types.Type {
@@ -1168,11 +1177,19 @@ func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
 		var names []string
 		for _, e := range cc.List {
 			if id, ok := e.(*ast.Ident); ok && id.Name == "nil" {
-				t.warn(e, "case nil in type switch not supported")
+				if n := t.nilIface(t.typeOf(x)); n != "" {
+					names = append(names, n)
+				} else {
+					t.warn(e, "case nil in type switch not supported")
+				}
 				continue
 			}
 			if box, ok := t.errBoxOf(t.typeOf(e)); ok && isErrorType(t.typeOf(x)) {
 				names = append(names, box)
+				continue
+			}
+			if ct := t.typeOf(e); t.isIfaceCase(ct, t.typeOf(x)) {
+				names = append(names, t.implementerNames(ct)...)
 				continue
 			}
 			names = append(names, t.matchTypeName(t.typeOf(e)))
@@ -1187,6 +1204,9 @@ func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
 				val := subj
 				if _, ok := t.errBoxOf(obj.Type()); ok && len(cc.List) == 1 && isErrorType(t.typeOf(x)) {
 					val += ".v"
+				}
+				if len(cc.List) == 1 && t.isIfaceCase(obj.Type(), t.typeOf(x)) {
+					val = t.vType(obj.Type()) + "(" + val + ")"
 				}
 				t.p("%s", t.defineLine(obj, val))
 			}

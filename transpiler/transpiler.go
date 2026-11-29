@@ -60,6 +60,7 @@ type pkgT struct {
 	heapTypes      map[types.Object]bool
 	boxDeclared    map[types.Object]bool
 	pre            []string
+	lvalue         bool                  // rendering an assignment target
 	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
 }
 
@@ -245,7 +246,13 @@ func (t *pkgT) helperImports() []string {
 	for _, k := range t.helperNm {
 		joined += t.helpers[k]
 	}
-	for _, m := range []string{"strings", "strconv", "math", "os"} {
+	cands := []string{"strings", "strconv", "math", "os", "go2v"}
+	for _, pk := range t.prog.Pkgs {
+		if pk.VMod != "main" && pk != t.vpkg {
+			cands = append(cands, pk.VMod)
+		}
+	}
+	for _, m := range cands {
 		if strings.Contains(joined, m+".") {
 			all = append(all, m)
 		}
@@ -445,6 +452,10 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		}
 		t.ind--
 		t.p("}")
+		if !u.Empty() {
+			t.p("")
+			t.emitNilStruct(pub, name, u)
+		}
 	default:
 		t.p("%stype %s = %s", pub, name, t.vType(u))
 	}
@@ -544,6 +555,7 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 			return "none"
 		}
 		_ = u
+		return t.nilIfaceValue(tt)
 	case *types.Signature:
 		return "unsafe { nil }"
 	}
