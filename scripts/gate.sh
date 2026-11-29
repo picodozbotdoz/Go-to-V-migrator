@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
 # Pre-merge integration gate.
 #
-# Usage: scripts/gate.sh [--race]
+# Usage: scripts/gate.sh [--light] [--race]
 #
 #   1. go vet ./...
-#   2. go test -count=1 ./...      (forced, sequential run 1)
-#   3. go test -count=1 ./...      (forced, sequential run 2)
+#   2. go test -count=1 ./...      (forced run 1; the only run in --light)
+#   3. default: go test -count=1 ./...      (forced run 2)
 #   4. --race only: go test -count=1 -race ./...
+#
+# When to use which:
+#   default (2 runs)  — CERT-WORTHY waves: changes to shared runtime
+#                       (transpiler/vlib/**) or transpiler code; certification
+#                       lineage for PR/bisect work is recorded from these.
+#   --light (1 run)   — ordinary waves that touch neither (docs, goldens that
+#                       don't change lowering, scripts, tooling).
+#   --race            — flake/race triage on top of either mode (~2-3x slower).
 #
 # Prints a PASS/FAIL summary per run and, for failures, attributes each
 # failing golden program to its stage (transpile|v|output|go) plus a
@@ -24,10 +32,12 @@ TMPBASE="$PWD/scripts/.tmp"
 mkdir -p "$TMPBASE"
 
 race=0
+light=0
 for a in "$@"; do
   case "$a" in
     --race) race=1 ;;
-    -h|--help) grep '^#' "$0" | sed -n '2,14p' | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --light) light=1 ;;
+    -h|--help) grep '^#' "$0" | sed -n '2,22p' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "gate.sh: unknown arg $a" >&2; exit 2 ;;
   esac
 done
@@ -73,9 +83,15 @@ run_test() {
 }
 
 run_test "run 1: go test -count=1 -v" -count=1 -v
-run_test "run 2: go test -count=1 -v" -count=1 -v
+if [ $light -eq 0 ]; then
+  run_test "run 2: go test -count=1 -v" -count=1 -v
+fi
 if [ $race -eq 1 ]; then
-  run_test "run 3: go test -count=1 -race -v" -count=1 -race -v
+  if [ $light -eq 1 ]; then
+    run_test "run 2: go test -count=1 -race -v" -count=1 -race -v
+  else
+    run_test "run 3: go test -count=1 -race -v" -count=1 -race -v
+  fi
 fi
 
 # attribute <log>: one line per failing test. Stage keywords in golden_test.go
