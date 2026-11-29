@@ -507,18 +507,26 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 }
 
 func (t *pkgT) emitCommaOkRecv(s *ast.AssignStmt, r *ast.UnaryExpr, define bool) {
+	// Go's `a, b := <-ch` may redeclare only part of the pair; each side gets
+	// `:=` only when it is genuinely new, `=` otherwise.
+	vDefine := define && t.isNewDef(s.Lhs[0])
+	okDefine := define && t.isNewDef(s.Lhs[1])
 	op := "="
-	if define {
+	if vDefine {
 		op = ":="
 	}
-	okName := t.lhsName(s.Lhs[1], define)
-	vName := t.lhsName(s.Lhs[0], define)
+	okOp := "="
+	if okDefine {
+		okOp = ":="
+	}
+	okName := t.lhsName(s.Lhs[1], okDefine)
+	vName := t.lhsName(s.Lhs[0], vDefine)
 	ct := t.typeOf(r.X).Underlying().(*types.Chan)
 	tmpOk := t.tmp("ok")
 	t.p("mut %s := true", tmpOk)
 	t.p("%s %s <-%s or { %s = false; %s }", vName, op, t.expr(r.X), tmpOk, t.zeroValue(ct.Elem()))
 	if okName != "_" {
-		t.p("%s %s %s", okName, op, tmpOk)
+		t.p("%s %s %s", okName, okOp, tmpOk)
 	}
 }
 
