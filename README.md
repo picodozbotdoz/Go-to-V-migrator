@@ -64,7 +64,7 @@ dedicated golden yet; calling an API a shim does not provide fails at V compile 
 | defer | function-scoped, args evaluated at defer time, defers in loops | V `defer {}` or a per-function defer stack |
 | fmt | Println/Printf/Sprintf/Errorf with `%v %+v %d %s %q %x %f %t %c %T`, widths, precision | string expressions that reproduce Go's exact output (float `%v` rules, `[a b]`, `map[k:v]` with sorted keys, `{f1 f2}`, Stringer/Error methods) |
 | stdlib | strings, strconv, sort, math, unicode, os basics, strings.Builder | V builtins / modules, small generated helpers |
-| any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers |
+| any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types, interface `==` | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers; `==` compares dynamic type, then value for basics and comparable structs, identity otherwise |
 | generics | generic functions and types (used heavily by the translated `go/types`) | V generic `fn [T]` / `struct [T]` |
 | packages | multi-package programs, Go std packages translated from source (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/constant`, `go/types`, `math/big`, `math/bits`; exercised by the `goparse`, `goscan`, `typecheck`, `constval` goldens) | one V module per package (see above) |
 | type switches | concrete, pointer, interface and `nil` cases | if-chains on V type indexes (`x.type_idx() == typeof[T]().idx`) with generated extraction helpers |
@@ -80,10 +80,15 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 - Partial results returned together with a non-nil error are dropped (V results carry either).
 - `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover
   generic functions and types as far as go/types needs them.
-- Inside an interface, V cannot tell `T` from `*T`; type switches and `%T` assume `*T` for structs
-  with pointer-receiver methods, and a `case T` next to a `case *T` is dropped.
-- Interface `==` compares dynamic type, then value for basic types and identity otherwise
-  (Go compares struct values field by field).
+- Inside an interface V reports the value type index for `T` and `*T` alike, so the two forms
+  cannot be told apart at run time: when a type switch lists both `case T` and `case *T`, the
+  pointer case wins and `T` values follow it (byte-identical as long as only pointers of such
+  structs enter the switch), and `%T` assumes `*T` for structs with pointer-receiver methods.
+- Interface `==` compares dynamic type, then value for basic types and Go-comparable structs
+  (field by field, pointer fields by identity). Because `T` and `*T` share a type index, both
+  forms of a comparable struct compare field-wise: a `*T` holder compares its pointee instead
+  of by address. Other dynamic values (pointer-only implementers, structs with slice/map/func
+  or interface fields) compare by identity.
 - `fmt` verbs on `any` values whose dynamic type is only known at run time are limited.
 - Goroutines/channels/select have a first-pass mapping (`spawn`, `chan`) but are untested (milestone 3).
 

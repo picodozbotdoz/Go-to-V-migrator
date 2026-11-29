@@ -129,12 +129,23 @@ func isPtrToIface(tt types.Type) bool {
 	return ok && types.IsInterface(p.Elem())
 }
 
-// pmapSpecial returns the name of a non-generic copy of go2v.PMap for maps
-// whose key or value is a pointer to an interface: V generics mistake
-// &Iface type arguments for Iface. It returns "" for other maps.
+// pmapSpecial returns the name of a non-generic copy of go2v.PMap when the
+// generic form cannot produce Go semantics:
+//   - keys or values that are pointers to an interface: V generics mistake
+//     &Iface type arguments for Iface;
+//   - interface keys whose struct / named-basic implementers must be keyed
+//     by field values, like Go compares interface keys (generic mkey only
+//     sees the interface type at compile time and falls back to identity).
+//
+// It returns "" for other maps.
 func (t *pkgT) pmapSpecial(m *types.Map) string {
+	mkeyCall := "go2v.mkey"
 	if !isPtrToIface(m.Key()) && !isPtrToIface(m.Elem()) {
-		return ""
+		h := t.ifaceKeyHelper(m.Key())
+		if h == "" {
+			return ""
+		}
+		mkeyCall = h
 	}
 	kt, vt := t.vType(m.Key()), t.elemType(m.Elem())
 	name := "Go2vPMap" + mangleUpper(mangle(kt+"_"+vt))
@@ -153,7 +164,7 @@ func (t *pkgT) pmapSpecial(m *types.Map) string {
 	code = strings.ReplaceAll(code, "PMap[K, V]", name)
 	code = strings.ReplaceAll(code, "pub ", "")
 	code = strings.ReplaceAll(code, "mut:", "pub mut:")
-	code = strings.ReplaceAll(code, "mkey(", "go2v.mkey(")
+	code = strings.ReplaceAll(code, "mkey(", mkeyCall+"(")
 	r := strings.NewReplacer(" K\n", " "+kt+"\n", " K)", " "+kt+")", "k K", "k "+kt, "]K\n", "]"+kt+"\n",
 		" V\n", " "+vt+"\n", " V {", " "+vt+" {", "zero V", "zero "+vt, "v V", "v "+vt, "(V, bool)", "("+vt+", bool)",
 		"]V\n", "]"+vt+"\n", "]V {", "]"+vt+" {", "]V{", "]"+vt+"{")
@@ -231,4 +242,73 @@ func (t *pkgT) pmapNil(m *types.Map) string {
 		return "&" + n + "(unsafe { nil })"
 	}
 	return "go2v.nil_pmap" + t.pmapArgs(m) + "()"
+}
+
+// ifaceKeyHelper returns the name of a generated mkey stand-in for an
+// interface map-key type whose value-receiver struct or named-basic
+// implementers must be keyed by content: Go compares interface keys by
+// dynamic type and value, but go2v.mkey only sees the interface type at
+// compile time and would key every struct value by its (per-boxing) heap
+// identity. The generated helper dispatches on the concrete value and falls
+// back to identity for pointers and unknown types. It returns "" when
+// identity keying already matches Go (no content-keyable implementers).
+func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
+	tt = types.Unalias(tt)
+	if tt == nil || isErrorType(tt) {
+		return ""
+	}
+	iface, ok := tt.Underlying().(*types.Interface)
+	if !ok || iface.Empty() {
+		return ""
+	}
+	implementers, ptrs := t.implementerTypes(iface)
+	var cases []string
+	for i, nt := range implementers {
+		if ptrs[i] {
+			continue // pointer keys are identities: go2v.mkey is exact
+		}
+		prefix := mangleUpper(t.vType(nt))
+		switch u := nt.Underlying().(type) {
+		case *types.Struct:
+			var parts []string
+			ok := true
+			for j := 0; j < u.NumFields(); j++ {
+				f := u.Field(j)
+				if !f.Exported() && f.Pkg() != nil && f.Pkg() != t.pkg {
+					ok = false // V cannot read another package's unexported fields
+					break
+				}
+				parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
+			}
+			if !ok {
+				continue
+			}
+			expr := "'" + prefix + "\\x1e'"
+			if len(parts) > 0 {
+				expr += " + " + strings.Join(parts, "+")
+			}
+			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn "+expr+"\n\t}\n")
+		case *types.Basic:
+			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn '"+prefix+"\\x1e${k}'\n\t}\n")
+		}
+	}
+	if len(cases) == 0 {
+		return ""
+	}
+	name := "go2v_mkey_" + mangle(t.vType(tt))
+	if _, done := t.helpers[name]; done {
+		return name
+	}
+	t.imports["go2v"] = true
+	t.addHelper(name, "")
+	var b strings.Builder
+	if sentinel := t.nilIface(tt); sentinel != "" {
+		b.WriteString("\tif k is " + sentinel + " {\n\t\treturn 'nil'\n\t}\n")
+	}
+	for _, c := range cases {
+		b.WriteString(c)
+	}
+	b.WriteString("\treturn go2v.mkey(k)\n")
+	t.helpers[name] = "fn " + name + "(k " + t.vType(tt) + ") string {\n" + b.String() + "}\n"
+	return name
 }
