@@ -25,15 +25,22 @@ SELF=${1:-}
 case "$SELF" in ""|--only) echo "usage: $0 SELFHOST_BIN [--only name...]" >&2; exit 2 ;; esac
 [ -x "$SELF" ] || { echo "not executable: $SELF" >&2; exit 2; }
 shift
-if [ "${1-}" = "--only" ]; then shift; fi
+only=0
+if [ "${1-}" = "--only" ]; then
+  only=1
+  shift
+fi
 names=("$@")
-if [ ${#names[@]} -eq 0 ]; then
-  echo "no programs given (--only needs at least one name)" >&2
+if [ $only -eq 1 ] && [ ${#names[@]} -eq 0 ]; then
+  echo "--only needs at least one program name" >&2
   exit 2
 fi
-for i in "${!names[@]}"; do
-  [ -n "${names[i]}" ] || unset "names[i]"
-done
+if [ ${#names[@]} -eq 0 ]; then
+  names=()
+  for d in testdata/golden/*; do
+    [ -d "$d" ] && names+=("$(basename "$d")")
+  done
+fi
 
 # Reference binary: fresh from source, so both sides track the same tip.
 REF="$TMPBASE/go2v-ref"
