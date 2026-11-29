@@ -1705,22 +1705,56 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 // ---- select ----
 
 func (t *pkgT) emitSelect(s *ast.SelectStmt) {
-	t.p("select {")
-	t.ind++
+	// V 0.5.2 crashes compiling a select whose send arms appear before a
+	// receive arm. Go polls ready arms in random order, so reordering arms
+	// (receive first, then send, then default) preserves Go semantics.
+	var recv, send, deft []*ast.CommClause
 	for _, c := range s.Body.List {
 		cc := c.(*ast.CommClause)
+		switch cc.Comm.(type) {
+		case nil:
+			deft = append(deft, cc)
+		case *ast.SendStmt:
+			send = append(send, cc)
+		default:
+			recv = append(recv, cc)
+		}
+	}
+	var prologue []string
+	type selArm struct {
+		cc   *ast.CommClause
+		head string
+	}
+	var arms []selArm
+	for _, cc := range append(append(recv, send...), deft...) {
+		var head string
 		switch comm := cc.Comm.(type) {
 		case nil:
-			t.p("else {")
+			head = "else {"
 		case *ast.SendStmt:
-			t.p("%s <- %s {", t.expr(comm.Chan), t.sendValue(comm.Value))
+			// hoist non-identifier send values; Go evaluates every select
+			// operand up front, so doing it before the select matches Go
+			pre, val := t.selectSendValue(comm.Value)
+			if pre != "" {
+				prologue = append(prologue, pre)
+			}
+			head = t.expr(comm.Chan) + " <- " + val + " {"
 		case *ast.ExprStmt:
-			t.p("_ := %s {", t.expr(comm.X))
+			head = "_ := " + t.expr(comm.X) + " {"
 		case *ast.AssignStmt:
 			lhs := t.lhsName(comm.Lhs[0], comm.Tok == token.DEFINE)
-			t.p("%s %s %s {", lhs, comm.Tok, t.expr(comm.Rhs[0]))
+			head = lhs + " " + comm.Tok.String() + " " + t.expr(comm.Rhs[0]) + " {"
 		}
-		t.block(cc.Body)
+		arms = append(arms, selArm{cc, head})
+	}
+	for _, p := range prologue {
+		t.p("%s", p)
+	}
+	t.p("select {")
+	t.ind++
+	for _, a := range arms {
+		t.p("%s", a.head)
+		t.block(a.cc.Body)
 		t.p("}")
 	}
 	t.ind--
