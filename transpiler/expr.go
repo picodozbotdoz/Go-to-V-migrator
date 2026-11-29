@@ -292,6 +292,10 @@ func (t *pkgT) ident(x *ast.Ident) string {
 		}
 		if o.Pkg() != nil && o.Pkg() != t.pkg && o.Parent() == o.Pkg().Scope() {
 			mod := t.modRef(o.Pkg())
+			if t.prog.globalFns[obj] {
+				// exported __global of another module: read via its accessor
+				return mod + ".go2v_g_" + t.objName(obj) + "()"
+			}
 			return mod + "." + t.objName(obj)
 		}
 	}
@@ -318,6 +322,10 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				t.warn(x, "unmapped stdlib symbol %s", key)
 			}
 			mod := t.modRef(pn.Imported())
+			if t.prog.globalFns[obj] {
+				// exported __global of another module: read via its accessor
+				return mod + ".go2v_g_" + t.objName(obj) + "()"
+			}
 			return mod + "." + t.objName(obj)
 		}
 	}
@@ -1257,6 +1265,9 @@ func (t *pkgT) addressable(e ast.Expr) bool {
 		}
 		return t.addressable(ast.Unparen(x.X)) || t.isPtrExpr(x.X)
 	case *ast.IndexExpr:
+		if _, isMap := t.typeOf(ast.Unparen(x.X)).Underlying().(*types.Map); isMap {
+			return false // Go: a map index is never addressable; go2v reads maps through PMap.get, a call result
+		}
 		return t.addressable(ast.Unparen(x.X)) || t.isPtrExpr(x.X)
 	case *ast.StarExpr:
 		return true
