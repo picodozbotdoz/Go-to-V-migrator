@@ -1,6 +1,7 @@
 // Runtime support shared by all go2v-generated modules.
 module go2v
 
+import math
 import strings
 
 // Any is Go's empty interface (`any` / `interface{}`).
@@ -390,9 +391,19 @@ pub fn new_val[T](v T) &T {
 	}
 }
 
+// ---- dynamic format strings ----
+
+// DynFormatter is implemented by structs that the translator generates for
+// composite (slice/map/struct) and Stringer/error values passed through the
+// run-time format path. It lets fmt_arg render any verb exactly like the
+// static per-type helpers do.
+pub interface DynFormatter {
+	go2v_dyn_fmt(verb u8, plus bool, prec int) string
+	go2v_dyn_type() string
+}
+
 // sprintf is a run-time fmt.Sprintf for format strings that are not known
-// at translation time. It handles basic dynamic types; other values print
-// as their V string form when possible.
+// at translation time.
 pub fn sprintf(format string, args []Any) string {
 	mut b := []u8{}
 	mut ai := 0
@@ -452,16 +463,8 @@ pub fn sprintf(format string, args []Any) string {
 			b << '(MISSING)'.bytes()
 			continue
 		}
-		mut s := fmt_arg(args[ai], verb, plus, prec)
+		s := fmt_arg(args[ai], verb, plus, prec, width, minus, zero)
 		ai++
-		if s.len < width {
-			pad := if zero && !minus { '0' } else { ' ' }
-			if minus {
-				s = s + ' '.repeat(width - s.len)
-			} else {
-				s = pad.repeat(width - s.len) + s
-			}
-		}
 		b << s.bytes()
 	}
 	if ai < args.len {
@@ -470,102 +473,554 @@ pub fn sprintf(format string, args []Any) string {
 			if j > ai {
 				b << ', '.bytes()
 			}
-			b << fmt_arg(args[j], `v`, false, -1).bytes()
+			b << (fmt_arg_type(args[j]) + '=' + fmt_arg(args[j], `v`, false, -1, 0, false, false)).bytes()
 		}
 		b << `)`
 	}
 	return b.bytestr()
 }
 
-fn fmt_int(v i64, verb u8, plus bool) string {
-	return match verb {
-		`x` {
-			'${v:x}'
-		}
-		`X` {
-			'${v:X}'
-		}
-		`o` {
-			'${v:o}'
-		}
-		`b` {
-			'${v:b}'
-		}
-		`c` {
-			rune(v).str()
-		}
-		`q` {
-			"'" + rune(v).str() + "'"
-		}
-		`U` {
-			'U+' + '${v:04X}'
-		}
-		else {
-			if plus && v >= 0 {
-				'+' + v.str()
-			} else {
-				v.str()
-			}
-		}
-	}
-}
-
-fn fmt_arg(a Any, verb u8, plus bool, prec int) string {
+// fmt_arg renders one Any operand like Go's fmt for the given verb. Width
+// and flags are applied here so bad-verb markers can pad inside the
+// %!verb(...) parentheses exactly like Go.
+fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
 	if a.type_idx() == typeof[Nil]().idx {
-		return '<nil>'
-	}
-	if a.type_idx() == typeof[string]().idx {
-		mut s := unbox2[Any, string](a)
-		if prec >= 0 && prec < s.len {
-			s = s[..prec]
+		if verb == `v` || verb == `T` {
+			return fmt_pad('<nil>', width, minus, false)
 		}
-		if verb == `q` {
-			return '"' + s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') + '"'
-		}
-		if verb == `x` {
-			return s.bytes().hex()
-		}
-		return s
+		return fmt_pad('%!' + verb.ascii_str() + '(<nil>)', width, minus, false)
 	}
-	if a.type_idx() == typeof[int]().idx {
-		return fmt_int(i64(unbox2[Any, int](a)), verb, plus)
+	if verb == `T` {
+		return fmt_pad(fmt_arg_type(a), width, minus, false)
 	}
-	if a.type_idx() == typeof[i64]().idx {
-		return fmt_int(unbox2[Any, i64](a), verb, plus)
-	}
-	if a.type_idx() == typeof[u64]().idx {
-		return fmt_int(i64(unbox2[Any, u64](a)), verb, plus)
-	}
-	if a.type_idx() == typeof[rune]().idx {
-		return fmt_int(i64(unbox2[Any, rune](a)), verb, plus)
-	}
-	if a.type_idx() == typeof[u8]().idx {
-		return fmt_int(i64(unbox2[Any, u8](a)), verb, plus)
-	}
-	if a.type_idx() == typeof[bool]().idx {
-		return unbox2[Any, bool](a).str()
-	}
-	if a.type_idx() == typeof[f64]().idx {
-		f := unbox2[Any, f64](a)
-		if prec >= 0 {
-			return strconv_f(f, prec)
-		}
-		return f.str()
+	if a is DynFormatter {
+		return fmt_pad((a as DynFormatter).go2v_dyn_fmt(verb, plus, prec), width, minus, false)
 	}
 	if is_error(a) {
-		return to_error(a).msg()
+		return fmt_err_arg(to_error(a).msg(), verb, plus, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[string]().idx {
+		return fmt_string_arg(unbox2[Any, string](a), verb, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[bool]().idx {
+		return fmt_bool_arg(unbox2[Any, bool](a), verb, width, minus, zero)
+	}
+	if a.type_idx() == typeof[f64]().idx {
+		return fmt_float_arg(unbox2[Any, f64](a), 'float64', verb, plus, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[f32]().idx {
+		return fmt_float_arg(f64(unbox2[Any, f32](a)), 'float32', verb, plus, prec, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u64]().idx {
+		return fmt_uint_arg(unbox2[Any, u64](a), 'uint64', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[int]().idx {
+		return fmt_int_arg(i64(unbox2[Any, int](a)), 'int', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[i64]().idx {
+		return fmt_int_arg(unbox2[Any, i64](a), 'int64', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[i8]().idx {
+		return fmt_int_arg(i64(unbox2[Any, i8](a)), 'int8', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[i16]().idx {
+		return fmt_int_arg(i64(unbox2[Any, i16](a)), 'int16', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[rune]().idx {
+		return fmt_int_arg(i64(unbox2[Any, rune](a)), 'int32', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u8]().idx {
+		return fmt_uint_arg(u64(unbox2[Any, u8](a)), 'uint8', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u16]().idx {
+		return fmt_uint_arg(u64(unbox2[Any, u16](a)), 'uint16', verb, plus, width, minus, zero)
+	}
+	if a.type_idx() == typeof[u32]().idx {
+		return fmt_uint_arg(u64(unbox2[Any, u32](a)), 'uint32', verb, plus, width, minus, zero)
 	}
 	return '%!' + verb.ascii_str() + '(?)'
 }
 
-fn strconv_f(f f64, prec int) string {
+// fmt_arg_type names an Any operand's dynamic Go type for %!(EXTRA ...).
+fn fmt_arg_type(a Any) string {
+	if a.type_idx() == typeof[Nil]().idx {
+		return '<nil>'
+	}
+	if a is DynFormatter {
+		return (a as DynFormatter).go2v_dyn_type()
+	}
+	if is_error(a) {
+		return '?'
+	}
+	if a.type_idx() == typeof[string]().idx {
+		return 'string'
+	}
+	if a.type_idx() == typeof[bool]().idx {
+		return 'bool'
+	}
+	if a.type_idx() == typeof[f64]().idx {
+		return 'float64'
+	}
+	if a.type_idx() == typeof[f32]().idx {
+		return 'float32'
+	}
+	if a.type_idx() == typeof[int]().idx {
+		return 'int'
+	}
+	if a.type_idx() == typeof[i8]().idx {
+		return 'int8'
+	}
+	if a.type_idx() == typeof[i16]().idx {
+		return 'int16'
+	}
+	if a.type_idx() == typeof[i64]().idx {
+		return 'int64'
+	}
+	if a.type_idx() == typeof[rune]().idx {
+		return 'int32'
+	}
+	if a.type_idx() == typeof[u8]().idx {
+		return 'uint8'
+	}
+	if a.type_idx() == typeof[u16]().idx {
+		return 'uint16'
+	}
+	if a.type_idx() == typeof[u32]().idx {
+		return 'uint32'
+	}
+	if a.type_idx() == typeof[u64]().idx {
+		return 'uint64'
+	}
+	return '?'
+}
+
+fn fmt_pad(s string, width int, minus bool, zero bool) string {
+	n := s.runes().len
+	if n >= width {
+		return s
+	}
+	ch := if zero { '0' } else { ' ' }
+	if minus {
+		return s + ch.repeat(width - n)
+	}
+	return ch.repeat(width - n) + s
+}
+
+// dyn_trunc truncates to n runes (rune-safe, like Go's precision on strings).
+pub fn dyn_trunc(s string, n int) string {
+	r := s.runes()
+	if r.len <= n {
+		return s
+	}
+	return r[..n].string()
+}
+
+fn fmt_bad(verb u8, tname string, inner string) string {
+	return '%!' + verb.ascii_str() + '(' + tname + '=' + inner + ')'
+}
+
+// fmt_itoa_base renders v in the given base (2/8/16), upper for hex digits.
+fn fmt_itoa_base(v u64, base u64, upper bool) string {
+	if v == 0 {
+		return '0'
+	}
+	mut x := v
+	mut rev := []u8{}
+	for x > 0 {
+		d := x % base
+		if d < 10 {
+			rev << u8(u8(`0`) + u8(d))
+		} else if upper {
+			rev << u8(u8(`A`) + u8(d - 10))
+		} else {
+			rev << u8(u8(`a`) + u8(d - 10))
+		}
+		x /= base
+	}
+	mut b := []u8{}
+	for i := rev.len - 1; i >= 0; i-- {
+		b << rev[i]
+	}
+	return b.bytestr()
+}
+
+// fmt_int_arg formats a signed integer the way Go's fmt does, including
+// %!verb markers for verbs that do not apply.
+fn fmt_int_arg(v i64, tname string, verb u8, plus bool, width int, minus bool, zero bool) string {
+	mut s := ''
+	mut padded := false
+	if verb == `v` || verb == `d` {
+		s = v.str()
+		if plus && verb == `d` && v >= 0 {
+			s = '+' + s
+		}
+		if zero && !minus && width > s.len {
+			mut sign := ''
+			if s.starts_with('-') || s.starts_with('+') {
+				sign = s[..1]
+				s = s[1..]
+			}
+			s = sign + '0'.repeat(width - s.len - sign.len) + s
+			padded = true
+		}
+	} else if verb == `c` {
+		s = rune(v).str()
+	} else if verb == `q` {
+		s = fmt_quote_rune(rune(v))
+	} else if verb == `x` || verb == `X` || verb == `o` || verb == `b` {
+		base := match verb {
+			`o` { u64(8) }
+			`b` { u64(2) }
+			else { u64(16) }
+		}
+		s = fmt_itoa_base(u64(v), base, verb == `X`)
+		if zero && !minus && width > s.len {
+			mut neg := ''
+			if v < 0 {
+				neg = '-'
+				s = s[1..]
+			}
+			s = neg + '0'.repeat(width - s.len - neg.len) + s
+			padded = true
+		}
+	} else if verb == `U` {
+		mut h := fmt_itoa_base(u64(v), 16, true)
+		if h.len < 4 {
+			h = '0'.repeat(4 - h.len) + h
+		}
+		s = 'U+' + h
+	} else {
+		inner := fmt_pad(fmt_int_arg(v, tname, `v`, plus, 0, false, false), width, minus, zero)
+		return fmt_bad(verb, tname, inner)
+	}
+	if padded {
+		return s
+	}
+	return fmt_pad(s, width, minus, zero)
+}
+
+// fmt_uint_arg is fmt_int_arg for unsigned values (no negative handling).
+fn fmt_uint_arg(v u64, tname string, verb u8, plus bool, width int, minus bool, zero bool) string {
+	mut s := ''
+	mut padded := false
+	if verb == `v` || verb == `d` {
+		s = v.str()
+		if plus && verb == `d` {
+			s = '+' + s
+		}
+		if zero && !minus && width > s.len {
+			mut sign := ''
+			if s.starts_with('+') {
+				sign = s[..1]
+				s = s[1..]
+			}
+			s = sign + '0'.repeat(width - s.len - sign.len) + s
+			padded = true
+		}
+	} else if verb == `c` {
+		s = rune(v).str()
+	} else if verb == `q` {
+		s = fmt_quote_rune(rune(v))
+	} else if verb == `x` || verb == `X` || verb == `o` || verb == `b` {
+		base := match verb {
+			`o` { u64(8) }
+			`b` { u64(2) }
+			else { u64(16) }
+		}
+		s = fmt_itoa_base(v, base, verb == `X`)
+		if zero && !minus && width > s.len {
+			s = '0'.repeat(width - s.len) + s
+			padded = true
+		}
+	} else if verb == `U` {
+		mut h := fmt_itoa_base(v, 16, true)
+		if h.len < 4 {
+			h = '0'.repeat(4 - h.len) + h
+		}
+		s = 'U+' + h
+	} else {
+		inner := fmt_pad(fmt_uint_arg(v, tname, `v`, plus, 0, false, false), width, minus, zero)
+		return fmt_bad(verb, tname, inner)
+	}
+	if padded {
+		return s
+	}
+	return fmt_pad(s, width, minus, zero)
+}
+
+fn fmt_string_arg(s string, verb u8, prec int, width int, minus bool, zero bool) string {
+	mut r := s
+	if verb == `s` || verb == `v` {
+		if prec >= 0 {
+			r = dyn_trunc(r, prec)
+		}
+	} else if verb == `q` {
+		if prec >= 0 {
+			r = dyn_trunc(r, prec)
+		}
+		return fmt_pad(fmt_quote(r), width, minus, zero)
+	} else if verb == `x` || verb == `X` {
+		if prec >= 0 && prec < r.len {
+			r = r[..prec]
+		}
+		r = r.bytes().hex()
+		if verb == `X` {
+			r = r.to_upper()
+		}
+		return fmt_pad(r, width, minus, zero)
+	} else {
+		mut inner := s
+		if prec >= 0 {
+			inner = dyn_trunc(inner, prec)
+		}
+		return fmt_bad(verb, 'string', fmt_pad(inner, width, minus, zero))
+	}
+	return fmt_pad(r, width, minus, zero)
+}
+
+fn fmt_bool_arg(v bool, verb u8, width int, minus bool, zero bool) string {
+	if verb == `t` || verb == `v` {
+		return fmt_pad(v.str(), width, minus, false)
+	}
+	return fmt_bad(verb, 'bool', fmt_pad(v.str(), width, minus, zero))
+}
+
+fn fmt_float_arg(f f64, tname string, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
+	mut s := ''
+	if verb == `v` || verb == `g` || verb == `G` {
+		if tname == 'float32' {
+			s = sfmt_f32(f)
+		} else {
+			s = sfmt_f64(f)
+		}
+	} else if verb == `f` || verb == `F` {
+		mut p := prec
+		if p < 0 {
+			p = 6
+		}
+		s = strconv_f(f, p)
+	} else if verb == `e` || verb == `E` {
+		mut p := prec
+		if p < 0 {
+			p = 6
+		}
+		s = strconv_e(f, p)
+	} else {
+		inner := fmt_pad(fmt_float_arg(f, tname, `v`, plus, -1, 0, false, false), width, minus, zero)
+		return fmt_bad(verb, tname, inner)
+	}
+	return fmt_pad(s, width, minus, zero)
+}
+
+fn fmt_err_arg(msg string, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
+	_ = plus
+	mut r := msg
+	if verb == `s` || verb == `v` || verb == `q` || verb == `x` || verb == `X` {
+		if prec >= 0 {
+			r = dyn_trunc(r, prec)
+		}
+		if verb == `q` {
+			return fmt_pad(fmt_quote(r), width, minus, false)
+		}
+		if verb == `x` || verb == `X` {
+			r = r.bytes().hex()
+			if verb == `X` {
+				r = r.to_upper()
+			}
+		}
+		return fmt_pad(r, width, minus, false)
+	}
+	return fmt_bad(verb, 'error', fmt_pad(msg, width, minus, zero))
+}
+
+// fmt_quote renders a Go quoted string literal.
+fn fmt_quote(s string) string {
+	mut b := []u8{}
+	b << u8(34)
+	for r in s.runes() {
+		match r {
+			`"` { b << '\\"'.bytes() }
+			`\\` { b << '\\\\'.bytes() }
+			`\n` { b << '\\n'.bytes() }
+			`\t` { b << '\\t'.bytes() }
+			`\r` { b << '\\r'.bytes() }
+			`\a` { b << '\\a'.bytes() }
+			`\b` { b << '\\b'.bytes() }
+			`\v` { b << '\\v'.bytes() }
+			`\f` { b << '\\f'.bytes() }
+			else {
+				if r < 32 || r == 127 {
+					b << '\\x'.bytes()
+					b << '${u8(r):02x}'.bytes()
+				} else {
+					b << r.str().bytes()
+				}
+			}
+		}
+	}
+	b << u8(34)
+	return b.bytestr()
+}
+
+// fmt_quote_rune renders a Go quoted rune literal.
+fn fmt_quote_rune(r rune) string {
+	if r == `'` {
+		return "'" + "\\" + "''" 
+	}
+	q := fmt_quote(r.str())
+	return "'" + q[1..q.len - 1] + "'"
+}
+
+// sfmt_f64 formats like Go's %v for float64 (shortest repr, %g rules),
+// mirroring the static helper generated by the translator.
+fn sfmt_f64(f f64) string {
+	if f != f {
+		return 'NaN'
+	}
+	if f > 1.7976931348623157e+308 {
+		return '+Inf'
+	}
+	if f < -1.7976931348623157e+308 {
+		return '-Inf'
+	}
+	return sfmt_g(f.str())
+}
+
+fn sfmt_f32(f f64) string {
+	return sfmt_g(f.str())
+}
+
+fn sfmt_g(s0 string) string {
+	mut s := s0
+	mut neg := false
+	if s.starts_with('-') {
+		neg = true
+		s = s[1..]
+	}
+	mut mant := s
+	mut exp := 0
+	idx := s.index_any('eE')
+	if idx >= 0 {
+		mant = s[..idx]
+		exp = s[idx + 1..].int()
+	}
+	mut intpart := mant
+	mut frac := ''
+	if dot := mant.index('.') {
+		intpart = mant[..dot]
+		frac = mant[dot + 1..]
+	}
+	mut digits := (intpart + frac).trim_left('0')
+	lead := (intpart + frac).len - digits.len
+	mut dp := intpart.len + exp - lead
+	digits = digits.trim_right('0')
+	if digits == '' {
+		return if neg { '-0' } else { '0' }
+	}
+	x := dp - 1
+	mut out := ''
+	if x < -4 || x >= 6 {
+		out = digits[..1]
+		if digits.len > 1 {
+			out += '.' + digits[1..]
+		}
+		out += 'e'
+		out += if x < 0 { '-' } else { '+' }
+		ax := if x < 0 { -x } else { x }
+		if ax < 10 {
+			out += '0'
+		}
+		out += ax.str()
+	} else if dp <= 0 {
+		out = '0.' + '0'.repeat(-dp) + digits
+	} else if dp >= digits.len {
+		out = digits + '0'.repeat(dp - digits.len)
+	} else {
+		out = digits[..dp] + '.' + digits[dp..]
+	}
+	return if neg { '-' + out } else { out }
+}
+
+// strconv_e renders f in Go's %e shape: d.ddd...e±dd with prec fraction
+// digits (6 by default).
+fn strconv_e(f f64, prec int) string {
+	if f != f {
+		return 'NaN'
+	}
+	mut neg := false
+	mut x := f
+	if x < 0 {
+		neg = true
+		x = -x
+	}
+	if x == 0 {
+		s := '0.' + '0'.repeat(prec) + 'e+00'
+		return if neg { '-0.' + '0'.repeat(prec) + 'e+00' } else { s }
+	}
+	mut e := int(math.log10(x))
+	mut m := x / math.pow(10, f64(e))
+	for m >= 10 {
+		m /= 10
+		e += 1
+	}
+	for m < 1 {
+		m *= 10
+		e -= 1
+	}
 	mut p := f64(1)
 	for _ in 0 .. prec {
 		p *= 10
 	}
-	s := (f64(i64(f * p + if f < 0 { -0.5 } else { 0.5 })) / p).str()
+	d := u64(m * p + 0.5)
+	mut ds := d.str()
+	if ds.len > prec + 1 {
+		e += 1
+		ds = ds[..prec + 1]
+	}
+	mut s := ds[..1] + '.' + ds[1..]
+	sign := if e < 0 { '-' } else { '+' }
+	ae := if e < 0 { -e } else { e }
+	mut es := ae.str()
+	if ae < 10 {
+		es = '0' + es
+	}
+	s += 'e' + sign + es
+	if neg {
+		s = '-' + s
+	}
 	return s
 }
+
+// strconv_f renders f with exactly prec decimals (Go's %f/%e shape needs
+// fixed-width fraction digits, which V's f.str() does not provide).
+fn strconv_f(f f64, prec int) string {
+	mut neg := false
+	mut x := f
+	if x < 0 {
+		neg = true
+		x = -x
+	}
+	mut p := f64(1)
+	for _ in 0 .. prec {
+		p *= 10
+	}
+	mut ip := u64(x)
+	mut fp := u64((x - f64(ip)) * p + 0.5)
+	if fp >= u64(p) {
+		ip += 1
+		fp -= u64(p)
+	}
+	mut s := ip.str()
+	if prec > 0 {
+		fs := fp.str()
+		s += '.' + '0'.repeat(prec - fs.len) + fs
+	}
+	if neg {
+		s = '-' + s
+	}
+	return s
+}
+
 
 // caller mirrors runtime.Caller (no stack information in V).
 pub fn caller(skip int) (u64, string, int, bool) {
