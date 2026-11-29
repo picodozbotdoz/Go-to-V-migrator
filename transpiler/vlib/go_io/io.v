@@ -5,9 +5,17 @@ pub const eof = error('EOF')
 
 pub const err_short_write = error('short write')
 
+pub const err_unexpected_eof = error('unexpected EOF')
+
 pub interface Writer {
 mut:
 	write(p []u8) !int
+}
+
+pub interface WriteCloser {
+Writer
+mut:
+	close() !
 }
 
 pub interface Reader {

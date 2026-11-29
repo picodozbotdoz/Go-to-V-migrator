@@ -55,6 +55,7 @@ var translateStd = map[string]bool{
 	"text/scanner":          true,
 	"path":                  true,
 	"container/ring":        true,
+	"encoding/hex":          true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -74,6 +75,7 @@ var skipFiles = map[string]bool{
 // fails at V compile time.
 var skipFuncs = map[string]bool{
 	"go/parser.ParseDir": true,
+	"encoding/hex.Dump":  true, // bytes.Buffer lacks the Close a WriteCloser needs
 	// fmt.Formatter / fmt.Scanner and math/rand support in math/big.
 	"math/big.Float.Format":          true,
 	"math/big.Float.Scan":            true,

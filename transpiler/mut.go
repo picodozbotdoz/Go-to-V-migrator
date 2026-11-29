@@ -14,6 +14,7 @@ var stdMutCalls = map[string]bool{
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
 	"io.Reader.Read": true, // shim interface: read(mut p []u8)
+	"slices.Grow":    true, // shim: extends the slice with zero elements
 }
 
 // stdMutMethods lists stdlib methods with mutable receivers.

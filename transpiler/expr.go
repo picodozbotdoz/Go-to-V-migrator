@@ -231,6 +231,36 @@ func (t *pkgT) expr(e ast.Expr) string {
 				return base + "[" + lo + ".." + hi + "]"
 			}
 		}
+		// Go buffer idioms around slices.Grow: Grow extends the V slice
+		// length, so Go's length expressions (which refer to the original
+		// length) translate to views of the appended cells.
+		if x.High != nil {
+			// X[len(X):][:n] — the n slots appended by Grow(dst, n)
+			if b2, ok := ast.Unparen(x.X).(*ast.SliceExpr); ok && b2.High == nil && b2.Low != nil {
+				if cl, ok := ast.Unparen(b2.Low).(*ast.CallExpr); ok && t.isLenOf(cl, b2.X) {
+					if _, ok2 := t.typeOf(b2.X).Underlying().(*types.Slice); ok2 {
+						b := t.expr(b2.X)
+						// unsafe keeps this a view: V clones slice
+						// expressions assigned to mut variables
+						return "unsafe { " + b + "[" + b + ".len - " + t.expr(x.High) + "..] }"
+					}
+				}
+			}
+			// X[:len(X)+k] — the whole slice after a Grow(X, k)
+			if be, ok := ast.Unparen(x.High).(*ast.BinaryExpr); ok && be.Op == token.ADD {
+				isLenPlus := false
+				if cl, ok2 := ast.Unparen(be.X).(*ast.CallExpr); ok2 && t.isLenOf(cl, x.X) {
+					isLenPlus = true
+				} else if cl, ok2 := ast.Unparen(be.Y).(*ast.CallExpr); ok2 && t.isLenOf(cl, x.X) {
+					isLenPlus = true
+				}
+				if isLenPlus {
+					if _, ok2 := t.typeOf(x.X).Underlying().(*types.Slice); ok2 {
+						return "unsafe { " + base + "[..] }"
+					}
+				}
+			}
+		}
 		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref {
 			// Go (*p)[lo:hi]: V needs unsafe to slice through a pointer
 			return "unsafe { " + base + "[" + lo + ".." + hi + "] }"
@@ -436,6 +466,33 @@ func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
 		st = emb.Type()
 	}
 	return path
+}
+
+// isLenOf reports whether cl is the Go len() builtin applied to want.
+func (t *pkgT) isLenOf(cl *ast.CallExpr, want ast.Expr) bool {
+	id, ok := ast.Unparen(cl.Fun).(*ast.Ident)
+	if !ok || id.Name != "len" || len(cl.Args) != 1 {
+		return false
+	}
+	a, ok2 := ast.Unparen(cl.Args[0]).(*ast.Ident)
+	b, ok3 := ast.Unparen(want).(*ast.Ident)
+	return ok2 && ok3 && a.Name == b.Name &&
+		t.info.Uses[a] == t.info.Uses[b]
+}
+
+// resliceFn registers (once per element type) and returns the name of the
+// grow-then-slice helper used for Go slices-past-len idioms.
+func (t *pkgT) resliceFn(st *types.Slice) string {
+	elem := t.vType(st.Elem())
+	tps := ""
+	if hasTypeParam(st.Elem()) {
+		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+	}
+	fn := "go2v_reslice_" + mangle(elem)
+	if _, done := t.helpers[fn]; !done {
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(mut a []%s%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+	}
+	return fn
 }
 
 func (t *pkgT) needImportsFor(v string) {

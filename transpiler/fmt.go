@@ -1485,7 +1485,12 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, 'b', false, f)
 	case 'U':
 		if basic != nil && basic.Info()&types.IsInteger != 0 {
-			return t.fmtFinish("'U+' + '${i64("+x+"):04X}'", false, f)
+			if strings.Contains(p.flags, "#") {
+				// Go %#U: U+XXXX 'c' (quote the printable form of the rune)
+				t.ensureQuoteHelper()
+				return t.fmtFinish("'U+' + '${i64(int("+x+")):04X}' + ' ' + go2v_quote_rune(rune(int("+x+")))", false, f)
+			}
+			return t.fmtFinish("'U+' + '${i64(int("+x+")):04X}'", false, f)
 		}
 		return t.fmtOf(x, tt, 'U', false, f)
 	case 'T':
