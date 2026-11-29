@@ -13,6 +13,13 @@
 # Scratch state lives in scripts/.tmp/selfhost/ of THIS worktree (fleet
 # convention); TMPDIR follows the root-disk default so V's transient build
 # files stay off the shared tmpfs. Exits non-zero on any diff.
+#
+# The self-hosted binary resolves its go:embed tree from
+# .go2v_data/transpiler/vlib relative to the CURRENT WORKING DIRECTORY
+# (the reference binary materializes it into its output dir at transpile
+# time). Set GO2V_DATA to a prepared .go2v_data directory (e.g. the one
+# inside your self-transpile output) and the loop links it at the repo
+# root for the duration of the run.
 set -u
 V=${V:-v}
 cd "$(dirname "$0")/.."
@@ -20,6 +27,17 @@ TMPBASE="$PWD/scripts/.tmp/selfhost"
 export VCACHE="${VCACHE:-$TMPBASE/vcache}"
 export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"
 mkdir -p "$TMPBASE/out-self" "$TMPBASE/out-ref" "$TMPBASE/tmp"
+
+DATA_LINK="$PWD/.go2v_data"
+cleanup_data() {
+  if [ -L "$DATA_LINK" ]; then
+    rm -f "$DATA_LINK"
+  fi
+}
+if [ -n "${GO2V_DATA:-}" ] && [ -d "${GO2V_DATA}" ] && [ ! -e "$DATA_LINK" ]; then
+  ln -s "$(cd "$GO2V_DATA" && pwd)" "$DATA_LINK"
+  trap cleanup_data EXIT
+fi
 
 SELF=${1:-}
 case "$SELF" in ""|--only) echo "usage: $0 SELFHOST_BIN [--only name...]" >&2; exit 2 ;; esac
