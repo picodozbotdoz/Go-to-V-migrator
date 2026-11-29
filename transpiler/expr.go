@@ -58,6 +58,10 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 					}
 					return t.vType(target) + "(" + lit + ")"
 				}
+				if st := tv.Type; st != nil && !types.IsInterface(st) {
+					// constant error-target conversions (e.g. `var e error = Stat(2)`)
+					return t.toError(t.constLit(tv.Value, tt), st)
+				}
 			}
 			return t.constLit(tv.Value, tt)
 		}
@@ -91,9 +95,9 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	}
 	if isErrorType(target) {
 		if st := t.typeOf(e); st != nil && !types.IsInterface(st) {
-			if _, ok := t.errBoxOf(st); ok {
-				return t.toError(s, st)
-			}
+			// any concrete value assigned/passed as `error` must become IError
+			// (toError wraps non-struct named types in their ErrBox itself)
+			return t.toError(s, st)
 		}
 	}
 	if alias {
