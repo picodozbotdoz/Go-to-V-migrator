@@ -632,9 +632,13 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		if !ok || ptr.Op != token.AND {
 			return "", false
 		}
+		// target is any addressable lvalue: a variable, struct field,
+		// pointer-to-struct field, or slice/array element (&sl[i]).
 		target := ast.Unparen(ptr.X)
-		if _, ok := target.(*ast.Ident); !ok {
-			t.warn(c, "errors.As target must be a simple variable")
+		switch target.(type) {
+		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr:
+		default:
+			t.warn(c, "errors.As target must be a variable, field or index expression")
 			return "", false
 		}
 		tt := t.typeOf(target)
@@ -643,6 +647,29 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		}
 		v := t.tmp("asv")
 		okv := t.tmp("asok")
+		if types.IsInterface(tt) {
+			if !isErrorType(tt) {
+				// a named interface target needs an implements-check per
+				// tree node, which as_[T] cannot express for non-pointer T
+				t.warn(c, "errors.As target of named interface type not supported")
+				return "", false
+			}
+			// plain `error` target: Go sets it to the error itself when
+			// non-nil, and leaves it untouched otherwise
+			t.pre = append(t.pre,
+				v+" := "+errArg(0),
+				okv+" := "+v+" !is none",
+				"if "+okv+" {",
+				t.expr(target)+" = "+v,
+				"}",
+			)
+			return okv, true
+		}
+		if _, named := t.typeOf(target).(*types.Named); named && t.needsErrBox(derefType(tt).(*types.Named)) {
+			t.warn(c, "errors.As target of boxed non-struct error type not supported")
+			return "", false
+		}
+		// pointer to struct error type: walk the tree for that dynamic type
 		t.pre = append(t.pre,
 			v+" := go_errors.as_["+t.vType(tt)+"]("+errArg(0)+")",
 			okv+" := "+v+" != none",
