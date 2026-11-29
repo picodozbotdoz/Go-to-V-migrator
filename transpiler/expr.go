@@ -648,6 +648,16 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	}
 	switch tt.Underlying().(type) {
 	case *types.Slice, *types.Map:
+		// V slices and maps have no nil state (a []T(unsafe{nil}) value
+		// crashes on any access), so Go's nil-vs-empty distinction is not
+		// representable: the length test is the closest mapping, and
+		// statically non-nil operands fold to Go's exact constant.
+		if t.provablyNonNilSliceMap(e) {
+			if eq {
+				return "false"
+			}
+			return "true"
+		}
 		return s + ".len " + op + " 0"
 	case *types.Interface:
 		if n := t.nilIface(tt); n != "" {
@@ -666,6 +676,29 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 		return "!isnil(" + s + ")"
 	}
 	return s + " " + op + " unsafe { nil }"
+}
+
+// provablyNonNilSliceMap reports whether a slice/map expression can never be
+// nil in Go, letting a nil comparison fold to a constant instead of the
+// lossy length test: composite literals, make(), and string-to-slice
+// conversions (an empty input still converts to a non-nil slice).
+func (t *pkgT) provablyNonNilSliceMap(e ast.Expr) bool {
+	switch x := ast.Unparen(e).(type) {
+	case *ast.CompositeLit:
+		return true
+	case *ast.CallExpr:
+		if t.isBuiltin(x.Fun, "make") {
+			return true
+		}
+		if tv, ok := t.info.Types[x.Fun]; ok && tv.IsType() && len(x.Args) == 1 {
+			if _, isSlice := tv.Type.Underlying().(*types.Slice); isSlice {
+				if b, ok := t.typeOf(x.Args[0]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ---- calls ----
