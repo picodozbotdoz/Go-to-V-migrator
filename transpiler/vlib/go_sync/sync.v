@@ -61,6 +61,18 @@ pub fn (mut o Once) do(f fn ()) {
 	o.m.unlock()
 }
 
+// once_func is sync.OnceFunc: it returns a function that runs f the first
+// time it is called and makes later calls no-ops. The Once lives behind a
+// pointer captured by the returned closure, so concurrent callers share it.
+// (Go re-panics the original panic on later calls after f panicked; V
+// propagates panics naturally but the re-panic shape is not replicated.)
+pub fn once_func(f fn ()) fn () {
+	mut o := &Once{}
+	return fn [mut o, f]() {
+		o.do(f)
+	}
+}
+
 // WaitGroup mirrors sync.WaitGroup. The counter lives behind an inner pointer
 // that is created on first use, so the zero value works like Go's and struct
 // copies made when the WaitGroup crosses a `spawn` boundary keep sharing the
@@ -89,11 +101,18 @@ pub fn (mut w WaitGroup) wait() {
 	}
 }
 
-// Pool is a simple free list (not per-thread). New is not supported.
+// Pool mirrors sync.Pool's observable ordering: Put fills the private slot
+// when empty and pushes to shared otherwise; Get drains the private slot
+// first, then pops shared (LIFO), and returns the nil interface sentinel
+// when empty (Go's New option is not supported). Everything is guarded by
+// a mutex; Go's per-P caches and victim GC have no observable effect on
+// deterministic programs. Put(nil) is ignored, as in Go.
 pub struct Pool {
 mut:
-	items []go2v.Any
-	mu    sync.Mutex
+	has_private bool
+	private     go2v.Any
+	items       []go2v.Any
+	mu          sync.Mutex
 }
 
 pub fn (mut p Pool) get() go2v.Any {
@@ -101,14 +120,28 @@ pub fn (mut p Pool) get() go2v.Any {
 	defer {
 		p.mu.unlock()
 	}
-	if p.items.len == 0 {
-		return go2v.Any(go2v.Nil{})
+	if p.has_private {
+		p.has_private = false
+		return p.private
 	}
-	return p.items.pop()
+	if p.items.len > 0 {
+		return p.items.pop()
+	}
+	return go2v.Any(go2v.Nil{})
 }
 
 pub fn (mut p Pool) put(x go2v.Any) {
+	if x is go2v.Nil {
+		return
+	}
 	p.mu.lock()
+	defer {
+		p.mu.unlock()
+	}
+	if !p.has_private {
+		p.has_private = true
+		p.private = x
+		return
+	}
 	p.items << x
-	p.mu.unlock()
 }
