@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# DRAFT (work/agent-05, for W1 to adopt/adapt at bring-up) — not wired into
+# any gate. Self-hosting golden loop: byte-diff the V output of the
+# self-hosted go2v against the reference (Go-built) go2v for golden programs.
+#
+# Usage:
+#   scripts/selfhost_loop.sh SELFHOST_BIN                # all goldens
+#   scripts/selfhost_loop.sh SELFHOST_BIN --only a b ... # named subset
+# Env:
+#   V         path to the V compiler (default: `v` on PATH)
+#   LINES_MAX diff/error lines shown per failure (default: 12)
+#
+# Scratch state lives in scripts/.tmp/selfhost/ of THIS worktree (fleet
+# convention); TMPDIR follows the root-disk default so V's transient build
+# files stay off the shared tmpfs. Exits non-zero on any diff.
+set -u
+V=${V:-v}
+cd "$(dirname "$0")/.."
+TMPBASE="$PWD/scripts/.tmp/selfhost"
+export VCACHE="${VCACHE:-$TMPBASE/vcache}"
+export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"
+mkdir -p "$TMPBASE/out-self" "$TMPBASE/out-ref" "$TMPBASE/tmp"
+
+SELF=${1:-}
+case "$SELF" in ""|--only) echo "usage: $0 SELFHOST_BIN [--only name...]" >&2; exit 2 ;; esac
+[ -x "$SELF" ] || { echo "not executable: $SELF" >&2; exit 2; }
+shift
+if [ "${1-}" = "--only" ]; then shift; fi
+names=("$@")
+if [ ${#names[@]} -eq 0 ]; then
+  echo "no programs given (--only needs at least one name)" >&2
+  exit 2
+fi
+for i in "${!names[@]}"; do
+  [ -n "${names[i]}" ] || unset "names[i]"
+done
+
+# Reference binary: fresh from source, so both sides track the same tip.
+REF="$TMPBASE/go2v-ref"
+go build -o "$REF" ./cmd/go2v || exit 1
+
+transpile() { # transpile <bin> <golden-dir> <out-dir>
+  rm -rf "$3"
+  mkdir -p "$3"
+  "$1" -q -o "$3" "$2" 2>"$TMPBASE/err"
+}
+
+fail=0
+rows=()
+t0=$SECONDS
+for n in ${names[@]+"${names[@]}"}; do
+  d="testdata/golden/$n"
+  so="$TMPBASE/out-self/$n"
+  ro="$TMPBASE/out-ref/$n"
+  reason=""
+  if [ ! -d "$d" ]; then
+    reason="no such golden"
+  elif ! transpile "$SELF" "$d" "$so"; then
+    reason="self transpile"
+  elif ! transpile "$REF" "$d" "$ro"; then
+    reason="ref transpile"
+  elif ! diff -r -q "$ro" "$so" >"$TMPBASE/diff" 2>&1; then
+    reason="diff"
+  fi
+  if [ -n "$reason" ]; then
+    fail=1
+    rows+=("FAIL  $n ($reason)")
+    echo "--- $n ($reason) ---" >&2
+    head -"${LINES_MAX:-12}" "$TMPBASE/diff" 2>/dev/null >&2
+    head -"${LINES_MAX:-12}" "$TMPBASE/err" 2>/dev/null >&2
+  else
+    rows+=("PASS  $n")
+  fi
+done
+
+printf '%s\n' "${rows[@]}" | sort -k2
+pass=$(printf '%s\n' "${rows[@]}" | grep -c '^PASS')
+echo "--- selfhost loop: $(( ${#rows[@]} - pass ))/${#rows[@]} differ from reference, $(( SECONDS - t0 ))s ---" >&2
+exit $fail
