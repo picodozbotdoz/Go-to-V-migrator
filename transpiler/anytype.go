@@ -161,8 +161,10 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 	}
 	var def *ast.CaseClause
 	first := true
-	// V boxes T and &T with the same type index, so a `case T` next to a
-	// `case *T` cannot be told apart; the pointer case wins.
+	// V reports typeof[T]().idx for interface values holding either a T
+	// value or a &T pointer, so a `case T` next to a `case *T` cannot be
+	// told apart at run time; the pointer case wins and T values
+	// deterministically follow it (documented gap in README).
 	ptrCase := map[string]bool{}
 	for _, c := range s.Body.List {
 		for _, e := range c.(*ast.CaseClause).List {
@@ -279,7 +281,11 @@ func (t *pkgT) ifaceBindLine(obj types.Object, val string, iface bool) string {
 }
 
 // ifaceCompare renders == / != where an operand is a (non-error) interface:
-// equal dynamic types and, for pointers, identity; basic values by value.
+// equal dynamic types, then value for basic types and Go-comparable structs
+// (V's == on structs is field-by-field with pointer fields compared by
+// identity, like Go); everything else compares by identity. Structs stored
+// in an interface both as T values and *T pointers are indistinguishable in
+// V and all compare field-wise (documented gap).
 func (t *pkgT) ifaceCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
 	var it types.Type
 	switch {
@@ -321,8 +327,19 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 	}
 	ts, ptr := t.implementerTypes(iface)
 	for i, nt := range ts {
-		if _, basic := nt.Underlying().(*types.Basic); basic && !ptr[i] {
+		if ptr[i] {
+			// only *T implements the interface, so T values never occur;
+			// holders are pointers and compare by identity below
+			continue
+		}
+		switch u := nt.Underlying().(type) {
+		case *types.Basic:
 			vals = append(vals, nt)
+		case *types.Struct:
+			if goComparableStruct(u, 0) {
+				// V's == on such structs matches Go field-by-field
+				vals = append(vals, nt)
+			}
 		}
 	}
 	for _, vt := range vals {
@@ -332,4 +349,38 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 	b.WriteString("\treturn go2v.ikey(a) == go2v.ikey(b)\n")
 	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n" + b.String() + "}\n"
 	return name
+}
+
+// goComparableStruct reports whether every field of u has a type whose Go ==
+// and V == agree (basics, pointers compared by identity, arrays and nested
+// structs of those). Slices, maps, funcs and interfaces make the struct not
+// Go-comparable or compare differently in V, so such structs stay on the
+// identity path.
+func goComparableStruct(u *types.Struct, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	for i := 0; i < u.NumFields(); i++ {
+		if !goComparableType(u.Field(i).Type(), depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func goComparableType(tt types.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		return true
+	case *types.Pointer:
+		return true
+	case *types.Array:
+		return goComparableType(u.Elem(), depth+1)
+	case *types.Struct:
+		return goComparableStruct(u, depth+1)
+	}
+	return false
 }
