@@ -58,4 +58,4 @@ Test-data imports resolve relative to the main package's dir: multi-package gold
 - V `int` is 32-bit; Go `int` maps to V `int` (use `int64` in Go where 64-bit matters).
 - Partial results returned with a non-nil error are dropped; `recover` returns nil (warns); `goto` unsupported.
 - Inside interfaces V can't distinguish `T` from `*T`; type switches/`%T` assume `*T` for pointer-receiver structs.
-- Goroutines/channels/select are golden-tested (`chan_*`: spawn, select, close, plus real-concurrency `chan_sync`); documented V divergences remain — send-on-closed drops silently where Go panics (runtime helper queued), and select send arms need bare-identifier values (hoisted). Milestone 2 is self-hosting (go2v translates itself).
+- Goroutines/channels/select are golden-tested (`chan_*`: spawn, select, close, plus real-concurrency `chan_sync`); send-on-closed panics via the `go2v_chsend` helper, select send arms hoist non-identifier values, and select receive arms cannot express comma-ok (V parser limitation — probed matrix in `chanhelpers.go`). Milestone 2 is self-hosting (go2v translates itself).

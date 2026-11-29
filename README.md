@@ -124,9 +124,11 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 - `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
   for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
 - Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
-  golden-tested (`chan_*` single-goroutine plus real concurrency in `chan_sync`);
-  documented V divergences remain: send-on-closed drops silently where Go panics
-  (runtime helper queued), and select send arms need bare-identifier values (hoisted).
+  golden-tested (`chan_*` single-goroutine plus real concurrency in `chan_sync`).
+  Sends on closed channels panic like Go (`go2v_chsend`); remaining divergences:
+  select send arms need bare-identifier values (hoisted), and select receive arms
+  cannot express comma-ok at all (V parser limitation — probed matrix in
+  `transpiler/chanhelpers.go`).
 
 ## Roadmap
 
