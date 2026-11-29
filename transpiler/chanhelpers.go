@@ -17,6 +17,24 @@ func (t *pkgT) sendValue(e ast.Expr) string {
 	return s
 }
 
+// Select receive-arm parity, probed exhaustively on V 0.5.2 (final):
+// V select recv arms accept only bare receives (`v := <-ch`, `v = <-ch`,
+// `_ := <-ch`). The parser rejects every wrapper shape we could lower to —
+// or-blocks inside an arm ("or block not allowed in `select` key"), comma-ok
+// pairs ("only one expression allowed as `select` key") and helper calls
+// ("select key: receive expression expected") — so a recv-arm counterpart
+// of go2v_chsend is not expressible. Closed-channel behavior then splits by
+// default-arm presence: with an `else`, closed recv arms are skipped even
+// when buffered values remain (and the else does not pop them), while Go
+// would fire the arm and drain; without an `else` (blocking or timeout
+// form), closed recv arms fire like Go — buffered values pop in order and a
+// closed+empty arm stays permanently ready binding the zero value — so the
+// received VALUES match Go and only the comma-ok bit is unobtainable
+// (`ch.closed` is true even when a buffered item was just delivered).
+// Conclusion: Go's `case v, ok := <-ch:` is untranslatable to V select in
+// general; translated programs needing comma-ok selects must be written
+// with plain receives and or-blocks outside select.
+
 // chSendHelper is emitted into each package that sends on a channel.
 // V's send operator silently drops sends on closed channels while Go
 // panics with "send on closed channel" (exit 1), and the divergence
