@@ -8,12 +8,16 @@ import (
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
 var stdMutCalls = map[string]bool{
-	"sort.Ints": true, "sort.Strings": true, "io.ReadAll": true, "sort.Float64s": true, "sort.Slice": true,
+	"sort.Ints": true, "sort.Strings": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
 	"io.Reader.Read":         true, // shim interface: read(mut p []u8)
+	"os.File.Read":           true,
+	"fmt.Fprintf":            true, // the writer's Write
+	"fmt.Fprintln":           true,
+	"fmt.Fprint":             true,
 	"slices.Grow":            true, // shim: extends the slice with zero elements
 	"io.WriterTo.WriteTo":    true, // shim interface: write_to(mut w Writer) !i64
 	"io.ReaderFrom.ReadFrom": true, // shim interface: read_from(mut r Reader) !i64
@@ -26,6 +30,8 @@ var stdMutMethods = map[string]bool{
 	"strings.Builder.Grow": true, "strings.Builder.String": true,
 	"bytes.Buffer.WriteString": true, "bytes.Buffer.WriteByte": true, "bytes.Buffer.WriteRune": true,
 	"bytes.Buffer.Write": true, "bytes.Buffer.Reset": true, "bytes.Buffer.String": true,
+	"os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true, "os.File.Write": true,
+	"os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 }
 
 type paramInfo struct {

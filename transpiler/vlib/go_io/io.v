@@ -40,7 +40,8 @@ mut:
 	read(mut p []u8) !int
 }
 
-pub fn read_all(mut r Reader) ![]u8 {
+pub fn read_all(r_ Reader) ![]u8 {
+	mut r := r_ // interface values share the reader they hold
 	mut out := []u8{}
 	mut buf := []u8{len: 4096}
 	for {

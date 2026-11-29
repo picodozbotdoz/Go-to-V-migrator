@@ -312,7 +312,7 @@ func (t *pkgT) findSlicedArrays() {
 // loweredArray reports whether this anonymous fixed array must become a
 // V slice (see findSlicedArrays).
 func (t *pkgT) loweredArray(x *types.Array) bool {
-	return t.slicedArrays[types.TypeString(x, nil)]
+	return x.Len() == 0 || t.slicedArrays[types.TypeString(x, nil)]
 }
 
 func (t *pkgT) analyze() {
@@ -1042,9 +1042,8 @@ func sortedNames(m map[string]bool) []string {
 
 // go2vEmbedFSHelper is the inline V type backing embed.FS variables. It
 // covers the io/fs surface go2v-mapped code uses: ReadFile (method form),
-// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir; fs.ReadDir
-// returns sorted names so fs.DirEntry.Name renders as the string itself;
-// stat returns V's os.Stat so the mapped io/fs.FileInfo zero agrees).
+// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir, returning the
+// go2v.FileInfo and go2v.DirEntry structs that os.Stat/os.ReadDir use).
 const go2vEmbedFSHelper = `pub struct Go2vEmbedFS {
 pub:
 	root string
@@ -1056,23 +1055,16 @@ pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
 	}
 }
 
-pub fn (efs Go2vEmbedFS) stat(name string) !os.Stat {
-	full := os.join_path(efs.root, name)
-	if os.exists(full) {
-		st := os.stat(full) or {
-			return error('stat ' + name + ': file does not exist')
-		}
-		return st
+pub fn (efs Go2vEmbedFS) stat(name string) !go2v.FileInfo {
+	return go2v.os_stat(os.join_path(efs.root, name)) or {
+		return error('stat ' + name + ': file does not exist')
 	}
-	return error('stat ' + name + ': file does not exist')
 }
 
-pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]string {
-	mut ns := os.ls(os.join_path(efs.root, dir)) or {
+pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]go2v.DirEntry {
+	return go2v.os_read_dir(os.join_path(efs.root, dir)) or {
 		return error('open ' + dir + ': file does not exist')
 	}
-	ns.sort()
-	return ns
 }
 
 `
@@ -1386,7 +1378,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	}
 	if len(ctx.named) > 0 && !terminates(d.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
-	} else if sig.Results().Len() > 0 && endsInfiniteFor(d.Body.List) {
+	} else if sig.Results().Len() > 0 && (endsInfiniteFor(d.Body.List) || endsSelect(d.Body.List)) {
 		// e.g. a final `for {}`: Go knows it never falls through, V does not
 		t.p("panic('go2v: unreachable')")
 	}
@@ -1408,6 +1400,13 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 		ty := v.Type()
 		typ := t.vType(ty)
+		if n, ok := ty.(*types.Named); ok && sig.Recv() != nil {
+			// V fails to match an interface method whose implementation
+			// takes a fn-type alias with a struct param; spell it inline.
+			if _, isSig := n.Underlying().(*types.Signature); isSig {
+				typ = t.vType(n.Underlying())
+			}
+		}
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.vType(ty.(*types.Slice).Elem())
 		}
@@ -1719,4 +1718,18 @@ func (t *pkgT) globalizeDependents() {
 			}
 		}
 	}
+}
+
+// endsSelect reports a final (possibly labeled) select: its V lowering is an
+// if-chain or loop that V does not see as terminating.
+func endsSelect(list []ast.Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	st := list[len(list)-1]
+	if l, ok := st.(*ast.LabeledStmt); ok {
+		st = l.Stmt
+	}
+	_, ok := st.(*ast.SelectStmt)
+	return ok
 }

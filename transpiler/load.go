@@ -77,9 +77,7 @@ var skipFiles = map[string]bool{
 // OS facilities go2v does not map yet. Calling them from translated code
 // fails at V compile time.
 var skipFuncs = map[string]bool{
-	"go/parser.ParseDir":       true,
-	"bufio.Writer.WriteString": true, // nil compare on the io.StringWriter shim interface (see nilface)
-	"bufio.Writer.WriteRune":   true, // calls WriteString
+	"go/parser.ParseDir": true,
 	// fnv's 128-bit variants: New128 returns a pointer to a stack fixed
 	// array, which V cannot heap-allocate (dangles after return)
 	"hash/fnv.New128":   true,
