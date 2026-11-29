@@ -482,6 +482,9 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			return t.fmtFinish(t.dynTypeName(x, tt), false, f)
 		case 'p':
 			t.imports["go2v"] = true
+			if name := t.pptrHelper(tt); name != "" {
+				return t.fmtFinish("'0x' + u64("+name+"("+x+")).hex()", false, f)
+			}
 			return t.fmtFinish("'0x' + u64(go2v.ikey("+x+")).hex()", false, f)
 		}
 		return t.fmtIface(x, tt, verb, plus, f)
@@ -1053,6 +1056,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 	case 'p':
 		if types.IsInterface(tt) {
 			t.imports["go2v"] = true
+			if name := t.pptrHelper(tt); name != "" {
+				return "'0x' + u64(" + name + "(" + x + ")).hex()"
+			}
 			return "'0x' + u64(go2v.ikey(" + x + ")).hex()"
 		}
 		return "'0x' + u64(voidptr(" + x + ")).hex()"
