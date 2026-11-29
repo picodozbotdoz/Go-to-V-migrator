@@ -197,6 +197,23 @@ pub fn new_str_reader(s string) &StrReader {
 	}
 }
 
+// read mirrors strings.Reader.Read for the go_io.Reader shim interface.
+pub fn (mut r StrReader) read(mut p []u8) !int {
+	if r.i >= r.s.len {
+		return error('EOF')
+	}
+	if p.len == 0 {
+		return 0
+	}
+	mut n := 0
+	for n < p.len && r.i < r.s.len {
+		p[n] = r.s[r.i]
+		r.i++
+		n++
+	}
+	return n
+}
+
 pub fn (mut r StrReader) read_byte() !u8 {
 	r.prev = -1
 	if r.i >= r.s.len {

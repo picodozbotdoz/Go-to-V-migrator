@@ -345,8 +345,11 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			// i64-cast when V cannot format the type directly
 			vt := t.vType(tt)
 			vx := x
-			if _, named := tt.(*types.Named); named || vt == "rune" || vt == "u8" {
+			if _, named := tt.(*types.Named); named || vt == "u8" {
 				vx = "i64(" + x + ")"
+			}
+			if vt == "rune" {
+				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			switch verb {
 			case 'c':
@@ -986,12 +989,15 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 	case 'd':
 		if basic != nil && basic.Info()&types.IsInteger != 0 {
 			vx := x
-			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
+			if _, named := tt.(*types.Named); named || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+			}
+			if t.vType(tt) == "rune" {
+				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			if strings.Contains(p.flags, "+") {
 				t.addHelper("plus", "fn go2v_plus(n i64) string {\n\treturn if n >= 0 { '+' + n.str() } else { n.str() }\n}\n")
-				return t.fmtFinish("go2v_plus(i64("+x+"))", false, f)
+				return t.fmtFinish("go2v_plus(i64(int("+x+")))", false, f)
 			}
 			if f.plain() {
 				return vx + ".str()"

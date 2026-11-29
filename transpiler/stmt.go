@@ -15,9 +15,35 @@ func newBuf() *bytes.Buffer { return &bytes.Buffer{} }
 func decodeRune(s string) (rune, int) { return utf8.DecodeRuneInString(s) }
 
 func (t *pkgT) stmtList(list []ast.Stmt) {
-	for _, s := range list {
+	for i := 0; i < len(list); i++ {
+		s := list[i]
 		if t.consumed[s] {
 			continue
+		}
+		if ls, ok := s.(*ast.LabeledStmt); ok {
+			if obj, ok2 := t.redoAt(list, i); ok2 {
+				// Go jumps backward to the label; V's goto misjumps across
+				// blocks, so run [i..end] as a labeled loop: falling in
+				// enters it, each goto becomes `continue label` (labeled, so
+				// switch-lowering pseudo-loops cannot capture it).
+				vlbl := t.objName(obj)
+				t.p("%s: for {", vlbl)
+				t.ind++
+				saved := t.redoVLabel
+				t.redoVLabel = vlbl
+				t.redoWrapped = true
+				t.stmt(ls.Stmt)
+				for _, rs := range list[i+1:] {
+					if t.consumed[rs] {
+						continue
+					}
+					t.stmt(rs)
+				}
+				t.redoVLabel = saved
+				t.ind--
+				t.p("}")
+				return
+			}
 		}
 		t.stmt(s)
 	}
@@ -27,6 +53,113 @@ func (t *pkgT) block(list []ast.Stmt) {
 	t.ind++
 	t.stmtList(list)
 	t.ind--
+}
+
+// redoAt reports whether the LabeledStmt at list[i] is the target of backward
+// gotos later in the same list, in a shape that can safely become a
+// `for { ... continue ... }` wrapper: every goto to the label lies outside
+// any loop, no other labels/gotos or labeled branches are involved, and the
+// list ends in a return so the loop cannot fall off its end.
+func (t *pkgT) redoAt(list []ast.Stmt, i int) (types.Object, bool) {
+	ls, ok := list[i].(*ast.LabeledStmt)
+	if !ok {
+		return nil, false
+	}
+	obj := t.info.Defs[ls.Label]
+	if obj == nil {
+		return nil, false
+	}
+	if !terminates(list[i:]) {
+		// the wrapper loop must not fall off its end
+		return nil, false
+	}
+	if len(t.gotosTo(list, 0, i, obj)) > 0 {
+		return nil, false
+	}
+	sites := t.gotosTo(list, i, len(list), obj)
+	if len(sites) == 0 {
+		return nil, false
+	}
+	if !t.redoSafeStmts(list[i:], obj) {
+		return nil, false
+	}
+	return obj, true
+}
+
+// gotosTo collects GotoStmts targeting obj within list[lo:hi].
+func (t *pkgT) gotosTo(list []ast.Stmt, lo, hi int, obj types.Object) []*ast.BranchStmt {
+	var out []*ast.BranchStmt
+	for k := lo; k < hi; k++ {
+		ast.Inspect(list[k], func(n ast.Node) bool {
+			if g, ok := n.(*ast.BranchStmt); ok && g.Tok == token.GOTO && g.Label != nil && t.objName(t.info.Uses[g.Label]) == t.objName(obj) {
+				out = append(out, g)
+			}
+			return true
+		})
+	}
+	return out
+}
+
+// redoSafeStmts checks the region that will become the wrapper loop body:
+// no goto may sit inside a loop (V's continue would bind to that loop
+// instead), no goto may leave for another label, and no labeled break or
+// continue may appear (the wrapper would capture it).
+func (t *pkgT) redoSafeStmts(list []ast.Stmt, obj types.Object) bool {
+	var walkStmt func(s ast.Stmt, inLoop bool) bool
+	var walkStmts func(list []ast.Stmt, inLoop bool) bool
+	walkStmts = func(list []ast.Stmt, inLoop bool) bool {
+		for _, s := range list {
+			if !walkStmt(s, inLoop) {
+				return false
+			}
+		}
+		return true
+	}
+	walkStmt = func(s ast.Stmt, inLoop bool) bool {
+		switch st := s.(type) {
+		case *ast.BranchStmt:
+			if st.Tok == token.GOTO {
+				// a goto inside a loop would re-bind V's continue to that
+				// loop; gotos to other labels are not handled here
+				used := t.info.Uses[st.Label]
+				return !inLoop && used != nil && t.objName(used) == t.objName(obj)
+			}
+			return st.Label == nil // labeled break/continue would mis-bind
+		case *ast.LabeledStmt:
+			return walkStmt(st.Stmt, inLoop)
+		case *ast.BlockStmt:
+			return walkStmts(st.List, inLoop)
+		case *ast.IfStmt:
+			return walkStmts(st.Body.List, inLoop) && (st.Else == nil || walkStmt(st.Else, inLoop))
+		case *ast.ForStmt:
+			return walkStmts(st.Body.List, true)
+		case *ast.RangeStmt:
+			return walkStmts(st.Body.List, true)
+		case *ast.SwitchStmt:
+			for _, c := range st.Body.List {
+				if cc, ok := c.(*ast.CaseClause); ok && !walkStmts(cc.Body, inLoop) {
+					return false
+				}
+			}
+			return true
+		case *ast.TypeSwitchStmt:
+			for _, c := range st.Body.List {
+				if cc, ok := c.(*ast.CaseClause); ok && !walkStmts(cc.Body, inLoop) {
+					return false
+				}
+			}
+			return true
+		case *ast.SelectStmt:
+			for _, c := range st.Body.List {
+				if cc, ok := c.(*ast.CommClause); ok && !walkStmts(cc.Body, inLoop) {
+					return false
+				}
+			}
+			return true
+		}
+		return true
+	}
+	return walkStmts(list, false)
 }
 
 func (t *pkgT) stmt(s ast.Stmt) {
@@ -88,6 +221,11 @@ func (t *pkgT) stmt(s ast.Stmt) {
 		case token.CONTINUE:
 			t.p("continue%s", lbl)
 		case token.GOTO:
+			if t.redoVLabel != "" && lbl == " "+t.redoVLabel {
+				t.p("continue %s", t.redoVLabel) // re-enter the wrapper loop
+				return
+			}
+			t.warn(s, "goto may miscompile in V (backward jumps and jumps over declarations are broken)")
 			t.p("goto%s", lbl)
 		case token.FALLTHROUGH:
 			t.warn(s, "fallthrough not supported here")

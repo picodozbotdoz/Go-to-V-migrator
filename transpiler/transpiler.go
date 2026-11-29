@@ -73,6 +73,9 @@ type pkgT struct {
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
 	callFun        ast.Expr              // the Fun of the call being rendered
+	redoVLabel     string                // V loop name standing in for a backward goto label
+	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
+	slicedArrays   map[string]bool       // Go fixed arrays sliced in this package (lowered to V slices)
 }
 
 func (t *pkgT) markDerefd(o types.Object) {
@@ -261,8 +264,39 @@ func (t *pkgT) isMapped(path string) bool {
 // analyze names objects and infers mutability and error handling. All
 // packages are analyzed before any is emitted, so facts found in a later
 // package (an implementer's mutable receiver) reach earlier ones.
+// findSlicedArrays records anonymous fixed-array types that the package
+// slices anywhere. V cannot slice into a fixed array without copying, but
+// Go slices alias the original storage (e.g. buf[b:e] handed to a reader),
+// so those arrays are lowered to V slices of the same length.
+func (t *pkgT) findSlicedArrays() {
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			sl, ok := n.(*ast.SliceExpr)
+			if !ok {
+				return true
+			}
+			at, ok := t.typeOf(sl.X).(*types.Array)
+			if !ok {
+				return true
+			}
+			if t.slicedArrays == nil {
+				t.slicedArrays = map[string]bool{}
+			}
+			t.slicedArrays[types.TypeString(at, nil)] = true
+			return true
+		})
+	}
+}
+
+// loweredArray reports whether this anonymous fixed array must become a
+// V slice (see findSlicedArrays).
+func (t *pkgT) loweredArray(x *types.Array) bool {
+	return t.slicedArrays[types.TypeString(x, nil)]
+}
+
 func (t *pkgT) analyze() {
 	t.assignPackage()
+	t.findSlicedArrays()
 	for _, f := range t.files {
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok {
@@ -739,6 +773,9 @@ func derefType(tt types.Type) types.Type {
 
 // fieldDefault gives a default for field types V cannot zero-initialise.
 func (t *pkgT) fieldDefault(tt types.Type) string {
+	if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
+		return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
+	}
 	if _, ok := isPMap(tt); ok {
 		return "unsafe { nil }" // nil map
 	}
@@ -1250,7 +1287,16 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 	}
 	t.emitDeferSetup(d.Body)
+	savedRedo := t.redoVLabel // labels do not reach into other function bodies
+	t.redoVLabel = ""
+	t.redoWrapped = false
 	t.stmtList(d.Body.List)
+	t.redoVLabel = savedRedo
+	if t.redoWrapped {
+		// the wrapper is a breakable-looking `for {}`: V demands a terminator
+		t.p("panic('go2v: unreachable')")
+		t.redoWrapped = false
+	}
 	if len(ctx.named) > 0 && !terminates(d.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
 	} else if sig.Results().Len() > 0 && endsInfiniteFor(d.Body.List) {

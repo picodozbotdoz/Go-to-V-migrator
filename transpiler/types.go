@@ -73,6 +73,10 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Slice:
 		return "[]" + t.elemType(x.Elem())
 	case *types.Array:
+		if t.loweredArray(x) {
+			// V slices alias like Go; fixed arrays cannot (see findSlicedArrays)
+			return "[]" + t.elemType(x.Elem())
+		}
 		return fmt.Sprintf("[%d]%s", x.Len(), t.elemType(x.Elem()))
 	case *types.Map:
 		if pm, ok := isPMap(x); ok {
@@ -318,6 +322,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return t.vType(tt) + "{}"
 	case *types.Array:
+		if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
+			return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
+		}
 		return t.vType(tt) + "{}"
 	case *types.Struct:
 		return t.vType(tt) + "{}"

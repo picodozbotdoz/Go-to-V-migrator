@@ -13,6 +13,7 @@ var stdMutCalls = map[string]bool{
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
+	"io.Reader.Read": true, // shim interface: read(mut p []u8)
 }
 
 // stdMutMethods lists stdlib methods with mutable receivers.
