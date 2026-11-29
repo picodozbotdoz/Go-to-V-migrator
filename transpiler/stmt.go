@@ -264,9 +264,24 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 
 // emitStore assigns val to an lvalue.
 func (t *pkgT) emitStore(l ast.Expr, val string) {
+	if st, ok := ast.Unparen(l).(*ast.StarExpr); ok && t.derefdIdent(st.X) {
+		t.p("%s = %s", t.expr(st.X), val)
+		return
+	}
 	if st, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+		if strings.HasPrefix(val, "unsafe { ") && strings.HasSuffix(val, " }") {
+			val = val[len("unsafe { ") : len(val)-2]
+		}
 		t.p("unsafe { *%s = %s }", t.expr(st.X), val)
 		return
+	}
+	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
+		switch ast.Unparen(l).(type) {
+		case *ast.IndexExpr, *ast.SelectorExpr:
+			// V cannot prove the pointer escapes to the heap
+			t.p("unsafe { %s = %s }", t.expr(l), val)
+			return
+		}
 	}
 	t.p("%s = %s", t.expr(l), val)
 }
@@ -369,6 +384,12 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 	}
 	ty := t.typeOf(r.Type)
 	tyName := t.matchTypeName(ty)
+	box, boxed := t.errBoxOf(ty)
+	if boxed && isErrorType(t.typeOf(r.X)) {
+		tyName = box
+	} else {
+		boxed = false
+	}
 	op := "="
 	if define {
 		op = ":="
@@ -380,8 +401,11 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 	}
 	if vName != "_" {
 		val := x
-		if _, isPtr := ty.(*types.Pointer); !isPtr && !types.IsInterface(ty) {
-			val = "*" + x // smart casts of interfaces yield references
+		if _, isStruct := ty.Underlying().(*types.Struct); isStruct {
+			val = "*" + x // smart casts of interfaces to structs yield references
+		}
+		if boxed {
+			val = x + ".v"
 		}
 		t.p("%s %s if %s is %s { %s } else { %s }", vName, op, x, tyName, val, t.zeroValue(ty))
 	}
@@ -631,6 +655,9 @@ func (t *pkgT) errKind(e ast.Expr) int {
 }
 
 func (t *pkgT) errExpr(e ast.Expr) string {
+	if tv := t.info.Types[e]; tv.Type != nil && !types.IsInterface(tv.Type) {
+		return t.toError(t.expr(e), tv.Type)
+	}
 	return t.expr(e)
 }
 
@@ -1007,7 +1034,7 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 		var conds []string
 		for _, e := range cc.List {
 			if s.Tag == nil {
-				conds = append(conds, t.expr(e))
+				conds = append(conds, t.condOperand(e))
 			} else {
 				conds = append(conds, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
 			}
@@ -1055,7 +1082,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 		var conds []string
 		for _, e := range cc.List {
 			if s.Tag == nil {
-				conds = append(conds, t.expr(e))
+				conds = append(conds, t.condOperand(e))
 			} else {
 				conds = append(conds, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
 			}
@@ -1144,6 +1171,10 @@ func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
 				t.warn(e, "case nil in type switch not supported")
 				continue
 			}
+			if box, ok := t.errBoxOf(t.typeOf(e)); ok && isErrorType(t.typeOf(x)) {
+				names = append(names, box)
+				continue
+			}
 			names = append(names, t.matchTypeName(t.typeOf(e)))
 		}
 		if len(names) == 0 {
@@ -1153,7 +1184,11 @@ func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
 		t.ind++
 		if bind != nil {
 			if obj := t.info.Implicits[cc]; obj != nil && t.usedIn(obj, cc.Body) {
-				t.p("%s", t.defineLine(obj, subj))
+				val := subj
+				if _, ok := t.errBoxOf(obj.Type()); ok && len(cc.List) == 1 && isErrorType(t.typeOf(x)) {
+					val += ".v"
+				}
+				t.p("%s", t.defineLine(obj, val))
 			}
 		}
 		t.stmtList(cc.Body)
@@ -1409,4 +1444,13 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 	}
 	t.ind--
 	t.p("}")
+}
+
+// condOperand renders e for joining with ||, parenthesising && chains.
+func (t *pkgT) condOperand(e ast.Expr) string {
+	s := t.expr(e)
+	if b, ok := ast.Unparen(e).(*ast.BinaryExpr); ok && b.Op == token.LAND {
+		return "(" + s + ")"
+	}
+	return s
 }

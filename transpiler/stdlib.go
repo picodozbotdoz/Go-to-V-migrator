@@ -50,6 +50,7 @@ var stdFuncs = map[string]string{
 	"strconv.Atoi":                   "strconv.atoi($0)",
 	"strconv.ParseInt":               "strconv.parse_int($0, $1, $2)",
 	"strconv.ParseFloat":             "strconv.atof64($0)",
+	"strconv.ParseUint":              "strconv.parse_uint($0, $1, $2)",
 	"strconv.FormatInt":              "strconv.format_int($0, $1)",
 	"strconv.Quote":                  "go2v_quote($0)",
 	"strconv.FormatBool":             "$0.str()",
@@ -104,6 +105,9 @@ var stdHelpers = map[string]string{
 // stdCall translates calls into stdlib packages.
 func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	key := path + "." + name
+	if t.isTranslated(path) {
+		return "", false
+	}
 	switch key {
 	case "fmt.Println":
 		return "println(" + t.sprint(c.Args, true) + ")", true
@@ -150,6 +154,9 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		}
 		t.warn(c, "fmt.%s to arbitrary writer not supported yet", name)
 		return "print(" + s + ")", true
+	case "sort.Sort", "sort.Stable":
+		t.addHelper("sortsort", "fn go2v_sort_sort[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j, j - 1); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
+		return "go2v_sort_sort(mut " + t.expr(c.Args[0]) + ")", true
 	case "strings.Replace":
 		if n, ok := constInt(t.info.Types[c.Args[3]]); ok && n < 0 {
 			return t.expr(c.Args[0]) + ".replace(" + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
@@ -194,7 +201,7 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	}
 	tmpl, ok := stdFuncs[key]
 	if !ok {
-		if isStdPkg(path) {
+		if t.isMapped(path) {
 			t.warn(c, "unmapped stdlib function %s", key)
 		}
 		return "", false
@@ -258,13 +265,13 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 	sig := m.Type().(*types.Signature)
 	rt := derefType(sig.Recv().Type())
 	named, ok := rt.(*types.Named)
-	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg() == t.pkg {
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg() == t.pkg || t.isTranslated(named.Obj().Pkg().Path()) {
 		return "", false
 	}
 	key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + m.Name()
 	tmpl, ok := stdMethods[key]
 	if !ok {
-		if isStdPkg(named.Obj().Pkg().Path()) {
+		if t.isMapped(named.Obj().Pkg().Path()) {
 			t.warn(c, "unmapped stdlib method %s", key)
 		}
 		return "", false
@@ -294,4 +301,15 @@ var stdResultFuncs = map[string]bool{
 var stdZero = map[string]string{
 	"strings.Builder": "strings.new_builder(0)",
 	"bytes.Buffer":    "strings.new_builder(0)",
+}
+
+func hasTemplate(key string) bool {
+	if _, ok := stdFuncs[key]; ok {
+		return true
+	}
+	switch key {
+	case "sort.Sort", "sort.Stable", "sort.Slice", "sort.SliceStable", "strings.Cut", "strings.Replace":
+		return true
+	}
+	return strings.HasPrefix(key, "fmt.")
 }

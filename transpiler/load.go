@@ -1,0 +1,230 @@
+package transpiler
+
+import (
+	"embed"
+	"fmt"
+	"go/ast"
+	"go/build"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io/fs"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// How a Go package reaches the V output.
+type pkgMode int
+
+const (
+	// modeMapped: calls are rewritten to V builtins/modules through the
+	// templates in stdlib.go (fmt, strings, strconv, ...).
+	modeMapped pkgMode = iota
+	// modeShim: a hand-written V module in vlib/ mirrors the Go API under
+	// go2v's naming rules, so call sites translate like any other package.
+	modeShim
+	// modeTranslate: the package is translated from its Go source.
+	modeTranslate
+)
+
+//go:embed vlib
+var vlib embed.FS
+
+// translateStd lists standard-library packages translated from source.
+// Everything outside the standard library is always translated.
+var translateStd = map[string]bool{
+	"go/token":     true,
+	"go/scanner":   true,
+	"unicode/utf8": true,
+}
+
+// Package is one Go package of a program.
+type Package struct {
+	Path  string
+	Dir   string
+	Mode  pkgMode
+	VMod  string // V module name ("main" for the root command)
+	Files []*ast.File
+	Types *types.Package
+	Info  *types.Info // only for translated packages
+}
+
+// Program is a type-checked Go package together with its dependencies.
+type Program struct {
+	Fset   *token.FileSet
+	Root   *Package
+	Pkgs   []*Package // translated + shim packages, dependencies first
+	byPath map[string]*Package
+	ctxt   build.Context
+	vmods  map[string]string // V module name -> import path
+	errs   []error
+
+	// state shared by all package translations (keyed by globally unique objects)
+	names     map[types.Object]string
+	mutRecv   map[*types.Func]bool
+	mutParam  map[types.Object]bool
+	heapTypes map[types.Object]bool
+}
+
+// Load type-checks the package in dir and everything it imports, from source.
+func Load(dir string) (*Program, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
+		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{},
+		heapTypes: map[types.Object]bool{}}
+	p.ctxt = build.Default
+	p.ctxt.CgoEnabled = false
+	bp, err := p.ctxt.ImportDir(abs, 0)
+	if err != nil {
+		return nil, err
+	}
+	root, err := p.load(bp, abs)
+	if err != nil {
+		return nil, err
+	}
+	p.Root = root
+	if len(p.errs) > 0 {
+		return nil, p.errs[0]
+	}
+	return p, nil
+}
+
+func isStdPath(path string) bool {
+	return !strings.Contains(strings.SplitN(path, "/", 2)[0], ".")
+}
+
+func (p *Program) modeOf(bp *build.Package) pkgMode {
+	if !bp.Goroot || translateStd[bp.ImportPath] {
+		return modeTranslate
+	}
+	if hasShim(stdVMod(bp.ImportPath)) {
+		return modeShim
+	}
+	return modeMapped
+}
+
+func hasShim(vmod string) bool {
+	_, err := fs.Stat(vlib, "vlib/"+vmod)
+	return err == nil
+}
+
+// stdVMod names the V module for a standard-library import path:
+// go/token -> go_token, sync/atomic -> go_sync_atomic.
+func stdVMod(path string) string {
+	s := strings.ReplaceAll(path, "/", "_")
+	if !strings.HasPrefix(s, "go_") {
+		s = "go_" + s
+	}
+	return s
+}
+
+func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
+	if isRoot && bp.Name == "main" {
+		return "main"
+	}
+	var base string
+	if bp.Goroot {
+		base = stdVMod(bp.ImportPath)
+	} else {
+		base = safeIdent(snake(strings.ReplaceAll(path.Base(bp.ImportPath), "-", "_")))
+		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
+			base = "pkg_" + base
+		}
+	}
+	name := base
+	for i := 2; p.vmods[name] != "" && p.vmods[name] != bp.ImportPath; i++ {
+		name = fmt.Sprintf("%s%d", base, i)
+	}
+	p.vmods[name] = bp.ImportPath
+	return name
+}
+
+// Import implements types.ImporterFrom.
+func (p *Program) Import(path string) (*types.Package, error) {
+	return p.ImportFrom(path, "", 0)
+}
+
+func (p *Program) ImportFrom(ipath, dir string, _ types.ImportMode) (*types.Package, error) {
+	if ipath == "unsafe" {
+		return types.Unsafe, nil
+	}
+	if ipath == "C" {
+		return nil, fmt.Errorf("cgo is not supported")
+	}
+	bp, err := p.ctxt.Import(ipath, dir, 0)
+	if err != nil {
+		return nil, err
+	}
+	if pk := p.byPath[bp.ImportPath]; pk != nil {
+		if pk.Types == nil {
+			return nil, fmt.Errorf("import cycle through %s", bp.ImportPath)
+		}
+		return pk.Types, nil
+	}
+	pk, err := p.load(bp, bp.Dir)
+	if err != nil {
+		return nil, err
+	}
+	return pk.Types, nil
+}
+
+func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
+	isRoot := p.Root == nil && len(p.byPath) == 0
+	pk := &Package{Path: bp.ImportPath, Dir: dir, Mode: p.modeOf(bp)}
+	if isRoot {
+		pk.Mode = modeTranslate
+	}
+	p.byPath[bp.ImportPath] = pk
+	names := append([]string{}, bp.GoFiles...)
+	sort.Strings(names)
+	mode := parser.ParseComments
+	if pk.Mode != modeTranslate {
+		mode = parser.SkipObjectResolution
+	}
+	for _, n := range names {
+		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), nil, mode)
+		if err != nil {
+			return nil, err
+		}
+		pk.Files = append(pk.Files, f)
+	}
+	conf := types.Config{Importer: p, Sizes: types.SizesFor("gc", "amd64")}
+	if pk.Mode == modeTranslate {
+		pk.Info = &types.Info{
+			Types:      map[ast.Expr]types.TypeAndValue{},
+			Defs:       map[*ast.Ident]types.Object{},
+			Uses:       map[*ast.Ident]types.Object{},
+			Implicits:  map[ast.Node]types.Object{},
+			Selections: map[*ast.SelectorExpr]*types.Selection{},
+			Scopes:     map[ast.Node]*types.Scope{},
+			Instances:  map[*ast.Ident]types.Instance{},
+		}
+	} else {
+		conf.IgnoreFuncBodies = true
+		// std internals may use features the default Go version disallows
+		conf.Error = func(error) {}
+	}
+	tp, err := conf.Check(bp.ImportPath, p.Fset, pk.Files, pk.Info)
+	if err != nil && pk.Mode == modeTranslate {
+		return nil, err
+	}
+	pk.Types = tp
+	if pk.Mode != modeMapped {
+		pk.VMod = p.vmodFor(bp, isRoot)
+		p.Pkgs = append(p.Pkgs, pk)
+	}
+	return pk, nil
+}
+
+// pkgOf returns the program package for a types.Package (nil for unsafe etc).
+func (p *Program) pkgOf(tp *types.Package) *Package {
+	if tp == nil {
+		return nil
+	}
+	return p.byPath[tp.Path()]
+}

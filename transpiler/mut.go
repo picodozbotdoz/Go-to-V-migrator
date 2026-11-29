@@ -33,7 +33,8 @@ func (t *pkgT) analyzeMut() {
 	t.mutParam = map[types.Object]bool{}
 	t.copyParm = map[types.Object]bool{}
 	t.globals = map[types.Object]bool{}
-	t.mutRecvMethods = map[*types.Func]bool{}
+	t.mutRecvMethods = t.prog.mutRecv
+	t.mutParam = t.prog.mutParam
 	params := map[types.Object]paramInfo{}
 	var bodies []ast.Node
 	for _, f := range t.files {
@@ -345,6 +346,10 @@ func (t *pkgT) stdMethodMut(m *types.Func) bool {
 	named, ok := rt.(*types.Named)
 	if !ok || named.Obj().Pkg() == nil {
 		return false
+	}
+	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
+		_, isPtr := sig.Recv().Type().(*types.Pointer)
+		return isPtr
 	}
 	return stdMutMethods[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()]
 }

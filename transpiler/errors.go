@@ -38,13 +38,21 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 	}
 	if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
 		if id, ok := sel.X.(*ast.Ident); ok {
-			if pn, ok := t.info.Uses[id].(*types.PkgName); ok && isStdPkg(pn.Imported().Path()) {
-				return stdResultFuncs[pn.Imported().Path()+"."+sel.Sel.Name]
+			if pn, ok := t.info.Uses[id].(*types.PkgName); ok && !t.isTranslated(pn.Imported().Path()) {
+				key := pn.Imported().Path() + "." + sel.Sel.Name
+				if t.isShim(pn.Imported().Path()) && !hasTemplate(key) {
+					return true
+				}
+				return stdResultFuncs[key]
 			}
 		}
 		if s := t.info.Selections[sel]; s != nil {
-			if named, ok := derefType(s.Recv()).(*types.Named); ok && named.Obj().Pkg() != nil && isStdPkg(named.Obj().Pkg().Path()) {
-				return stdResultFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+sel.Sel.Name]
+			if named, ok := derefType(s.Recv()).(*types.Named); ok && named.Obj().Pkg() != nil && !t.isTranslated(named.Obj().Pkg().Path()) {
+				key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + sel.Sel.Name
+				if t.isShim(named.Obj().Pkg().Path()) && stdMethods[key] == "" {
+					return true
+				}
+				return stdResultFuncs[key]
 			}
 		}
 	}

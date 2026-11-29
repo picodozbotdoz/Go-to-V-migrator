@@ -32,6 +32,18 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	}
 	tv := t.info.Types[e]
 	if tv.Value != nil {
+		var cid *ast.Ident
+		switch x := e.(type) {
+		case *ast.Ident:
+			cid = x
+		case *ast.SelectorExpr:
+			cid = x.Sel
+		}
+		if c, ok := t.info.Uses[cid].(*types.Const); ok && cid != nil {
+			if n, ok := t.foreignConst(c, target); ok {
+				return n
+			}
+		}
 		if _, isNamedConst := e.(*ast.Ident); !isNamedConst || isUntyped(tv.Type) || !types.Identical(tv.Type, target) {
 			tt := target
 			if types.IsInterface(target) {
@@ -44,6 +56,13 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 		}
 	}
 	s := t.expr(e)
+	if isErrorType(target) {
+		if st := t.typeOf(e); st != nil && !types.IsInterface(st) {
+			if _, ok := t.errBoxOf(st); ok {
+				return t.toError(s, st)
+			}
+		}
+	}
 	if alias {
 		switch target.Underlying().(type) {
 		case *types.Slice, *types.Map:
@@ -86,10 +105,17 @@ func (t *pkgT) expr(e ast.Expr) string {
 		tv := t.info.Types[x]
 		return t.constLit(tv.Value, tv.Type)
 	case *ast.ParenExpr:
-		return "(" + t.expr(x.X) + ")"
+		in := t.expr(x.X)
+		if isIdentLike(in) {
+			return in
+		}
+		return "(" + in + ")"
 	case *ast.SelectorExpr:
 		return t.selector(x)
 	case *ast.StarExpr:
+		if t.derefdIdent(x.X) {
+			return t.expr(x.X)
+		}
 		return "*" + t.expr(x.X)
 	case *ast.UnaryExpr:
 		return t.unary(x)
@@ -138,6 +164,9 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.FuncLit:
 		return t.funcLit(x)
 	case *ast.TypeAssertExpr:
+		if box, ok := t.errBoxOf(t.typeOf(x.Type)); ok && isErrorType(t.typeOf(x.X)) {
+			return "(" + t.expr(x.X) + " as " + box + ").v"
+		}
 		return "(" + t.expr(x.X) + " as " + t.matchTypeName(t.typeOf(x.Type)) + ")"
 	case *ast.KeyValueExpr:
 		return t.expr(x.Key) + ": " + t.expr(x.Value)
@@ -184,8 +213,7 @@ func (t *pkgT) ident(x *ast.Ident) string {
 		return x.Name
 	case *types.Func:
 		if o.Pkg() != nil && o.Pkg() != t.pkg {
-			mod := safeIdent(snake(o.Pkg().Name()))
-			t.imports[mod] = true
+			mod := t.modRef(o.Pkg())
 			return mod + "." + t.objName(obj)
 		}
 	case *types.Var:
@@ -193,8 +221,7 @@ func (t *pkgT) ident(x *ast.Ident) string {
 			return t.objName(obj) + ".v"
 		}
 		if o.Pkg() != nil && o.Pkg() != t.pkg && o.Parent() == o.Pkg().Scope() {
-			mod := safeIdent(snake(o.Pkg().Name()))
-			t.imports[mod] = true
+			mod := t.modRef(o.Pkg())
 			return mod + "." + t.objName(obj)
 		}
 	}
@@ -207,7 +234,9 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 			obj := t.info.Uses[x.Sel]
 			if c, ok := obj.(*types.Const); ok {
 				tv := t.info.Types[x]
-				_ = c
+				if n, ok := t.foreignConst(c, tv.Type); ok {
+					return n
+				}
 				return t.constLit(tv.Value, tv.Type)
 			}
 			key := pn.Imported().Path() + "." + x.Sel.Name
@@ -215,11 +244,10 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				t.needImportsFor(v)
 				return v
 			}
-			if isStdPkg(pn.Imported().Path()) {
+			if t.isMapped(pn.Imported().Path()) {
 				t.warn(x, "unmapped stdlib symbol %s", key)
 			}
-			mod := safeIdent(snake(pn.Imported().Name()))
-			t.imports[mod] = true
+			mod := t.modRef(pn.Imported())
 			return mod + "." + t.objName(obj)
 		}
 	}
@@ -239,10 +267,6 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		return recv + "." + t.objName(sel.Obj())
 	}
 	return t.expr(x.X) + "." + safeIdent(snake(x.Sel.Name))
-}
-
-func isStdPkg(path string) bool {
-	return !strings.Contains(strings.SplitN(path, "/", 2)[0], ".")
 }
 
 func (t *pkgT) needImportsFor(v string) {
@@ -437,7 +461,9 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 		}
 		s := t.valueExpr(a, pt, false)
-		if pv != nil && t.mutParam[pv] {
+		if i == 0 && t.shimMutCall(c) {
+			s = "mut " + s
+		} else if pv != nil && t.mutParam[pv] {
 			if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
 				s = t.expr(u.X)
 			}
@@ -863,4 +889,49 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	body := t.out.String()
 	t.fn, t.out, t.ind = saved, savedOut, savedInd
 	return "fn " + capList(caps) + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
+}
+
+// isIdentLike reports whether s is a plain (possibly dotted) identifier.
+func isIdentLike(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if r == '_' || r == '.' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// foreignConst renders a reference to a constant of another translated
+// package by name when its V type matches the use (needed in match arms).
+func (t *pkgT) foreignConst(c *types.Const, use types.Type) (string, bool) {
+	pk := t.prog.pkgOf(c.Pkg())
+	if pk == nil || pk.Mode != modeTranslate || c.Pkg() == t.pkg || !c.Exported() || use == nil {
+		return "", false
+	}
+	if isUntyped(c.Type()) {
+		if _, named := use.(*types.Named); named || t.vType(use) != t.vType(types.Default(c.Type())) {
+			return "", false
+		}
+	} else if !types.Identical(c.Type(), use) {
+		return "", false
+	}
+	return t.modRef(c.Pkg()) + "." + t.objName(c), true
+}
+
+// shimMutCall reports whether c calls a shim function whose first argument
+// is mutated (declared `mut` in the V shim).
+func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
+	sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	f, ok := t.info.Uses[sel.Sel].(*types.Func)
+	if !ok || f.Pkg() == nil || !t.isShim(f.Pkg().Path()) {
+		return false
+	}
+	return stdMutCalls[f.Pkg().Path()+"."+f.Name()]
 }
