@@ -1,0 +1,270 @@
+package transpiler
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+)
+
+// errPattern describes `x, err := call; if err != nil { body }` folded into
+// `x := call or { body }` (or `call!` when body only propagates err).
+type errPattern struct {
+	assign *ast.AssignStmt // nil for if-init form
+	ifs    *ast.IfStmt
+	errObj types.Object
+}
+
+// isResultCall reports whether e is a call whose Go signature ends in error.
+func (t *pkgT) isResultCall(e ast.Expr) bool {
+	c, ok := ast.Unparen(e).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	tv, ok := t.info.Types[c.Fun]
+	if !ok || tv.IsType() {
+		return false
+	}
+	sig, ok := tv.Type.Underlying().(*types.Signature)
+	if !ok {
+		return false
+	}
+	if id, ok := ast.Unparen(c.Fun).(*ast.Ident); ok {
+		if _, b := t.info.Uses[id].(*types.Builtin); b {
+			return false
+		}
+	}
+	if !isResultSig(sig) {
+		return false
+	}
+	if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
+		if id, ok := sel.X.(*ast.Ident); ok {
+			if pn, ok := t.info.Uses[id].(*types.PkgName); ok && isStdPkg(pn.Imported().Path()) {
+				return stdResultFuncs[pn.Imported().Path()+"."+sel.Sel.Name]
+			}
+		}
+		if s := t.info.Selections[sel]; s != nil {
+			if named, ok := derefType(s.Recv()).(*types.Named); ok && named.Obj().Pkg() != nil && isStdPkg(named.Obj().Pkg().Path()) {
+				return stdResultFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+sel.Sel.Name]
+			}
+		}
+	}
+	return true
+}
+
+func (t *pkgT) identObj(e ast.Expr) types.Object {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok {
+		return nil
+	}
+	if o := t.info.Uses[id]; o != nil {
+		return o
+	}
+	return t.info.Defs[id]
+}
+
+// errNilCheck matches `err != nil` and returns err's object.
+func (t *pkgT) errNilCheck(cond ast.Expr) types.Object {
+	be, ok := ast.Unparen(cond).(*ast.BinaryExpr)
+	if !ok || be.Op != token.NEQ {
+		return nil
+	}
+	if id, ok := be.Y.(*ast.Ident); !ok || id.Name != "nil" {
+		return nil
+	}
+	obj := t.identObj(be.X)
+	if obj == nil || !isErrorType(obj.Type()) {
+		return nil
+	}
+	return obj
+}
+
+// resultAssignErr returns the error object assigned by a result-call assignment.
+func (t *pkgT) resultAssignErr(s ast.Stmt) (*ast.AssignStmt, types.Object) {
+	as, ok := s.(*ast.AssignStmt)
+	if !ok || len(as.Rhs) != 1 || !t.isResultCall(as.Rhs[0]) {
+		return nil, nil
+	}
+	last := as.Lhs[len(as.Lhs)-1]
+	obj := t.identObj(last)
+	if obj == nil {
+		return nil, nil
+	}
+	return as, obj
+}
+
+func (t *pkgT) analyzeErrors() {
+	t.errVar = map[types.Object]bool{}
+	t.consumed = map[ast.Node]bool{}
+	t.patterns = map[ast.Stmt]*errPattern{}
+	okIdents := map[*ast.Ident]bool{}
+	var cands []*errPattern
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			var list []ast.Stmt
+			switch b := n.(type) {
+			case *ast.BlockStmt:
+				list = b.List
+			case *ast.CaseClause:
+				list = b.Body
+			case *ast.CommClause:
+				list = b.Body
+			default:
+				return true
+			}
+			for i, s := range list {
+				// if-init form
+				if ifs, ok := s.(*ast.IfStmt); ok && ifs.Init != nil && ifs.Else == nil {
+					if as, obj := t.resultAssignErr(ifs.Init); as != nil && t.errNilCheck(ifs.Cond) == obj && len(as.Lhs) == 1 {
+						cands = append(cands, &errPattern{assign: as, ifs: ifs, errObj: obj})
+						continue
+					}
+				}
+				as, obj := t.resultAssignErr(s)
+				if as == nil || i+1 >= len(list) {
+					continue
+				}
+				ifs, ok := list[i+1].(*ast.IfStmt)
+				if !ok || ifs.Init != nil || ifs.Else != nil || t.errNilCheck(ifs.Cond) != obj || !terminates(ifs.Body.List) {
+					continue
+				}
+				cands = append(cands, &errPattern{assign: as, ifs: ifs, errObj: obj})
+			}
+			return true
+		})
+	}
+	for _, c := range cands {
+		okIdents[c.assign.Lhs[len(c.assign.Lhs)-1].(*ast.Ident)] = true
+		okIdents[ast.Unparen(c.ifs.Cond).(*ast.BinaryExpr).X.(*ast.Ident)] = true
+		// references in the body become V's implicit `err`, unless assigned
+		ast.Inspect(c.ifs.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.FuncLit:
+				return false
+			case *ast.AssignStmt:
+				for _, l := range x.Lhs {
+					if t.identObj(l) == c.errObj {
+						t.errVar[c.errObj] = true
+					}
+				}
+			case *ast.Ident:
+				if t.info.Uses[x] == c.errObj {
+					okIdents[x] = true
+				}
+			}
+			return true
+		})
+	}
+	// any other reference to an error variable requires a real V variable
+	for id, obj := range t.info.Uses {
+		if obj != nil && isErrorType(obj.Type()) && !okIdents[id] {
+			if v, ok := obj.(*types.Var); ok && !v.IsField() && obj.Parent() != t.pkg.Scope() && obj.Parent() != types.Universe {
+				t.errVar[obj] = true
+			}
+		}
+	}
+	for _, c := range cands {
+		if t.errVar[c.errObj] {
+			continue
+		}
+		if c.assign != nil && c.ifs.Init == c.assign {
+			t.patterns[c.ifs] = c
+		} else {
+			t.patterns[c.assign] = c
+			t.consumed[c.ifs] = true
+		}
+	}
+}
+
+// terminates reports whether a statement list always leaves the block.
+func terminates(list []ast.Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	switch s := list[len(list)-1].(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.BranchStmt:
+		return s.Tok == token.BREAK || s.Tok == token.CONTINUE || s.Tok == token.GOTO
+	case *ast.ExprStmt:
+		if c, ok := s.X.(*ast.CallExpr); ok {
+			switch f := c.Fun.(type) {
+			case *ast.Ident:
+				return f.Name == "panic"
+			case *ast.SelectorExpr:
+				if x, ok := f.X.(*ast.Ident); ok {
+					n := x.Name + "." + f.Sel.Name
+					return n == "os.Exit" || n == "log.Fatal" || n == "log.Fatalf" || n == "log.Fatalln" || n == "log.Panic" || n == "log.Panicf"
+				}
+			}
+		}
+	case *ast.BlockStmt:
+		return terminates(s.List)
+	case *ast.IfStmt:
+		if s.Else == nil {
+			return false
+		}
+		if !terminates(s.Body.List) {
+			return false
+		}
+		switch e := s.Else.(type) {
+		case *ast.BlockStmt:
+			return terminates(e.List)
+		case *ast.IfStmt:
+			return terminates([]ast.Stmt{e})
+		}
+	case *ast.ForStmt:
+		return s.Cond == nil && !hasBreak(s.Body)
+	}
+	return false
+}
+
+func hasBreak(b *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(b, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.BREAK {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
+}
+
+// isPropagateOnly reports whether body is just `return zero..., err`.
+func (t *pkgT) isPropagateOnly(body *ast.BlockStmt, errObj types.Object) bool {
+	if len(body.List) != 1 || t.fn == nil || !t.fn.result {
+		return false
+	}
+	r, ok := body.List[0].(*ast.ReturnStmt)
+	if !ok || len(r.Results) == 0 {
+		return false
+	}
+	if t.identObj(r.Results[len(r.Results)-1]) != errObj {
+		return false
+	}
+	for _, e := range r.Results[:len(r.Results)-1] {
+		if !t.isZeroExpr(e) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *pkgT) isZeroExpr(e ast.Expr) bool {
+	tv := t.info.Types[e]
+	if tv.Value != nil {
+		s := tv.Value.ExactString()
+		return s == "0" || s == `""` || s == "false" || s == "0.0"
+	}
+	if id, ok := e.(*ast.Ident); ok && id.Name == "nil" {
+		return true
+	}
+	if cl, ok := e.(*ast.CompositeLit); ok && len(cl.Elts) == 0 {
+		return true
+	}
+	return false
+}

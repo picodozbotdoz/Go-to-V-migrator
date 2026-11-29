@@ -1,0 +1,282 @@
+package transpiler
+
+import (
+	"fmt"
+	"go/ast"
+	"go/types"
+	"strings"
+	"unicode"
+)
+
+// vKeywords are words that cannot be used as V identifiers.
+var vKeywords = map[string]bool{
+	"as": true, "asm": true, "assert": true, "atomic": true, "break": true, "const": true,
+	"continue": true, "defer": true, "else": true, "enum": true, "false": true, "fn": true,
+	"for": true, "go": true, "goto": true, "if": true, "import": true, "in": true,
+	"interface": true, "is": true, "isreftype": true, "lock": true, "match": true,
+	"module": true, "mut": true, "none": true, "or": true, "pub": true, "return": true,
+	"rlock": true, "select": true, "shared": true, "sizeof": true, "spawn": true,
+	"static": true, "struct": true, "true": true, "type": true, "typeof": true,
+	"union": true, "unsafe": true, "volatile": true, "__global": true, "nil": true,
+	"implements": true, "dump": true, "likely": true, "unlikely": true, "chan": true,
+	"string": true, "it": true, "err": true, "main": false, "voidptr": true, "byte": true,
+	"int": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
+	"i8": true, "i16": true, "i32": true, "i64": true, "u8": true, "u16": true, "u32": true,
+	"u64": true, "f32": true, "f64": true, "usize": true, "isize": true, "any": true,
+}
+
+// vReservedFuncs are V builtins / module names a Go identifier must not shadow.
+var vReservedFuncs = map[string]bool{
+	"println": true, "print": true, "eprintln": true, "eprint": true, "panic": true,
+	"exit": true, "error": true, "copy": true, "free": true, "malloc": true,
+	"os": true, "strings": true, "math": true, "strconv": true, "time": true,
+	"json": true, "http": true, "io": true, "sync": true, "rand": true, "arrays": true,
+	"maps": true, "gort": true, "C": true, "JS": true, "flag": true, "log": true,
+	"sort": true, "bits": true, "utf8": true, "errors": true, "fmt": true,
+}
+
+// vReservedTypes are V builtin type names that user types must not take.
+var vReservedTypes = map[string]bool{
+	"Error": true, "IError": true, "Option": true, "Result": true, "Array": true,
+	"Map": true, "String": true, "None": true, "MessageError": true, "Any": true,
+	"Builder": true, "Duration": true, "Time": true,
+}
+
+func snake(s string) string {
+	rs := []rune(s)
+	var b strings.Builder
+	for i, r := range rs {
+		if unicode.IsUpper(r) {
+			if i > 0 && rs[i-1] != '_' {
+				prev := rs[i-1]
+				nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1])
+				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+		} else if r < 128 {
+			b.WriteRune(r)
+		} else {
+			fmt.Fprintf(&b, "u%x", r)
+		}
+	}
+	out := b.String()
+	for strings.HasPrefix(out, "_") {
+		out = out[1:] + "_"
+	}
+	for strings.Contains(out, "__") {
+		out = strings.ReplaceAll(out, "__", "_")
+	}
+	if out == "" {
+		out = "x_"
+	}
+	return out
+}
+
+func pascal(s string) string {
+	s = strings.TrimLeft(s, "_")
+	if s == "" {
+		return "X_"
+	}
+	rs := []rune(s)
+	rs[0] = unicode.ToUpper(rs[0])
+	out := strings.ReplaceAll(string(rs), "_", "")
+	if len(out) == 1 || vReservedTypes[out] {
+		out += "_"
+	}
+	return out
+}
+
+func safeIdent(s string) string {
+	if vKeywords[s] || vReservedFuncs[s] {
+		return s + "_"
+	}
+	return s
+}
+
+// namer assigns V names to Go objects.
+type namer struct {
+	names   map[types.Object]string
+	pkgUsed map[string]bool // V names used at package level (values)
+}
+
+func newNamer() *namer {
+	return &namer{names: map[types.Object]string{}, pkgUsed: map[string]bool{}}
+}
+
+// assignPackage names package-level objects.
+func (t *pkgT) assignPackage() {
+	n := t.nm
+	scope := t.pkg.Scope()
+	for _, nm := range scope.Names() {
+		obj := scope.Lookup(nm)
+		switch o := obj.(type) {
+		case *types.TypeName:
+			n.names[obj] = pascal(nm)
+			if named, ok := o.Type().(*types.Named); ok {
+				t.nameMethods(named)
+				if st, ok := named.Underlying().(*types.Struct); ok {
+					for i := 0; i < st.NumFields(); i++ {
+						f := st.Field(i)
+						if _, done := n.names[f]; !done {
+							n.names[f] = fieldName(f)
+						}
+					}
+				}
+			}
+		default:
+			v := safeIdent(snake(nm))
+			if nm == "main" || nm == "init" {
+				v = nm
+			}
+			for n.pkgUsed[v] {
+				v += "_"
+			}
+			n.pkgUsed[v] = true
+			n.names[obj] = v
+		}
+	}
+	// anonymous struct fields / fields of local types get named lazily via fieldName.
+}
+
+func fieldName(f *types.Var) string {
+	if f.Embedded() {
+		// V embeds by type name.
+		t := f.Type()
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		if nt, ok := t.(*types.Named); ok {
+			return pascal(nt.Obj().Name())
+		}
+	}
+	return safeIdent(snake(f.Name()))
+}
+
+func (t *pkgT) nameMethods(named *types.Named) {
+	implErr := types.Implements(named, errorIface) || types.Implements(types.NewPointer(named), errorIface)
+	for i := 0; i < named.NumMethods(); i++ {
+		m := named.Method(i)
+		nm := safeIdent(snake(m.Name()))
+		if m.Name() == "Error" && implErr {
+			nm = "msg"
+		} else if m.Name() == "String" && m.Type().(*types.Signature).Params().Len() == 0 {
+			nm = "str"
+		}
+		t.nm.names[m] = nm
+	}
+}
+
+// assignLocals names all locals within a function declaration, uniquely.
+func (t *pkgT) assignLocals(fn ast.Node) {
+	used := map[string]bool{}
+	for k := range t.nm.pkgUsed {
+		used[k] = true
+	}
+	ast.Inspect(fn, func(nd ast.Node) bool {
+		id, ok := nd.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := t.info.Defs[id]
+		if obj == nil {
+			if o := t.info.Implicits[id]; o != nil {
+				obj = o
+			} else {
+				return true
+			}
+		}
+		if _, done := t.nm.names[obj]; done {
+			return true
+		}
+		switch o := obj.(type) {
+		case *types.Var:
+			if o.IsField() {
+				t.nm.names[obj] = fieldName(o)
+				return true
+			}
+		case *types.TypeName:
+			// local types are hoisted to package level
+			base := pascal(id.Name)
+			v := base
+			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil; i++ {
+				v = fmt.Sprintf("%s%d", base, i)
+			}
+			t.localTypeUsed[v] = true
+			t.nm.names[obj] = v
+			if named, ok := o.Type().(*types.Named); ok {
+				t.nameMethods(named)
+				if st, ok := named.Underlying().(*types.Struct); ok {
+					for i := 0; i < st.NumFields(); i++ {
+						t.nm.names[st.Field(i)] = fieldName(st.Field(i))
+					}
+				}
+			}
+			return true
+		case *types.Label:
+			t.nm.names[obj] = safeIdent(snake(id.Name))
+			return true
+		}
+		if id.Name == "_" {
+			t.nm.names[obj] = "_"
+			return true
+		}
+		base := safeIdent(snake(id.Name))
+		v := base
+		for i := 2; used[v]; i++ {
+			v = fmt.Sprintf("%s_%d", base, i)
+		}
+		used[v] = true
+		t.nm.names[obj] = v
+		return true
+	})
+	t.fnUsed = used
+}
+
+// tmp returns a fresh local name in the current function.
+func (t *pkgT) tmp(base string) string {
+	if t.fnUsed == nil {
+		t.fnUsed = map[string]bool{}
+	}
+	for i := 1; ; i++ {
+		v := fmt.Sprintf("%s%d_", base, i)
+		if !t.fnUsed[v] {
+			t.fnUsed[v] = true
+			return v
+		}
+	}
+}
+
+func (t *pkgT) objName(obj types.Object) string {
+	if n, ok := t.nm.names[obj]; ok {
+		return n
+	}
+	if f, ok := obj.(*types.Func); ok && f.Pkg() == nil && f.Name() == "Error" {
+		return "msg" // error.Error() -> IError.msg()
+	}
+	switch o := obj.(type) {
+	case *types.TypeName:
+		return pascal(o.Name())
+	case *types.Var:
+		if o.IsField() {
+			n := fieldName(o)
+			t.nm.names[obj] = n
+			return n
+		}
+	case *types.Func:
+		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil {
+			rt := sig.Recv().Type()
+			if p, ok := rt.(*types.Pointer); ok {
+				rt = p.Elem()
+			}
+			if named, ok := rt.(*types.Named); ok {
+				t.nameMethods(named.Origin())
+				if n, ok := t.nm.names[o.Origin()]; ok {
+					return n
+				}
+			}
+		}
+	}
+	return safeIdent(snake(obj.Name()))
+}

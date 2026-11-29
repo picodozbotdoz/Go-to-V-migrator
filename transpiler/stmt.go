@@ -1,0 +1,1407 @@
+package transpiler
+
+import (
+	"bytes"
+	"go/ast"
+	"go/token"
+	"go/types"
+	"strings"
+	"unicode/utf8"
+)
+
+func newBuf() *bytes.Buffer { return &bytes.Buffer{} }
+
+func decodeRune(s string) (rune, int) { return utf8.DecodeRuneInString(s) }
+
+func (t *pkgT) stmtList(list []ast.Stmt) {
+	for _, s := range list {
+		if t.consumed[s] {
+			continue
+		}
+		t.stmt(s)
+	}
+}
+
+func (t *pkgT) block(list []ast.Stmt) {
+	t.ind++
+	t.stmtList(list)
+	t.ind--
+}
+
+func (t *pkgT) stmt(s ast.Stmt) {
+	switch s := s.(type) {
+	case *ast.ExprStmt:
+		t.emitExprStmt(s.X)
+	case *ast.AssignStmt:
+		t.emitAssign(s)
+	case *ast.IncDecStmt:
+		t.p("%s%s", t.expr(s.X), s.Tok.String())
+	case *ast.DeclStmt:
+		t.emitGenDecl(s.Decl.(*ast.GenDecl), false)
+	case *ast.ReturnStmt:
+		t.emitReturn(s)
+	case *ast.IfStmt:
+		t.emitIf(s, false)
+	case *ast.ForStmt:
+		t.emitFor(s, "")
+	case *ast.RangeStmt:
+		t.emitRange(s, "")
+	case *ast.BlockStmt:
+		t.p("{")
+		t.block(s.List)
+		t.p("}")
+	case *ast.SwitchStmt:
+		t.emitSwitch(s)
+	case *ast.TypeSwitchStmt:
+		t.emitTypeSwitch(s)
+	case *ast.BranchStmt:
+		lbl := ""
+		if s.Label != nil {
+			lbl = " " + t.objName(t.info.Uses[s.Label])
+		}
+		switch s.Tok {
+		case token.BREAK:
+			if s.Label == nil && t.swBreak != "" {
+				t.p("break %s", t.swBreak)
+				return
+			}
+			t.p("break%s", lbl)
+		case token.CONTINUE:
+			t.p("continue%s", lbl)
+		case token.GOTO:
+			t.p("goto%s", lbl)
+		case token.FALLTHROUGH:
+			t.warn(s, "fallthrough not supported here")
+		}
+	case *ast.LabeledStmt:
+		lbl := t.objName(t.info.Defs[s.Label])
+		switch inner := s.Stmt.(type) {
+		case *ast.ForStmt:
+			t.emitFor(inner, lbl)
+		case *ast.RangeStmt:
+			t.emitRange(inner, lbl)
+		default:
+			t.p("%s:", lbl)
+			t.stmt(s.Stmt)
+		}
+	case *ast.DeferStmt:
+		t.emitDefer(s)
+	case *ast.GoStmt:
+		t.p("spawn %s", t.expr(s.Call))
+	case *ast.SendStmt:
+		t.p("%s <- %s", t.expr(s.Chan), t.expr(s.Value))
+	case *ast.EmptyStmt:
+	case *ast.SelectStmt:
+		t.emitSelect(s)
+	default:
+		t.warn(s, "unsupported statement %T", s)
+		t.p("// UNSUPPORTED %T", s)
+	}
+}
+
+// ---- expression statements ----
+
+func (t *pkgT) emitExprStmt(e ast.Expr) {
+	if t.isResultCall(e) {
+		sig := t.info.Types[ast.Unparen(e).(*ast.CallExpr).Fun].Type.Underlying().(*types.Signature)
+		zeros := t.resultZeros(sig)
+		if zeros == "" {
+			t.p("%s or {}", t.rawExpr(e))
+		} else {
+			t.p("_ := %s or { %s }", t.rawExpr(e), zeros)
+		}
+		return
+	}
+	t.p("%s", t.expr(e))
+}
+
+func (t *pkgT) resultZeros(sig *types.Signature) string {
+	r := sig.Results()
+	var zs []string
+	for i := 0; i < r.Len()-1; i++ {
+		zs = append(zs, t.zeroValue(r.At(i).Type()))
+	}
+	return strings.Join(zs, ", ")
+}
+
+// ---- assignment ----
+
+func (t *pkgT) isNewDef(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	obj, def := t.info.Defs[id]
+	if def && t.boxDeclared[obj] {
+		return false
+	}
+	return def && id.Name != "_"
+}
+
+func (t *pkgT) lhsName(e ast.Expr, define bool) string {
+	if id, ok := e.(*ast.Ident); ok {
+		if id.Name == "_" {
+			return "_"
+		}
+		obj := t.info.Defs[id]
+		if obj == nil {
+			obj = t.info.Uses[id]
+		}
+		if define && t.isNewDef(e) {
+			return t.mutKw(obj) + t.objName(obj)
+		}
+		return t.expr(e)
+	}
+	return t.expr(e)
+}
+
+func (t *pkgT) emitAssign(s *ast.AssignStmt) {
+	if pat := t.patterns[s]; pat != nil {
+		t.emitPattern(pat)
+		return
+	}
+	define := s.Tok == token.DEFINE
+	// result call with error
+	if len(s.Rhs) == 1 && len(s.Lhs) >= 1 && t.isResultCall(s.Rhs[0]) {
+		t.emitResultAssign(s.Lhs, s.Rhs[0], define)
+		return
+	}
+	// comma-ok forms
+	if len(s.Lhs) == 2 && len(s.Rhs) == 1 {
+		switch r := ast.Unparen(s.Rhs[0]).(type) {
+		case *ast.IndexExpr:
+			t.emitCommaOkMap(s, r, define)
+			return
+		case *ast.TypeAssertExpr:
+			t.emitCommaOkAssert(s, r, define)
+			return
+		case *ast.UnaryExpr:
+			if r.Op == token.ARROW {
+				t.emitCommaOkRecv(s, r, define)
+				return
+			}
+		}
+	}
+	switch s.Tok {
+	case token.DEFINE, token.ASSIGN:
+		if len(s.Lhs) == 1 && len(s.Rhs) == 1 {
+			// x = append(x, ...)
+			if !define && t.emitAppendAssign(s.Lhs[0], s.Rhs[0]) {
+				return
+			}
+			lt := t.typeOf(s.Lhs[0])
+			if define {
+				obj := t.info.Defs[s.Lhs[0].(*ast.Ident)]
+				if obj == nil {
+					obj = t.info.Uses[s.Lhs[0].(*ast.Ident)]
+					if obj != nil && !t.isNewDef(s.Lhs[0]) {
+						t.p("%s = %s", t.expr(s.Lhs[0]), t.valueExpr(s.Rhs[0], obj.Type(), true))
+						return
+					}
+				}
+				if obj == nil {
+					t.p("_ = %s", t.expr(s.Rhs[0]))
+					return
+				}
+				if isErrorType(obj.Type()) && !t.errVar[obj] {
+					t.p("_ = %s", t.expr(s.Rhs[0]))
+					return
+				}
+				val := t.castIfNeeded(t.valueExpr(s.Rhs[0], obj.Type(), t.mut[obj]), obj.Type())
+				t.p("%s", t.defineLine(obj, val))
+				return
+			}
+			if id, ok := s.Lhs[0].(*ast.Ident); ok && id.Name == "_" {
+				t.p("_ = %s", t.expr(s.Rhs[0]))
+				return
+			}
+			t.emitStore(s.Lhs[0], t.valueExpr(s.Rhs[0], lt, true))
+			return
+		}
+		// multi assignment
+		if define {
+			t.predeclareBoxed(s.Lhs)
+		}
+		var lhs, rhs []string
+		anyNew, anyOld := false, false
+		for _, l := range s.Lhs {
+			if define && t.isNewDef(l) {
+				anyNew = true
+			} else if id, ok := l.(*ast.Ident); !ok || id.Name != "_" {
+				anyOld = true
+			}
+		}
+		if define && anyNew && anyOld {
+			for _, l := range s.Lhs {
+				if t.isNewDef(l) {
+					obj := t.info.Defs[l.(*ast.Ident)]
+					t.p("mut %s := %s", t.objName(obj), t.zeroValue(obj.Type()))
+				}
+			}
+			define = false
+		}
+		for _, l := range s.Lhs {
+			lhs = append(lhs, t.lhsName(l, define))
+		}
+		if len(s.Rhs) == 1 {
+			rhs = append(rhs, t.expr(s.Rhs[0]))
+		} else {
+			for i, r := range s.Rhs {
+				rhs = append(rhs, t.valueExpr(r, t.typeOf(s.Lhs[i]), true))
+			}
+		}
+		op := "="
+		if define {
+			op = ":="
+		}
+		t.p("%s %s %s", strings.Join(lhs, ", "), op, strings.Join(rhs, ", "))
+	case token.AND_NOT_ASSIGN:
+		t.p("%s &= ~(%s)", t.expr(s.Lhs[0]), t.expr(s.Rhs[0]))
+	default:
+		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+	}
+}
+
+// emitStore assigns val to an lvalue.
+func (t *pkgT) emitStore(l ast.Expr, val string) {
+	if st, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+		t.p("unsafe { *%s = %s }", t.expr(st.X), val)
+		return
+	}
+	t.p("%s = %s", t.expr(l), val)
+}
+
+func (t *pkgT) typeOf(e ast.Expr) types.Type {
+	if id, ok := e.(*ast.Ident); ok {
+		if obj := t.info.Defs[id]; obj != nil {
+			return obj.Type()
+		}
+		if obj := t.info.Uses[id]; obj != nil {
+			return obj.Type()
+		}
+	}
+	if tv, ok := t.info.Types[e]; ok {
+		return tv.Type
+	}
+	return nil
+}
+
+func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
+	c, ok := ast.Unparen(r).(*ast.CallExpr)
+	if !ok || !t.isBuiltin(c.Fun, "append") || len(c.Args) < 2 {
+		return false
+	}
+	if !sameExpr(l, c.Args[0]) {
+		return false
+	}
+	target := t.expr(l)
+	st := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
+	if c.Ellipsis.IsValid() {
+		arg := c.Args[1]
+		if tv := t.info.Types[arg]; tv.Type != nil {
+			if b, ok := tv.Type.Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+				t.p("%s << %s.bytes()", target, t.expr(arg))
+				return true
+			}
+		}
+		t.p("%s << %s", target, t.expr(arg))
+		return true
+	}
+	for _, a := range c.Args[1:] {
+		v := t.valueExpr(a, st.Elem(), false)
+		if _, isSlice := st.Elem().Underlying().(*types.Slice); isSlice {
+			v = "[" + v + "]"
+			t.p("%s << %s", target, v)
+			continue
+		}
+		t.p("%s << %s", target, v)
+	}
+	return true
+}
+
+func sameExpr(a, b ast.Expr) bool {
+	return types.ExprString(a) == types.ExprString(b)
+}
+
+func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) {
+	if define {
+		t.predeclareBoxed(s.Lhs)
+	}
+	mt, ok := t.typeOf(r.X).Underlying().(*types.Map)
+	if !ok {
+		t.warn(s, "unexpected comma-ok index")
+		return
+	}
+	m := t.expr(r.X)
+	k := t.valueExpr(r.Index, mt.Key(), false)
+	vl, okl := s.Lhs[0], s.Lhs[1]
+	okName := t.lhsName(okl, define)
+	if define && !t.isNewDef(okl) && okName != "_" {
+		// redeclared
+	}
+	op := "="
+	if define {
+		op = ":="
+	}
+	if okName != "_" {
+		if define && !t.isNewDef(okl) {
+			t.p("%s = %s in %s", okName, k, m)
+		} else {
+			t.p("%s %s %s in %s", okName, op, k, m)
+		}
+	}
+	vName := t.lhsName(vl, define)
+	if vName != "_" {
+		o := op
+		if define && !t.isNewDef(vl) {
+			o = "="
+		}
+		t.p("%s %s %s[%s] or { %s }", vName, o, m, k, t.zeroValue(mt.Elem()))
+	}
+}
+
+func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, define bool) {
+	x := t.expr(r.X)
+	if _, simple := ast.Unparen(r.X).(*ast.Ident); !simple || t.mut[t.identObj(r.X)] || t.errVar[t.identObj(r.X)] {
+		tmp := t.tmp("ta")
+		t.p("%s := %s", tmp, x)
+		x = tmp
+	}
+	ty := t.typeOf(r.Type)
+	tyName := t.matchTypeName(ty)
+	op := "="
+	if define {
+		op = ":="
+	}
+	okName := t.lhsName(s.Lhs[1], define)
+	vName := t.lhsName(s.Lhs[0], define)
+	if okName != "_" {
+		t.p("%s %s %s is %s", okName, op, x, tyName)
+	}
+	if vName != "_" {
+		val := x
+		if _, isPtr := ty.(*types.Pointer); !isPtr && !types.IsInterface(ty) {
+			val = "*" + x // smart casts of interfaces yield references
+		}
+		t.p("%s %s if %s is %s { %s } else { %s }", vName, op, x, tyName, val, t.zeroValue(ty))
+	}
+}
+
+func (t *pkgT) emitCommaOkRecv(s *ast.AssignStmt, r *ast.UnaryExpr, define bool) {
+	op := "="
+	if define {
+		op = ":="
+	}
+	okName := t.lhsName(s.Lhs[1], define)
+	vName := t.lhsName(s.Lhs[0], define)
+	ct := t.typeOf(r.X).Underlying().(*types.Chan)
+	tmpOk := t.tmp("ok")
+	t.p("mut %s := true", tmpOk)
+	t.p("%s %s <-%s or { %s = false; %s }", vName, op, t.expr(r.X), tmpOk, t.zeroValue(ct.Elem()))
+	if okName != "_" {
+		t.p("%s %s %s", okName, op, tmpOk)
+	}
+}
+
+// emitResultAssign handles `a, b, err := call()` for calls returning error.
+func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
+	sig := t.info.Types[ast.Unparen(call).(*ast.CallExpr).Fun].Type.Underlying().(*types.Signature)
+	errL := lhs[len(lhs)-1]
+	vals := lhs[:len(lhs)-1]
+	errName := ""
+	if obj := t.identObj(errL); obj != nil && t.errVar[obj] {
+		errName = t.objName(obj)
+		if define && t.isNewDef(errL) {
+			t.p("mut %s := IError(none)", errName)
+		} else {
+			t.p("%s = IError(none)", errName)
+		}
+	} else if obj != nil && !t.errVar[obj] {
+		// error variable is never read
+	} else if _, ok := errL.(*ast.Ident); !ok {
+		// field or index target
+		errName = t.expr(errL)
+		t.p("%s = IError(none)", errName)
+	}
+	onErr := ""
+	if errName != "" {
+		onErr = errName + " = err; "
+	}
+	zeros := t.resultZeros(sig)
+	orBlock := " or { " + onErr + zeros + " }"
+	if zeros == "" {
+		orBlock = " or { " + strings.TrimSuffix(onErr, "; ") + " }"
+		if onErr == "" {
+			orBlock = " or {}"
+		}
+	}
+	c := t.rawExpr(call)
+	if len(vals) == 0 {
+		t.p("%s%s", c, orBlock)
+		return
+	}
+	t.emitTupleAssign(vals, c+orBlock, define)
+}
+
+// emitTupleAssign assigns a (multi-)value expression to targets.
+func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
+	if define {
+		t.predeclareBoxed(vals)
+	}
+	allBlank := true
+	anyNew, anyOld := false, false
+	for _, v := range vals {
+		if id, ok := v.(*ast.Ident); !ok || id.Name != "_" {
+			allBlank = false
+		}
+		if define && t.isNewDef(v) {
+			anyNew = true
+		} else if id, ok := v.(*ast.Ident); !ok || id.Name != "_" {
+			anyOld = true
+		}
+	}
+	if allBlank {
+		if len(vals) == 1 {
+			t.p("_ := %s", rhs)
+		} else {
+			t.p("%s := %s", strings.Repeat("_, ", len(vals)-1)+"_", rhs)
+		}
+		return
+	}
+	if define && anyNew && anyOld {
+		for _, l := range vals {
+			if t.isNewDef(l) {
+				obj := t.info.Defs[l.(*ast.Ident)]
+				t.p("mut %s := %s", t.objName(obj), t.zeroValue(obj.Type()))
+			}
+		}
+		define = false
+	}
+	if define && !anyNew {
+		define = false
+	}
+	var names []string
+	for _, v := range vals {
+		names = append(names, t.lhsName(v, define))
+	}
+	op := "="
+	if define {
+		op = ":="
+	}
+	t.p("%s %s %s", strings.Join(names, ", "), op, rhs)
+}
+
+// emitPattern emits a folded `call or { body }` form.
+func (t *pkgT) emitPattern(pat *errPattern) {
+	as := pat.assign
+	call := as.Rhs[0]
+	vals := as.Lhs[:len(as.Lhs)-1]
+	define := as.Tok == token.DEFINE
+	c := t.rawExpr(call)
+	var rhs string
+	if t.isPropagateOnly(pat.ifs.Body, pat.errObj) {
+		rhs = c + "!"
+	} else {
+		saved := t.out
+		savedInd := t.ind
+		t.out = newBuf()
+		t.ind = savedInd + 1
+		if t.fn.errRename == nil {
+			t.fn.errRename = map[types.Object]string{}
+		}
+		t.fn.errRename[pat.errObj] = "err"
+		t.stmtList(pat.ifs.Body.List)
+		delete(t.fn.errRename, pat.errObj)
+		body := t.out.String()
+		t.out = saved
+		rhs = c + " or {\n" + body + strings.Repeat("\t", savedInd) + "}"
+	}
+	if len(vals) == 0 {
+		t.p("%s", rhs)
+		return
+	}
+	t.emitTupleAssign(vals, rhs, define)
+}
+
+// ---- return ----
+
+func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
+	ctx := t.fn
+	results := s.Results
+	sig := ctx.sig
+	if len(results) == 0 && len(ctx.named) > 0 {
+		for _, r := range ctx.named {
+			results = append(results, ast.NewIdent(r.Name()))
+			t.info.Uses[results[len(results)-1].(*ast.Ident)] = r
+		}
+	}
+	if !ctx.result {
+		if len(results) == 0 {
+			t.p("return")
+			return
+		}
+		if len(results) == 1 && sig.Results().Len() > 1 {
+			t.p("return %s", t.expr(results[0]))
+			return
+		}
+		var vs []string
+		for i, r := range results {
+			vs = append(vs, t.valueExpr(r, sig.Results().At(i).Type(), false))
+		}
+		t.p("return %s", strings.Join(vs, ", "))
+		return
+	}
+	// result function
+	if len(results) == 1 && sig.Results().Len() > 1 {
+		// return f() where f returns the same tuple
+		t.p("return %s!", t.rawExpr(results[0]))
+		return
+	}
+	if len(results) == 0 {
+		t.p("return")
+		return
+	}
+	errE := results[len(results)-1]
+	var vs []string
+	for i, r := range results[:len(results)-1] {
+		vs = append(vs, t.valueExpr(r, sig.Results().At(i).Type(), false))
+	}
+	retVals := "return"
+	if len(vs) > 0 {
+		retVals = "return " + strings.Join(vs, ", ")
+	}
+	switch t.errKind(errE) {
+	case errNil:
+		t.p("%s", retVals)
+	case errNonNil:
+		t.p("return %s", t.errExpr(errE))
+	case errCall:
+		// return x, validate()
+		if len(vs) == 0 {
+			t.p("%s!", t.rawExpr(errE))
+			t.p("return")
+		} else {
+			t.p("%s!", t.rawExpr(errE))
+			t.p("%s", retVals)
+		}
+	default:
+		e := t.expr(errE)
+		t.p("if %s !is none {", e)
+		t.p("\treturn %s", e)
+		t.p("}")
+		t.p("%s", retVals)
+	}
+}
+
+const (
+	errNil = iota
+	errNonNil
+	errCall
+	errMaybe
+)
+
+func (t *pkgT) errKind(e ast.Expr) int {
+	e = ast.Unparen(e)
+	if id, ok := e.(*ast.Ident); ok {
+		if id.Name == "nil" {
+			return errNil
+		}
+		if obj := t.identObj(id); obj != nil && t.fn.errRename[obj] != "" {
+			return errNonNil
+		}
+	}
+	tv := t.info.Types[e]
+	if tv.Type != nil && !types.IsInterface(tv.Type) {
+		return errNonNil
+	}
+	if c, ok := e.(*ast.CallExpr); ok {
+		if t.isResultCall(c) {
+			return errCall
+		}
+		if sel, ok := c.Fun.(*ast.SelectorExpr); ok {
+			if x, ok := sel.X.(*ast.Ident); ok {
+				n := x.Name + "." + sel.Sel.Name
+				if n == "errors.New" || n == "fmt.Errorf" {
+					return errNonNil
+				}
+			}
+		}
+	}
+	return errMaybe
+}
+
+func (t *pkgT) errExpr(e ast.Expr) string {
+	return t.expr(e)
+}
+
+// ---- if ----
+
+func (t *pkgT) emitIf(s *ast.IfStmt, isElse bool) {
+	if pat := t.patterns[s]; pat != nil && !isElse {
+		call := t.rawExpr(pat.assign.Rhs[0])
+		if t.fn.errRename == nil {
+			t.fn.errRename = map[types.Object]string{}
+		}
+		if t.isPropagateOnly(s.Body, pat.errObj) {
+			t.p("%s!", call)
+			return
+		}
+		t.p("%s or {", call)
+		t.fn.errRename[pat.errObj] = "err"
+		t.block(s.Body.List)
+		delete(t.fn.errRename, pat.errObj)
+		t.p("}")
+		return
+	}
+	if s.Init != nil {
+		if isElse {
+			t.ind++
+			t.stmt(s.Init)
+			t.emitIf(&ast.IfStmt{If: s.If, Cond: s.Cond, Body: s.Body, Else: s.Else}, false)
+			t.ind--
+			return
+		}
+		t.stmt(s.Init)
+	}
+	t.p("if %s {", t.cond(s.Cond))
+	t.block(s.Body.List)
+	t.emitElse(s.Else)
+}
+
+func (t *pkgT) emitElse(e ast.Stmt) {
+	switch e := e.(type) {
+	case nil:
+		t.p("}")
+	case *ast.BlockStmt:
+		t.p("} else {")
+		t.block(e.List)
+		t.p("}")
+	case *ast.IfStmt:
+		if e.Init != nil {
+			t.p("} else {")
+			t.ind++
+			t.stmt(e.Init)
+			e2 := *e
+			e2.Init = nil
+			t.p("if %s {", t.cond(e2.Cond))
+			t.block(e2.Body.List)
+			t.emitElse(e2.Else)
+			t.ind--
+			t.p("}")
+			return
+		}
+		t.p("} else if %s {", t.cond(e.Cond))
+		t.block(e.Body.List)
+		t.emitElse(e.Else)
+	}
+}
+
+func (t *pkgT) cond(e ast.Expr) string {
+	return t.expr(ast.Unparen(e))
+}
+
+// ---- loops ----
+
+func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
+	lbl := ""
+	if label != "" {
+		lbl = label + ": "
+	}
+	savedSw := t.swBreak
+	t.swBreak = ""
+	defer func() { t.swBreak = savedSw }()
+	if s.Init == nil && s.Post == nil {
+		if s.Cond == nil {
+			t.p("%sfor {", lbl)
+		} else {
+			t.p("%sfor %s {", lbl, t.cond(s.Cond))
+		}
+		t.block(s.Body.List)
+		t.p("}")
+		return
+	}
+	init, simpleInit := t.simpleStmt(s.Init)
+	post, simplePost := t.simpleStmt(s.Post)
+	if simpleInit && simplePost {
+		cond := ""
+		if s.Cond != nil {
+			cond = t.cond(s.Cond)
+		}
+		t.p("%sfor %s; %s; %s {", lbl, init, cond, post)
+		t.block(s.Body.List)
+		t.p("}")
+		return
+	}
+	// general form: init; for cond { body; post } with continue rewritten
+	t.p("{")
+	t.ind++
+	if s.Init != nil {
+		t.stmt(s.Init)
+	}
+	cond := ""
+	if s.Cond != nil {
+		cond = " " + t.cond(s.Cond)
+	}
+	first := t.tmp("first")
+	t.p("mut %s := true", first)
+	t.p("%sfor {", lbl)
+	t.ind++
+	t.p("if !%s {", first)
+	t.ind++
+	if s.Post != nil {
+		t.stmt(s.Post)
+	}
+	t.ind--
+	t.p("}")
+	t.p("%s = false", first)
+	if cond != "" {
+		t.p("if !(%s) {", strings.TrimSpace(cond))
+		t.p("\tbreak")
+		t.p("}")
+	}
+	t.stmtList(s.Body.List)
+	t.ind--
+	t.p("}")
+	t.ind--
+	t.p("}")
+}
+
+// simpleStmt renders a statement on one line if possible.
+func (t *pkgT) simpleStmt(s ast.Stmt) (string, bool) {
+	if s == nil {
+		return "", true
+	}
+	saved := t.out
+	savedInd := t.ind
+	t.out = newBuf()
+	t.ind = 0
+	t.stmt(s)
+	out := strings.TrimSpace(t.out.String())
+	t.out = saved
+	t.ind = savedInd
+	if strings.Contains(out, "\n") {
+		return "", false
+	}
+	if as, ok := s.(*ast.AssignStmt); ok && as.Tok == token.DEFINE {
+		if len(as.Lhs) != 1 {
+			return "", false
+		}
+		out = strings.TrimPrefix(out, "mut ")
+	}
+	return out, true
+}
+
+func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
+	lbl := ""
+	if label != "" {
+		lbl = label + ": "
+	}
+	savedSw := t.swBreak
+	t.swBreak = ""
+	defer func() { t.swBreak = savedSw }()
+	xt := t.typeOf(s.X).Underlying()
+	if p, ok := xt.(*types.Pointer); ok {
+		xt = p.Elem().Underlying()
+	}
+	name := func(e ast.Expr) (string, string) {
+		// returns loop var name and optional prologue
+		if e == nil {
+			return "_", ""
+		}
+		id, ok := e.(*ast.Ident)
+		if !ok || id.Name == "_" {
+			if !ok {
+				tmp := t.tmp("rv")
+				return tmp, t.expr(e) + " = " + tmp
+			}
+			return "_", ""
+		}
+		obj := t.info.Defs[id]
+		if s.Tok == token.ASSIGN || obj == nil {
+			tmp := t.tmp("rv")
+			return tmp, t.expr(e) + " = " + tmp
+		}
+		n := t.objName(obj)
+		if t.mut[obj] {
+			tmp := n + "_"
+			return tmp, "mut " + n + " := " + tmp
+		}
+		return n, ""
+	}
+	k, kpro := name(s.Key)
+	v, vpro := name(s.Value)
+	x := t.expr(s.X)
+	var prologue []string
+	if kpro != "" {
+		prologue = append(prologue, kpro)
+	}
+	if vpro != "" {
+		prologue = append(prologue, vpro)
+	}
+	switch u := xt.(type) {
+	case *types.Basic:
+		if u.Info()&types.IsString != 0 {
+			if k == "_" {
+				t.p("%sfor %s in %s.runes() {", lbl, v, x)
+			} else {
+				t.ensureRuneHelper()
+				ra := t.tmp("ra")
+				t.p("%sfor %s in go2v_runes(%s) {", lbl, ra, x)
+				prologue = append([]string{k + " := " + ra + ".i", v + " := " + ra + ".r"}, prologue...)
+				if v == "_" {
+					prologue[1] = "_ = " + ra + ".r"
+				}
+			}
+		} else {
+			// integer range
+			t.p("%sfor %s in 0 .. %s {", lbl, k, x)
+		}
+	case *types.Slice, *types.Array:
+		if v == "_" {
+			if k == "_" {
+				t.p("%sfor _ in %s {", lbl, x)
+			} else {
+				t.p("%sfor %s in 0 .. %s.len {", lbl, k, x)
+			}
+		} else {
+			t.p("%sfor %s, %s in %s {", lbl, k, v, x)
+		}
+	case *types.Map:
+		t.p("%sfor %s, %s in %s {", lbl, k, v, x)
+	case *types.Chan:
+		t.p("%sfor {", lbl)
+		prologue = append([]string{k + " := <-" + x + " or { break }"}, prologue...)
+	default:
+		t.warn(s, "unsupported range over %s", xt)
+		t.p("%sfor %s, %s in %s {", lbl, k, v, x)
+	}
+	t.ind++
+	for _, p := range prologue {
+		t.p("%s", p)
+	}
+	t.stmtList(s.Body.List)
+	t.ind--
+	t.p("}")
+}
+
+func (t *pkgT) ensureRuneHelper() {
+	t.addHelper("runes", `struct Go2vRuneAt {
+	i int
+	r rune
+}
+
+fn go2v_runes(s string) []Go2vRuneAt {
+	mut out := []Go2vRuneAt{}
+	mut i := 0
+	for i < s.len {
+		n := utf8_char_len(s[i])
+		if n <= 1 || i + n > s.len {
+			out << Go2vRuneAt{i, rune(s[i])}
+			i++
+			continue
+		}
+		out << Go2vRuneAt{i, s[i..i + n].runes()[0]}
+		i += n
+	}
+	return out
+}
+`)
+}
+
+// ---- switch ----
+
+func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
+	if s.Init != nil {
+		t.stmt(s.Init)
+	}
+	hasBrk := switchHasBreak(s.Body)
+	savedSw := t.swBreak
+	if hasBrk {
+		lbl := t.tmp("sw")
+		t.p("%s: for {", lbl)
+		t.ind++
+		t.swBreak = lbl
+		defer func() {
+			t.p("break")
+			t.ind--
+			t.p("}")
+		}()
+	}
+	defer func() { t.swBreak = savedSw }()
+	// Decide match vs if-chain.
+	useMatch := s.Tag != nil
+	hasFall := false
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CaseClause)
+		for _, e := range cc.List {
+			if t.info.Types[e].Value == nil {
+				useMatch = false
+			}
+		}
+		if len(cc.Body) > 0 {
+			if b, ok := cc.Body[len(cc.Body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+				hasFall = true
+			}
+		}
+	}
+	if s.Tag != nil {
+		if b, ok := t.typeOf(s.Tag).Underlying().(*types.Basic); !ok || b.Info()&(types.IsInteger|types.IsString) == 0 {
+			useMatch = false
+		}
+	}
+	if hasFall {
+		t.emitSwitchFallthrough(s)
+		return
+	}
+	if useMatch {
+		tag := t.expr(s.Tag)
+		t.p("match %s {", tag)
+		t.ind++
+		var def *ast.CaseClause
+		for _, c := range s.Body.List {
+			cc := c.(*ast.CaseClause)
+			if cc.List == nil {
+				def = cc
+				continue
+			}
+			var vs []string
+			for _, e := range cc.List {
+				vs = append(vs, t.valueExpr(e, t.typeOf(s.Tag), false))
+			}
+			t.p("%s {", strings.Join(vs, ", "))
+			t.block(cc.Body)
+			t.p("}")
+		}
+		t.p("else {")
+		if def != nil {
+			t.block(def.Body)
+		}
+		t.p("}")
+		t.ind--
+		t.p("}")
+		return
+	}
+	// if-chain
+	tag := ""
+	if s.Tag != nil {
+		tag = t.expr(s.Tag)
+		if _, simple := s.Tag.(*ast.Ident); !simple {
+			tmp := t.tmp("tag")
+			t.p("%s := %s", tmp, tag)
+			tag = tmp
+		}
+	}
+	first := true
+	var def *ast.CaseClause
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			def = cc
+			continue
+		}
+		var conds []string
+		for _, e := range cc.List {
+			if s.Tag == nil {
+				conds = append(conds, t.expr(e))
+			} else {
+				conds = append(conds, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
+			}
+		}
+		cond := strings.Join(conds, " || ")
+		if first {
+			t.p("if %s {", cond)
+			first = false
+		} else {
+			t.p("} else if %s {", cond)
+		}
+		t.block(cc.Body)
+	}
+	if def != nil {
+		if first {
+			t.p("{")
+		} else {
+			t.p("} else {")
+		}
+		t.block(def.Body)
+		t.p("}")
+	} else if !first {
+		t.p("}")
+	}
+}
+
+func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
+	// lower to a sequence with a fallthrough flag
+	tag := ""
+	if s.Tag != nil {
+		tag = t.tmp("tag")
+		t.p("%s := %s", tag, t.expr(s.Tag))
+	}
+	matched := t.tmp("matched")
+	fall := t.tmp("fall")
+	t.p("mut %s := false", matched)
+	t.p("mut %s := false", fall)
+	var def *ast.CaseClause
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			def = cc
+			continue
+		}
+		var conds []string
+		for _, e := range cc.List {
+			if s.Tag == nil {
+				conds = append(conds, t.expr(e))
+			} else {
+				conds = append(conds, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
+			}
+		}
+		t.p("if %s || (!%s && (%s)) {", fall, matched, strings.Join(conds, " || "))
+		t.ind++
+		t.p("%s = true", matched)
+		t.p("%s = false", fall)
+		body := cc.Body
+		if len(body) > 0 {
+			if b, ok := body[len(body)-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+				body = body[:len(body)-1]
+				t.stmtList(body)
+				t.p("%s = true", fall)
+				t.ind--
+				t.p("}")
+				continue
+			}
+		}
+		t.stmtList(body)
+		t.ind--
+		t.p("}")
+	}
+	if def != nil {
+		t.p("if !%s || %s {", matched, fall)
+		t.block(def.Body)
+		t.p("}")
+	}
+}
+
+func switchHasBreak(b *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(b, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt, *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.BREAK && x.Label == nil {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
+	if s.Init != nil {
+		t.stmt(s.Init)
+	}
+	var x ast.Expr
+	var bind *ast.Ident
+	switch a := s.Assign.(type) {
+	case *ast.AssignStmt:
+		bind = a.Lhs[0].(*ast.Ident)
+		x = a.Rhs[0].(*ast.TypeAssertExpr).X
+	case *ast.ExprStmt:
+		x = a.X.(*ast.TypeAssertExpr).X
+	}
+	subj := t.expr(x)
+	if _, ok := x.(*ast.Ident); !ok || t.mut[t.identObj(x)] || t.errVar[t.identObj(x)] {
+		tmp := t.tmp("ts")
+		t.p("%s := %s", tmp, subj)
+		subj = tmp
+	}
+	hasBrk := switchHasBreak(s.Body)
+	savedSw := t.swBreak
+	if hasBrk {
+		lbl := t.tmp("sw")
+		t.p("%s: for {", lbl)
+		t.ind++
+		t.swBreak = lbl
+	}
+	t.p("match %s {", subj)
+	t.ind++
+	var def *ast.CaseClause
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			def = cc
+			continue
+		}
+		var names []string
+		for _, e := range cc.List {
+			if id, ok := e.(*ast.Ident); ok && id.Name == "nil" {
+				t.warn(e, "case nil in type switch not supported")
+				continue
+			}
+			names = append(names, t.matchTypeName(t.typeOf(e)))
+		}
+		if len(names) == 0 {
+			continue
+		}
+		t.p("%s {", strings.Join(names, ", "))
+		t.ind++
+		if bind != nil {
+			if obj := t.info.Implicits[cc]; obj != nil && t.usedIn(obj, cc.Body) {
+				t.p("%s", t.defineLine(obj, subj))
+			}
+		}
+		t.stmtList(cc.Body)
+		t.ind--
+		t.p("}")
+	}
+	t.p("else {")
+	if def != nil {
+		t.ind++
+		if bind != nil {
+			if obj := t.info.Implicits[def]; obj != nil && t.usedIn(obj, def.Body) {
+				t.p("%s := %s", t.objName(obj), subj)
+			}
+		}
+		t.stmtList(def.Body)
+		t.ind--
+	}
+	t.p("}")
+	t.ind--
+	t.p("}")
+	if hasBrk {
+		t.p("break")
+		t.ind--
+		t.p("}")
+	}
+	t.swBreak = savedSw
+}
+
+func (t *pkgT) usedIn(obj types.Object, list []ast.Stmt) bool {
+	found := false
+	for _, s := range list {
+		ast.Inspect(s, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && t.info.Uses[id] == obj {
+				found = true
+			}
+			return !found
+		})
+	}
+	return found
+}
+
+// matchTypeName renders a type for `is`/`as`/match branches.
+func (t *pkgT) matchTypeName(ty types.Type) string {
+	if p, ok := ty.(*types.Pointer); ok {
+		return t.vType(p.Elem())
+	}
+	return t.vType(ty)
+}
+
+// ---- defer ----
+
+func (t *pkgT) emitDeferSetup(body *ast.BlockStmt) {
+	nested := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.DeferStmt:
+			_ = x
+		case *ast.BlockStmt:
+			if x != body {
+				ast.Inspect(x, func(m ast.Node) bool {
+					if _, ok := m.(*ast.FuncLit); ok {
+						return false
+					}
+					if _, ok := m.(*ast.DeferStmt); ok {
+						nested = true
+					}
+					return !nested
+				})
+				return false
+			}
+		}
+		return true
+	})
+	if !nested {
+		return
+	}
+	ds := t.tmp("defers")
+	t.fn.deferStack = ds
+	t.addHelper("deferfn", "type Go2vDeferFn = fn ()\n")
+	t.p("mut %s := []Go2vDeferFn{}", ds)
+	t.p("defer {")
+	t.p("\tfor i := %s.len - 1; i >= 0; i-- {", ds)
+	t.p("\t\t%s[i]()", ds)
+	t.p("\t}")
+	t.p("}")
+}
+
+func (t *pkgT) emitDefer(s *ast.DeferStmt) {
+	call := s.Call
+	// defer func() { ... }()
+	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) {
+		t.p("defer {")
+		saved := t.fn
+		t.fn = &funcCtx{sig: t.info.Types[fl].Type.(*types.Signature), parent: saved, errRename: saved.errRename}
+		t.block(fl.Body.List)
+		t.fn = saved
+		t.p("}")
+		return
+	}
+	// evaluate arguments now, as Go does, by binding them to temporaries
+	nc := *call
+	nc.Args = make([]ast.Expr, len(call.Args))
+	sig, _ := t.info.Types[call.Fun].Type.(*types.Signature)
+	for i, a := range call.Args {
+		nc.Args[i] = a
+		if t.info.Types[a].Value != nil {
+			continue
+		}
+		if _, isLit := a.(*ast.FuncLit); isLit {
+			continue
+		}
+		tmp := t.tmp("darg")
+		at := t.typeOf(a)
+		var pt types.Type
+		if sig != nil && i < sig.Params().Len() && !(sig.Variadic() && i >= sig.Params().Len()-1) {
+			pt = sig.Params().At(i).Type()
+			at = pt
+		}
+		t.p("%s := %s", tmp, t.valueExpr(a, pt, false))
+		nc.Args[i] = t.synthIdent(tmp, at)
+	}
+	call = &nc
+	t.info.Types[call] = t.info.Types[s.Call]
+	callStr := ""
+	if t.isResultCall(call) {
+		callStr = t.rawExpr(call) + " or {}"
+		if z := t.resultZeros(t.info.Types[call.Fun].Type.Underlying().(*types.Signature)); z != "" {
+			callStr = "_ := " + t.rawExpr(call) + " or { " + z + " }"
+		}
+	} else {
+		callStr = t.expr(call)
+	}
+	if t.fn.deferStack != "" {
+		caps := t.capturesOf(call)
+		t.p("%s << fn %s() {", t.fn.deferStack, capList(caps))
+		t.p("\t%s", callStr)
+		t.p("}")
+		return
+	}
+	t.p("defer {")
+	t.p("\t%s", callStr)
+	t.p("}")
+}
+
+// synthIdent makes an identifier bound to a fresh variable named name.
+func (t *pkgT) synthIdent(name string, ty types.Type) *ast.Ident {
+	id := ast.NewIdent(name)
+	v := types.NewVar(token.NoPos, t.pkg, name, ty)
+	t.info.Uses[id] = v
+	t.info.Types[id] = types.TypeAndValue{Type: ty}
+	t.nm.names[v] = name
+	return id
+}
+
+func nonEmpty(xs []string) []string {
+	var out []string
+	for _, x := range xs {
+		if x != "" {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func capList(caps []string) string {
+	if len(caps) == 0 {
+		return ""
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, c := range caps {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return "[" + strings.Join(out, ", ") + "] "
+}
+
+func containsReturn(b *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(b, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ReturnStmt:
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// capturesOf lists local variables referenced in n but declared outside it.
+func (t *pkgT) capturesOf(n ast.Node) []string {
+	var caps []string
+	seen := map[types.Object]bool{}
+	ast.Inspect(n, func(m ast.Node) bool {
+		id, ok := m.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := t.info.Uses[id]
+		v, ok := obj.(*types.Var)
+		if !ok || v.IsField() || seen[obj] {
+			return true
+		}
+		if obj.Parent() == t.pkg.Scope() || obj.Parent() == types.Universe || obj.Pkg() != t.pkg {
+			return true
+		}
+		if obj.Pos() >= n.Pos() && obj.Pos() < n.End() {
+			return true
+		}
+		if t.fn != nil && t.fn.errRename[obj] != "" {
+			return true
+		}
+		if isErrorType(obj.Type()) && !t.errVar[obj] {
+			return true
+		}
+		seen[obj] = true
+		name := t.objName(obj)
+		if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] {
+			name = "mut " + name
+		}
+		caps = append(caps, name)
+		return true
+	})
+	return caps
+}
+
+// ---- select ----
+
+func (t *pkgT) emitSelect(s *ast.SelectStmt) {
+	t.p("select {")
+	t.ind++
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CommClause)
+		switch comm := cc.Comm.(type) {
+		case nil:
+			t.p("else {")
+		case *ast.SendStmt:
+			t.p("%s <- %s {", t.expr(comm.Chan), t.expr(comm.Value))
+		case *ast.ExprStmt:
+			t.p("_ := %s {", t.expr(comm.X))
+		case *ast.AssignStmt:
+			lhs := t.lhsName(comm.Lhs[0], comm.Tok == token.DEFINE)
+			t.p("%s %s %s {", lhs, comm.Tok, t.expr(comm.Rhs[0]))
+		}
+		t.block(cc.Body)
+		t.p("}")
+	}
+	t.ind--
+	t.p("}")
+}
