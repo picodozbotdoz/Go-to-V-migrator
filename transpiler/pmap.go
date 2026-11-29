@@ -183,14 +183,19 @@ func (p *Program) recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
 	if _, isPtr := t.(*types.Pointer); isPtr {
 		return
 	}
+	// Compute the key strings before the stores: a store into a
+	// reference-valued map is wrapped in unsafe by the translation, and the
+	// nil types.Qualifier argument would put unsafe{nil} inside it, which V
+	// rejects (already inside unsafe block).
+	ts := types.TypeString(t, nil)
 	switch u := t.Underlying().(type) {
 	case *types.Struct:
 		if nt, ok := t.(*types.Named); ok {
-			p.anyKeyStructs[types.TypeString(t, nil)] = nt
+			p.anyKeyStructs[ts] = nt
 		}
 	case *types.Interface:
 		if !u.Empty() {
-			p.anyKeyIfaces[types.TypeString(t, nil)] = t
+			p.anyKeyIfaces[ts] = t
 		}
 	}
 }
