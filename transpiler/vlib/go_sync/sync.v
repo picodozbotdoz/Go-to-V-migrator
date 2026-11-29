@@ -316,6 +316,12 @@ mut:
 }
 
 pub fn new_cond(l Locker) &Cond {
+	// Only a *Mutex Locker is supported: unref2 reinterprets the interface
+	// box, so a structurally valid non-Mutex Locker would silently corrupt
+	// memory. Fail loudly instead.
+	if l !is Mutex {
+		panic('sync: NewCond: non-Mutex Locker not supported')
+	}
 	mp := go2v.unref2[Locker, Mutex](l)
 	return &Cond{
 		c: sync.new_cond(&mp.m)
