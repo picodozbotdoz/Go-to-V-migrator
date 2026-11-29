@@ -2194,7 +2194,6 @@ func (t *pkgT) writesIn(n ast.Node, obj types.Object) bool {
 	return found
 }
 
-
 // objOfName finds the parameter of the current function whose V name is v.
 func (t *pkgT) objOfName(v string) types.Object {
 	for obj := range t.paramSet {
