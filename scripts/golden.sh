@@ -9,9 +9,19 @@
 # Env:
 #   V         path to the V compiler (default: `v` on PATH)
 #   LINES_MAX diff/error lines shown per failure (default: 12)
+#
+# All scratch state (built binary, transpiler output, V cache) lives in
+# scripts/.tmp/ of THIS worktree, so concurrent runs from different
+# worktrees never clobber each other.
 set -u
 V=${V:-v}
 cd "$(dirname "$0")/.."
+TMPBASE="$PWD/scripts/.tmp"
+mkdir -p "$TMPBASE/out"
+BIN="$TMPBASE/go2v-bin"
+ERR="$TMPBASE/go2v-err"
+VERR="$TMPBASE/go2v-verr"
+export VCACHE="${VCACHE:-$TMPBASE/vcache}"
 
 all_names() {
   local d
@@ -40,7 +50,7 @@ if [ "$1" = "--quick" ]; then
   if [ $# -gt 0 ]; then names=("$@"); else mapfile -t names < <(all_names); fi
 fi
 
-go build -o /tmp/go2v-bin ./cmd/go2v || exit 1
+go build -o "$BIN" ./cmd/go2v || exit 1
 
 # run_one <name>: transpile + run + diff. Sets REASON="" on pass, else the
 # failure kind (transpile|v|output); diagnostics go to $DIAG (fd number).
@@ -48,22 +58,22 @@ REASON=""
 DIAG=1
 run_one() {
   local n=$1
-  local d=testdata/golden/$n out=/tmp/go2v-out/$n
+  local d=testdata/golden/$n out="$TMPBASE/out/$n"
   REASON=""
   rm -rf "$out"; mkdir -p "$out"
-  if ! /tmp/go2v-bin -q -o "$out" "$d" 2>/tmp/go2v-err; then
+  if ! "$BIN" -q -o "$out" "$d" 2>"$ERR"; then
     REASON=transpile
     echo "FAIL $n (transpile)" >&$DIAG
-    head -5 /tmp/go2v-err >&$DIAG
+    head -5 "$ERR" >&$DIAG
     return
   fi
   local want got
   want=$(cd "$d" && go run . 2>&1)
-  got=$(cd "$out" && "$V" -enable-globals -w run . 2>/tmp/go2v-verr)
+  got=$(cd "$out" && "$V" -enable-globals -w run . 2>"$VERR")
   if [ $? -ne 0 ]; then
     REASON=v
     echo "FAIL $n (v)" >&$DIAG
-    grep -E 'error:|^\s+[0-9]+ \|' /tmp/go2v-verr | grep -A1 error: | head -${LINES_MAX:-12} >&$DIAG
+    grep -E 'error:|^\s+[0-9]+ \|' "$VERR" | grep -A1 error: | head -${LINES_MAX:-12} >&$DIAG
     return
   fi
   if [ "$want" != "$got" ]; then
