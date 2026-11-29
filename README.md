@@ -92,8 +92,11 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
   would panic (`hi > cap`) the helper extends silently.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
-- `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover
-  generic functions and types as far as go/types needs them.
+- `recover` returns nil (a warning is printed). Backward `goto` lowers to a labeled-loop
+  wrapper under static safety checks (no jumps into the region, single label, region ends
+  in a return); other shapes warn and keep V's `goto`, which may miscompile — forward
+  `goto` remains unsupported. Generics cover generic functions and types as far as
+  go/types needs them.
 - Inside an interface V reports the value type index for `T` and `*T` alike, so the two forms
   cannot be told apart at run time: when a type switch lists both `case T` and `case *T`, the
   pointer case wins and `T` values follow it (byte-identical as long as only pointers of such
