@@ -108,9 +108,40 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 		return "go2v_err_str(" + x + ")"
 	}
 	if verb == 'v' || verb == 's' {
+		if _, pm := isPMap(tt); pm {
+			for _, mn := range []string{"Error", "String"} {
+				if obj, _, _ := types.LookupFieldOrMethod(tt, true, t.pkg, mn); obj != nil {
+					if f, ok := obj.(*types.Func); ok {
+						if fname, ok := t.pmapMethodFunc(f); ok {
+							if f.Pkg() != t.pkg {
+								fname = t.modRef(f.Pkg()) + "." + fname
+							}
+							return fname + "(" + x + ")"
+						}
+					}
+				}
+			}
+		}
 		if _, isPtr := tt.(*types.Pointer); isPtr && (t.hasMethod(tt, "Error") || t.hasMethod(tt, "String")) {
-			// V miscompiles .str() on some generic-returned references.
-			x = "(*" + x + ")"
+			// V miscompiles .str() on some generic-returned references:
+			// call it on a local
+			m := "str"
+			if t.hasMethod(tt, "Error") {
+				m = "msg"
+			}
+			h := "go2v_pstr_" + mangle(t.vType(tt))
+			t.addHelper(h, "fn "+h+"(p "+t.vType(tt)+") string {\n\tmut q := unsafe { p }\n\treturn q."+m+"()\n}\n")
+			return h + "(" + x + ")"
+		}
+		if (t.hasMethod(tt, "Error") || t.hasMethod(tt, "String")) && t.fmtMethodMut(tt) && !isIdentLike(x) {
+			// mut String/Error needs a mutable variable receiver
+			m := "str"
+			if t.hasMethod(tt, "Error") {
+				m = "msg"
+			}
+			h := "go2v_m" + m + "_" + mangle(t.vType(tt))
+			t.addHelper(h, "fn "+h+"(x "+t.vType(tt)+") string {\n\tmut y := unsafe { x }\n\treturn y."+m+"()\n}\n")
+			return h + "(" + x + ")"
 		}
 		if t.hasMethod(tt, "Error") {
 			return x + ".msg()"
@@ -124,6 +155,9 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 		switch {
 		case u.Info()&types.IsString != 0:
 			if _, named := tt.(*types.Named); named {
+				if strings.HasSuffix(x, ")") {
+					return "'${" + x + "}'" // V cannot cast a call result by address
+				}
 				return "string(" + x + ")"
 			}
 			return x
@@ -176,6 +210,14 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 		return name + "(" + x + ")"
 	case *types.Map:
 		name := t.fmtHelperName(tt, verb, plus)
+		if pm, ok := isPMap(tt); ok {
+			if _, done := t.helpers[name]; !done {
+				t.addHelper(name, "")
+				// unsorted: identity keys have no stable order
+				t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut parts := []string{}\n\tfor pk, v in m.rvals() {\n\t\tk := m.keys[pk] or { continue }\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, t.vType(tt), t.fmtOf("k", pm.Key(), verb, plus), t.fmtOf("v", pm.Elem(), verb, plus))
+			}
+			return name + "(" + x + ")"
+		}
 		if _, done := t.helpers[name]; !done {
 			t.addHelper(name, "")
 			arg := t.vType(tt)
@@ -197,7 +239,11 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 				var p string
 				if _, isPtr := f.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(f.Type(), "String") && !t.hasMethod(f.Type(), "Error") {
 					// Go prints nested pointers as addresses
-					p = "'0x' + u64(voidptr(s." + t.objName(f) + ")).hex()"
+					if f.Embedded() {
+						p = "'0x' + u64(voidptr(&s." + t.objName(f) + ")).hex()"
+					} else {
+						p = "'0x' + u64(voidptr(s." + t.objName(f) + ")).hex()"
+					}
 				} else {
 					p = t.fmtOf("s."+t.objName(f), f.Type(), verb, plus)
 				}
@@ -211,7 +257,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 				// an array join keeps V's expression depth small for wide structs
 				joined = "[" + strings.Join(parts, ", ") + "].join(' ')"
 			}
-			body := fmt.Sprintf("fn %s(s %s) string {\n\treturn '{' + %s + '}'\n}\n", name, t.vType(tt), joined)
+			body := fmt.Sprintf("fn %s(s_ %s) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, t.vType(tt), joined)
 			t.helpers[name] = body
 		}
 		return name + "(" + x + ")"
@@ -409,8 +455,7 @@ func parseFormat(f string) ([]fmtPiece, bool) {
 func (t *pkgT) sprintf(c *ast.CallExpr, fmtArg ast.Expr, args []ast.Expr) string {
 	tv := t.info.Types[fmtArg]
 	if tv.Value == nil || tv.Value.Kind() != constant.String {
-		t.warn(c, "non-constant format string not supported")
-		return "'UNSUPPORTED_FORMAT'"
+		return t.dynSprintf(c, fmtArg, args)
 	}
 	pieces, ok := parseFormat(constant.StringVal(tv.Value))
 	if !ok {
@@ -682,4 +727,27 @@ func (t *pkgT) dynTypeName(x string, tt types.Type) string {
 		t.helpers[name] = "fn " + name + "(v " + t.vType(tt) + ") string {\n" + b.String() + "\treturn '?'\n}\n"
 	}
 	return name + "(" + x + ")"
+}
+
+// dynSprintf formats with a format string known only at run time.
+func (t *pkgT) dynSprintf(c *ast.CallExpr, fmtArg ast.Expr, args []ast.Expr) string {
+	t.imports["go2v"] = true
+	f := t.expr(fmtArg)
+	if c.Ellipsis.IsValid() && len(args) == 1 {
+		return "go2v.sprintf(" + f + ", " + t.expr(args[0]) + ")"
+	}
+	anyT := types.Universe.Lookup("any").Type()
+	var vs []string
+	for _, a := range args {
+		at := t.typeOf(a)
+		if at != nil && !types.IsInterface(at) && (t.hasMethod(at, "String") || t.hasMethod(at, "Error")) {
+			vs = append(vs, "go2v.Any("+t.fmtOf(t.expr(a), at, 'v', false)+")")
+			continue
+		}
+		vs = append(vs, t.valueExpr(a, anyT, false))
+	}
+	if len(vs) == 0 {
+		return "go2v.sprintf(" + f + ", []go2v.Any{})"
+	}
+	return "go2v.sprintf(" + f + ", [" + strings.Join(vs, ", ") + "])"
 }

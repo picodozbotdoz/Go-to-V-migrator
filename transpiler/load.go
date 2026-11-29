@@ -35,16 +35,21 @@ var vlib embed.FS
 // translateStd lists standard-library packages translated from source.
 // Everything outside the standard library is always translated.
 var translateStd = map[string]bool{
-	"go/token":            true,
-	"go/scanner":          true,
-	"unicode/utf8":        true,
-	"go/ast":              true,
-	"go/parser":           true,
-	"go/build/constraint": true,
-	"go/constant":         true,
-	"math/bits":           true,
-	"internal/byteorder":  true,
-	"math/big":            true,
+	"go/token":              true,
+	"go/scanner":            true,
+	"unicode/utf8":          true,
+	"go/ast":                true,
+	"go/parser":             true,
+	"go/build/constraint":   true,
+	"go/constant":           true,
+	"math/bits":             true,
+	"internal/byteorder":    true,
+	"math/big":              true,
+	"go/types":              true,
+	"go/version":            true,
+	"internal/gover":        true,
+	"internal/types/errors": true,
+	"internal/goversion":    true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -52,10 +57,11 @@ var translateStd = map[string]bool{
 var skipFiles = map[string]bool{
 	"go/ast/print.go": true,
 	// math/rand and encoding support in math/big.
-	"math/big/prime.go":      true,
-	"math/big/floatmarsh.go": true,
-	"math/big/intmarsh.go":   true,
-	"math/big/ratmarsh.go":   true,
+	"go/types/badlinkname.go": true,
+	"math/big/prime.go":       true,
+	"math/big/floatmarsh.go":  true,
+	"math/big/intmarsh.go":    true,
+	"math/big/ratmarsh.go":    true,
 }
 
 // skipFuncs lists std functions, methods (pkg.Type.Method) and types left out of translation because they need

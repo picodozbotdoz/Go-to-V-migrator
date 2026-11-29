@@ -21,8 +21,8 @@ reaches V:
 
 | Mode | Which packages | Output |
 |---|---|---|
-| translate | every non-standard package, plus the std allowlist in `transpiler/load.go` (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/build/constraint`, `unicode/utf8`) | a V module translated from the Go source |
-| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`) | the shim, copied verbatim |
+| translate | every non-standard package, plus the std allowlist in `transpiler/load.go` (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/constant`, `go/types`, `go/version`, `go/build/constraint`, `math/big`, `math/bits`, `unicode/utf8` and their internal helpers) | a V module translated from the Go source |
+| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`, `container/heap`, `internal/godebug`, `internal/buildcfg`) | the shim, copied verbatim |
 | mapped | the remaining std packages (`fmt`, `strings`, `strconv`, `os`, ...) | calls rewritten to V builtins by the templates in `stdlib.go` |
 
 Each translated or shimmed package becomes a subdirectory module of the output:
@@ -60,7 +60,8 @@ V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 | any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers |
 | packages | multi-package programs, Go std packages translated from source | one V module per package (see above) |
 | type switches | concrete, pointer, interface and `nil` cases | if-chains on V type indexes (`x.type_idx() == typeof[T]().idx`) with generated extraction helpers |
-| pointer / interface map keys | `map[*T]V`, `map[I]V` | `go2v.PMap[K, V]` keyed by pointer identity |
+| pointer / interface map keys | `map[*T]V`, `map[I]V`, `map[struct]V`, nil maps, maps stored in maps | `go2v.PMap[K, V]` keyed by pointer identity or field values, used by reference like a Go map |
+| package variables | initialization order across files, `init()` | typed `__global`s assigned in one module `init()` in Go's InitOrder |
 
 Mutability is inferred: a variable, parameter or receiver is `mut` only when the Go code
 assigns it, mutates through it, takes its address or calls a mutating method on it.
@@ -69,10 +70,12 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 
 - V `int` is 32-bit; Go `int` maps to V `int`. Use `int64` in Go where 64-bit range matters.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
-- `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover simple
-  generic functions only. Comparing two interface values with `==` is not supported yet.
-- Inside `any`, V cannot tell `T` from `*T`; type switches and `%T` assume `*T` for structs
-  with pointer-receiver methods.
+- `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover
+  generic functions and types as far as go/types needs them.
+- Inside an interface, V cannot tell `T` from `*T`; type switches and `%T` assume `*T` for structs
+  with pointer-receiver methods, and a `case T` next to a `case *T` is dropped.
+- Interface `==` compares dynamic type, then value for basic types and identity otherwise
+  (Go compares struct values field by field).
 - `fmt` verbs on `any` values whose dynamic type is only known at run time are limited.
 - Goroutines/channels/select have a first-pass mapping (`spawn`, `chan`) but are untested (milestone 3).
 

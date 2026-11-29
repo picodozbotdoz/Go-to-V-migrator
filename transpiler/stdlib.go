@@ -86,6 +86,12 @@ var stdFuncs = map[string]string{
 	"strconv.AppendInt":              "go2v.append_int($0, $1, $2)",
 	"strconv.UnquoteChar":            "go2v.unquote_char($0, $1)",
 	"strings.NewReader":              "go2v.new_str_reader($0)",
+	"strings.Compare":                "go2v.str_compare($0, $1)",
+	"bytes.NewBufferString":          "go2v.new_buffer_string($0)",
+	"strings.LastIndexAny":           "go2v.last_index_any($0, $1)",
+	"sort.Search":                    "go2v.search($0, $1)",
+	"unicode.IsGraphic":              "go2v.is_graphic($0)",
+	"runtime.Caller":                 "go2v.caller($0)",
 	"os.Exit":                        "exit($0)",
 	"os.Getenv":                      "os.getenv($0)",
 	"os.ReadFile":                    "os.read_bytes($0)",
@@ -171,6 +177,27 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		}
 		t.warn(c, "fmt.%s to arbitrary writer not supported yet", name)
 		return "print(" + s + ")", true
+	case "slices.Contains", "slices.Index":
+		// identity semantics for pointers and interfaces (V == compares pointees)
+		st, _ := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
+		if st != nil {
+			_, isPtr := st.Elem().Underlying().(*types.Pointer)
+			isIface := types.IsInterface(st.Elem()) && !isErrorType(st.Elem())
+			if isPtr || isIface {
+				ev := t.vType(st.Elem())
+				h := "go2v_slices_index_" + mangle(ev)
+				eq := "voidptr(x) == voidptr(v)"
+				if isIface {
+					eq = t.ifaceEqHelper(st.Elem()) + "(x, v)"
+				}
+				t.addHelper(h, "fn "+h+"(s []"+ev+", v "+ev+") int {\n\tfor i, x in s {\n\t\tif "+eq+" {\n\t\t\treturn i\n\t\t}\n\t}\n\treturn -1\n}\n")
+				call := h + "(" + t.expr(c.Args[0]) + ", " + t.valueExpr(c.Args[1], st.Elem(), false) + ")"
+				if name == "Contains" {
+					return "(" + call + " >= 0)", true
+				}
+				return call, true
+			}
+		}
 	case "sort.Sort", "sort.Stable":
 		t.addHelper("sortsort", "fn go2v_sort_sort[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j, j - 1); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
 		return "go2v_sort_sort(mut " + t.expr(c.Args[0]) + ")", true

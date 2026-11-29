@@ -26,6 +26,11 @@ func (t *pkgT) vType(tt types.Type) string {
 		if isErrorType(x) {
 			return "IError"
 		}
+		if pm, ok := isPMap(x); ok && x.Obj().Pkg() != nil {
+			// V passes an alias of a reference type by address to methods
+			// of the referenced struct, so named PMaps use the PMap type
+			return t.pmapType(pm)
+		}
 		obj := x.Obj()
 		if obj.Pkg() == nil {
 			return obj.Name()
@@ -48,6 +53,13 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		return t.objName(obj) + t.typeArgs(x)
 	case *types.Pointer:
+		if _, isSl := x.Elem().(*types.Slice); isSl {
+			// V rejects &[]T; an alias of []T is accepted
+			el := t.vType(x.Elem())
+			name := "Go2vSlice" + mangle(el)
+			t.addHelper("slicealias_"+name, "pub type "+name+" = "+el+"\n")
+			return "&" + name
+		}
 		return "&" + t.vType(x.Elem())
 	case *types.Slice:
 		return "[]" + t.elemType(x.Elem())
@@ -214,10 +226,10 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return vt + "(" + z + ")"
 	case *types.Pointer:
-		return "&" + t.vType(u.Elem()) + "(unsafe { nil })"
+		return t.vType(tt) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
 		if pm, ok := isPMap(tt); ok {
-			return t.pmapNew(pm)
+			return t.pmapNil(pm) // nil map, like Go
 		}
 		return t.vType(tt) + "{}"
 	case *types.Array:

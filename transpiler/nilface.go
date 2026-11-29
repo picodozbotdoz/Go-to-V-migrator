@@ -65,7 +65,7 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 		if t.ifaceMethodMut(m) {
 			recv = "mut _ " + nm
 		}
-		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), t.sigString(m.Type().(*types.Signature), false))
+		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), t.sigString2(m.Type().(*types.Signature), false, true))
 		t.p("\tpanic('runtime error: invalid memory address or nil pointer dereference')")
 		t.p("}")
 		t.p("")
@@ -83,6 +83,10 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 	toNil := t.nilIface(to)
 	if toNil == "" {
 		return toV + "(" + v + ")"
+	}
+	if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() {
+		// V cannot convert between distinct interfaces: enumerate implementers
+		return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
 	}
 	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
 	fn := "go2v_" + strings.ToLower(key)

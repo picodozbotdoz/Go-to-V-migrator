@@ -11,6 +11,8 @@ var stdMutCalls = map[string]bool{
 	"sort.Ints": true, "sort.Strings": true, "io.ReadAll": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
+	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
+	"container/heap.Fix": true, "container/heap.Remove": true,
 }
 
 // stdMutMethods lists stdlib methods with mutable receivers.
@@ -27,6 +29,7 @@ type paramInfo struct {
 	recv  bool
 	isPtr bool
 	vari  bool // variadic parameter (V forbids `mut ...T`)
+	value bool // the function is used as a value: its V type must not change
 }
 
 func (t *pkgT) analyzeMut() {
@@ -35,6 +38,7 @@ func (t *pkgT) analyzeMut() {
 	t.copyParm = t.prog.copyParm
 	t.globals = map[types.Object]bool{}
 	t.mutRecvMethods = t.prog.mutRecv
+	t.funcValues = map[*types.Func]bool{}
 	t.mutParam = t.prog.mutParam
 	params := map[types.Object]paramInfo{}
 	var bodies []ast.Node
@@ -51,10 +55,39 @@ func (t *pkgT) analyzeMut() {
 				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
 			}
 			for i := 0; i < sig.Params().Len(); i++ {
-				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1}
+				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && ifaceMethods[fobj.Name()])}
 			}
 			bodies = append(bodies, fd)
 		}
+		// functions used as values (not called)
+		called := map[*ast.Ident]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				switch fn := ast.Unparen(c.Fun).(type) {
+				case *ast.Ident:
+					called[fn] = true
+				case *ast.SelectorExpr:
+					called[fn.Sel] = true
+				case *ast.IndexExpr:
+					if id, ok := fn.X.(*ast.Ident); ok {
+						called[id] = true
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(f, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok || called[id] {
+				return true
+			}
+			if fo, ok := t.info.Uses[id].(*types.Func); ok && fo.Pkg() == t.pkg {
+				if s := fo.Type().(*types.Signature); s.Recv() == nil {
+					t.funcValues[fo] = true
+				}
+			}
+			return true
+		})
 		// package var initialisers may contain closures
 		bodies = append(bodies, f)
 	}
@@ -64,7 +97,7 @@ func (t *pkgT) analyzeMut() {
 			if fl, ok := n.(*ast.FuncLit); ok {
 				sig := t.info.Types[fl].Type.(*types.Signature)
 				for i := 0; i < sig.Params().Len(); i++ {
-					params[sig.Params().At(i)] = paramInfo{vari: sig.Variadic() && i == sig.Params().Len()-1}
+					params[sig.Params().At(i)] = paramInfo{vari: sig.Variadic() && i == sig.Params().Len()-1, value: true}
 				}
 			}
 			return true
@@ -76,6 +109,26 @@ func (t *pkgT) analyzeMut() {
 		t.paramSet[p] = true
 	}
 	defer t.analyzeBoxes()
+	// params captured by closures are copied: a `mut` param is a pointer to
+	// the caller's variable, which a closure run later would outlive
+	captured := map[types.Object]bool{}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			fl, ok := n.(*ast.FuncLit)
+			if !ok {
+				return true
+			}
+			ast.Inspect(fl.Body, func(m ast.Node) bool {
+				if id, ok := m.(*ast.Ident); ok {
+					if obj := t.info.Uses[id]; obj != nil && t.paramSet[obj] && (obj.Pos() < fl.Pos() || obj.Pos() >= fl.End()) {
+						captured[obj] = true
+					}
+				}
+				return true
+			})
+			return true
+		})
+	}
 	changed := true
 	t.assigned = map[types.Object]bool{}
 	markAssigned := func(obj types.Object) {
@@ -128,10 +181,19 @@ func (t *pkgT) analyzeMut() {
 			}
 			if pt, ok := obj.Type().Underlying().(*types.Pointer); ok {
 				if _, isStruct := pt.Elem().Underlying().(*types.Struct); !isStruct {
-					return // writes go through unsafe deref
+					// writes go through unsafe deref; a mutable copy of the
+					// pointer lets mut methods be called on it
+					if !pi.recv {
+						t.copyParm[obj] = true
+					}
+					return
 				}
 			}
-			if pi.vari {
+			if pi.vari || pi.value || (pi.fn != nil && t.funcValues[pi.fn]) {
+				t.copyParm[obj] = true
+				return
+			}
+			if captured[obj] {
 				t.copyParm[obj] = true
 				return
 			}
@@ -291,6 +353,31 @@ func (t *pkgT) analyzeBoxes() {
 						loopVars[t.info.Defs[id]] = true
 					}
 				}
+			}
+			return true
+		})
+	}
+	// V keeps an interface-typed local on the stack even when its address
+	// escapes (&x), so such locals live in a heap box.
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			u, ok := n.(*ast.UnaryExpr)
+			if !ok || u.Op != token.AND {
+				return true
+			}
+			id, ok := ast.Unparen(u.X).(*ast.Ident)
+			if !ok {
+				return true
+			}
+			obj, ok := t.info.Uses[id].(*types.Var)
+			if !ok || obj.IsField() || obj.Parent() == t.pkg.Scope() || obj.Pkg() != t.pkg || loopVars[obj] {
+				return true
+			}
+			if _, isParam := t.paramSet[obj]; isParam {
+				return true
+			}
+			if types.IsInterface(obj.Type()) && !isErrorType(obj.Type()) {
+				t.boxed[obj] = true
 			}
 			return true
 		})

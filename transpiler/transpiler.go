@@ -37,10 +37,12 @@ type pkgT struct {
 	errVar   map[types.Object]bool // error locals that need a real V variable
 	consumed map[ast.Node]bool     // statements folded into error patterns
 
-	imports  map[string]bool // V imports of the current file
-	helpers  map[string]string
-	helperNm []string
-	hoisted  []string // hoisted local type declarations
+	imports    map[string]bool // V imports of the current file
+	helpers    map[string]string
+	helperNm   []string
+	hoisted    []string                  // hoisted local type declarations
+	globalInit map[types.Object][]string // init statements of __global vars
+	initFns    []string                  // translated Go init functions, in order
 
 	// per-function state
 	fn    *funcCtx
@@ -63,6 +65,9 @@ type pkgT struct {
 	lvalue         bool // rendering an assignment target
 	visible        map[*types.Package]bool
 	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
+	localUsed      map[string]bool       // V names used in the current function
+	funcValues     map[*types.Func]bool  // package funcs referenced as values
+	callFun        ast.Expr              // the Fun of the call being rendered
 }
 
 func (t *pkgT) markDerefd(o types.Object) {
@@ -126,6 +131,8 @@ func TranspileDir(dir string) (*Result, error) {
 	if err := addShim("go2v"); err != nil {
 		return nil, err
 	}
+	refMaps = map[string]bool{}
+	prog.markRefMaps()
 	ts := map[*Package]*pkgT{}
 	for _, pk := range prog.Pkgs {
 		if pk.Mode == modeTranslate {
@@ -233,6 +240,9 @@ func (t *pkgT) run() (*Result, error) {
 		name := strings.TrimSuffix(filepath.Base(t.fset.File(f.Pos()).Name()), ".go")
 		res.Files[vFileName(name)] = hdr.String() + body
 	}
+	if pi := t.packageInit(); pi != "" {
+		t.hoisted = append(t.hoisted, pi)
+	}
 	// helpers file
 	if len(t.helperNm) > 0 || len(t.hoisted) > 0 {
 		t.imports = map[string]bool{}
@@ -338,14 +348,44 @@ func (t *pkgT) emitFile(f *ast.File) {
 			t.emitFunc(d, "")
 		}
 	}
-	if len(inits) > 0 {
-		t.p("fn init() {")
-		for _, n := range inits {
-			t.p("\t%s()", n)
+	t.initFns = append(t.initFns, inits...)
+}
+
+// packageInit renders the module's single V init function: package vars in
+// Go initialization order, then Go init functions.
+func (t *pkgT) packageInit() string {
+	var b strings.Builder
+	done := map[types.Object]bool{}
+	emit := func(o types.Object) {
+		if lines, ok := t.globalInit[o]; ok && !done[o] {
+			done[o] = true
+			for _, l := range lines {
+				b.WriteString("\t" + l + "\n")
+			}
 		}
-		t.p("}")
-		t.p("")
 	}
+	for _, in := range t.info.InitOrder {
+		for _, v := range in.Lhs {
+			emit(v)
+		}
+	}
+	var rest []types.Object
+	for o := range t.globalInit {
+		if !done[o] {
+			rest = append(rest, o)
+		}
+	}
+	sort.Slice(rest, func(i, j int) bool { return rest[i].Pos() < rest[j].Pos() })
+	for _, o := range rest {
+		emit(o)
+	}
+	for _, n := range t.initFns {
+		b.WriteString("\t" + n + "()\n")
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return "fn init() {\n" + b.String() + "}\n"
 }
 
 var initCounter int
@@ -552,8 +592,23 @@ func (t *pkgT) implementsError(named *types.Named) bool {
 // ifaceMethodMut reports whether any implementer in this package uses a
 // mutable receiver for this method.
 func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
+	var iface *types.Interface
+	if r := m.Type().(*types.Signature).Recv(); r != nil {
+		iface, _ = r.Type().Underlying().(*types.Interface)
+	}
 	for obj := range t.mutRecvMethods {
-		if obj.Name() == m.Name() {
+		if obj.Name() != m.Name() {
+			continue
+		}
+		if iface == nil {
+			return true
+		}
+		// only implementers of m's interface matter
+		rt := obj.Type().(*types.Signature).Recv().Type()
+		if _, isPtr := rt.(*types.Pointer); !isPtr {
+			rt = types.NewPointer(rt)
+		}
+		if types.Implements(rt, iface) {
 			return true
 		}
 	}
@@ -599,8 +654,8 @@ func derefType(tt types.Type) types.Type {
 
 // fieldDefault gives a default for field types V cannot zero-initialise.
 func (t *pkgT) fieldDefault(tt types.Type) string {
-	if pm, ok := isPMap(tt); ok {
-		return t.pmapNew(pm)
+	if _, ok := isPMap(tt); ok {
+		return "unsafe { nil }" // nil map
 	}
 	switch u := tt.Underlying().(type) {
 	case *types.Pointer:
@@ -633,7 +688,23 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 			val = t.zeroValue(obj.Type())
 		}
 		if t.globals[obj] {
-			t.p("__global %s = %s", t.objName(obj), t.castIfNeeded(val, obj.Type()))
+			// V does not see inferred-type globals declared in later files:
+			// declare with a type and initialize in the module init.
+			if t.globalInit == nil {
+				t.globalInit = map[types.Object][]string{}
+			}
+			if named, ok := obj.Type().(*types.Named); ok {
+				switch named.Underlying().(type) {
+				case *types.Map, *types.Slice:
+					if _, pm := isPMap(named); !pm && !strings.HasPrefix(val, t.vType(named)+"(") {
+						val = t.vType(named) + "(" + val + ")"
+					}
+				}
+			}
+			lines := append(t.pre, t.objName(obj)+" = "+t.castIfNeeded(val, obj.Type()))
+			t.pre = nil
+			t.globalInit[obj] = lines
+			t.p("__global %s %s", t.objName(obj), t.vType(obj.Type()))
 		} else {
 			t.p("%sconst %s = %s", pubIf(id.Name), t.objName(obj), t.castIfNeeded(val, obj.Type()))
 		}
@@ -643,6 +714,9 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 
 // castIfNeeded wraps literal-ish initialisers so V infers the Go type.
 func (t *pkgT) castIfNeeded(val string, tt types.Type) string {
+	if !looksLiteral(val) {
+		return val // typed expressions keep their type
+	}
 	if b, ok := tt.Underlying().(*types.Basic); ok {
 		vt := t.vType(tt)
 		if (b.Info()&types.IsInteger != 0 && vt != "int") || (b.Info()&types.IsFloat != 0 && vt != "f64") {
@@ -768,14 +842,14 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		case isPtr:
 			recv = fmt.Sprintf("(%s &%s) ", rname, base)
 		case t.copyParm[rv]:
-			cp := rname + "_"
+			cp := t.copyName(rname)
 			recv = fmt.Sprintf("(%s %s) ", cp, base)
 			copies = append(copies, fmt.Sprintf("mut %s := %s", rname, cp))
 		default:
 			recv = fmt.Sprintf("(%s %s) ", rname, base)
 		}
 		if t.copyParm[rv] && isPtr {
-			cp := rname + "_"
+			cp := t.copyName(rname)
 			recv = strings.Replace(recv, rname+" ", cp+" ", 1)
 			copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", rname, cp))
 		}
@@ -803,6 +877,22 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			// V cannot attach methods to a PMap alias; emit a free function
 			r := strings.TrimSuffix(strings.TrimPrefix(recv, "("), ") ")
 			r = strings.TrimPrefix(r, "mut ")
+			if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+				// *M receivers may replace the map (*s = make(M)): the caller's
+				// variable is passed as a mut param
+				// variable is passed by address and written back on return
+				if f := strings.SplitN(r, " ", 2); len(f) == 2 && f[0] != "_" {
+					nm := strings.TrimSuffix(f[0], "_")
+					cp := t.copyName(nm)
+					r = cp + " &" + f[1]
+					copies = append(copies, "mut "+nm+" := unsafe { *"+cp+" }", "defer { unsafe { *"+cp+" = "+nm+" } }")
+				}
+			} else if f := strings.SplitN(r, " ", 2); len(f) == 2 && f[0] != "_" && !strings.HasSuffix(f[0], "_") {
+				// PMap operations need a mut receiver variable
+				cp := t.copyName(f[0])
+				r = cp + " " + f[1]
+				copies = append(copies, "mut "+f[0]+" := unsafe { "+cp+" }")
+			}
 			if params != "" {
 				params = r + ", " + params
 			} else {
@@ -824,7 +914,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		for i := 0; i < sig.Results().Len(); i++ {
 			r := sig.Results().At(i)
 			ctx.named = append(ctx.named, r)
-			if r.Name() == "_" {
+			if r.Name() == "_" && t.objName(r) == "_" {
 				continue
 			}
 			if t.boxed[r] {
@@ -871,7 +961,7 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 		switch {
 		case t.copyParm[v]:
-			cp := name + "_"
+			cp := t.copyName(name)
 			parts = append(parts, cp+" "+typ)
 			if sig.Variadic() && i == ps.Len()-1 {
 				copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", name, cp))
@@ -933,6 +1023,12 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 }
 
 func (t *pkgT) sigString(sig *types.Signature, withFn bool) string {
+	return t.sigString2(sig, withFn, false)
+}
+
+// sigString2 renders sig; named gives unnamed parameters a name, which V
+// requires on functions with bodies.
+func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 	var ps []string
 	for i := 0; i < sig.Params().Len(); i++ {
 		v := sig.Params().At(i)
@@ -942,6 +1038,8 @@ func (t *pkgT) sigString(sig *types.Signature, withFn bool) string {
 		}
 		if v.Name() != "" && v.Name() != "_" {
 			ps = append(ps, safeIdent(snake(v.Name()))+" "+ty)
+		} else if named {
+			ps = append(ps, fmt.Sprintf("p%d_ %s", i, ty))
 		} else {
 			ps = append(ps, ty)
 		}
@@ -1027,4 +1125,17 @@ func (t *pkgT) skippedFunc(d *ast.FuncDecl) bool {
 		key += id.Name + "."
 	}
 	return skipFuncs[key+d.Name.Name]
+}
+
+// looksLiteral reports whether a rendered V expression is a bare literal,
+// which V types by default (int, f64, string) instead of the Go type.
+func looksLiteral(v string) bool {
+	if v == "" {
+		return false
+	}
+	switch c := v[0]; {
+	case c >= '0' && c <= '9', c == '-', c == '\'', c == '"', c == '`':
+		return !strings.ContainsAny(v[1:], "(")
+	}
+	return v == "true" || v == "false"
 }

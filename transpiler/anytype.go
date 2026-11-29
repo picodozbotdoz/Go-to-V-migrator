@@ -3,6 +3,7 @@ package transpiler
 import (
 	"fmt"
 	"go/ast"
+	"go/token"
 	"go/types"
 	"strings"
 )
@@ -106,6 +107,11 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		}
 		return t.ifaceHelper(st, ct, it) + "_to(" + subj + ")"
 	}
+	if b, ok := ct.Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+		if _, named := ct.(*types.Named); named {
+			return "go2v.unbox_str[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
+		}
+	}
 	return "go2v.unbox2[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
 }
 
@@ -155,6 +161,16 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 	}
 	var def *ast.CaseClause
 	first := true
+	// V boxes T and &T with the same type index, so a `case T` next to a
+	// `case *T` cannot be told apart; the pointer case wins.
+	ptrCase := map[string]bool{}
+	for _, c := range s.Body.List {
+		for _, e := range c.(*ast.CaseClause).List {
+			if p, ok := t.typeOf(e).(*types.Pointer); ok {
+				ptrCase[types.TypeString(p.Elem(), nil)] = true
+			}
+		}
+	}
 	for _, c := range s.Body.List {
 		cc := c.(*ast.CaseClause)
 		if cc.List == nil {
@@ -167,7 +183,15 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 				conds = append(conds, t.ifaceTest(subj, st, nil))
 				continue
 			}
+			if et := t.typeOf(e); et != nil && ptrCase[types.TypeString(et, nil)] {
+				if _, isPtr := et.(*types.Pointer); !isPtr {
+					continue
+				}
+			}
 			conds = append(conds, t.ifaceTest(subj, st, t.typeOf(e)))
+		}
+		if len(conds) == 0 {
+			continue
 		}
 		kw := "} else if"
 		if first {
@@ -252,4 +276,60 @@ func (t *pkgT) ifaceBindLine(obj types.Object, val string, iface bool) string {
 		}
 	}
 	return line
+}
+
+// ifaceCompare renders == / != where an operand is a (non-error) interface:
+// equal dynamic types and, for pointers, identity; basic values by value.
+func (t *pkgT) ifaceCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
+	var it types.Type
+	switch {
+	case lt != nil && types.IsInterface(lt) && !isErrorType(lt):
+		it = lt
+	case rt != nil && types.IsInterface(rt) && !isErrorType(rt):
+		it = rt
+	default:
+		return "", false
+	}
+	if _, isTP := it.(*types.TypeParam); isTP {
+		return "", false
+	}
+	name := t.ifaceEqHelper(it)
+	s := name + "(" + t.valueExpr(x.X, it, false) + ", " + t.valueExpr(x.Y, it, false) + ")"
+	if x.Op == token.NEQ {
+		s = "!" + s
+	}
+	return s, true
+}
+
+func (t *pkgT) ifaceEqHelper(it types.Type) string {
+	iv := t.vType(it)
+	name := "go2v_ieq_" + mangle(iv)
+	if _, done := t.helpers[name]; done {
+		return name
+	}
+	t.addHelper(name, "")
+	t.imports["go2v"] = true
+	var b strings.Builder
+	b.WriteString("\tif a.type_idx() != b.type_idx() {\n\t\treturn false\n\t}\n")
+	b.WriteString("\tif " + t.ifaceTest("a", it, nil) + " {\n\t\treturn true\n\t}\n")
+	var vals []types.Type
+	iface := it.Underlying().(*types.Interface)
+	if iface.Empty() {
+		for _, k := range []types.BasicKind{types.Int, types.Int64, types.String, types.Bool, types.Float64, types.Int32, types.Uint8, types.Uint64} {
+			vals = append(vals, types.Typ[k])
+		}
+	}
+	ts, ptr := t.implementerTypes(iface)
+	for i, nt := range ts {
+		if _, basic := nt.Underlying().(*types.Basic); basic && !ptr[i] {
+			vals = append(vals, nt)
+		}
+	}
+	for _, vt := range vals {
+		cond := t.ifaceTest("a", it, vt)
+		b.WriteString("\tif " + cond + " {\n\t\treturn " + t.ifaceExtract("a", it, vt) + " == " + t.ifaceExtract("b", it, vt) + "\n\t}\n")
+	}
+	b.WriteString("\treturn go2v.ikey(a) == go2v.ikey(b)\n")
+	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n" + b.String() + "}\n"
+	return name
 }

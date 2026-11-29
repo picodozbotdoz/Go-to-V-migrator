@@ -1,6 +1,8 @@
 // Runtime support shared by all go2v-generated modules.
 module go2v
 
+import strings
+
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
 
@@ -17,13 +19,35 @@ pub fn ikey[T](x T) voidptr {
 	return unsafe { *p }
 }
 
+// mkey is the PMap key of x: field values for structs, identity otherwise.
+pub fn mkey[T](x T) string {
+	$if T is $struct {
+		mut s := ''
+		$for f in T.fields {
+			fv := x.$(f.name)
+			s += '${fv}' + '\x1f'
+		}
+		return s
+	} $else $if T is string {
+		return x
+	} $else $if T is $int {
+		return '${x}'
+	} $else $if T is $float {
+		return '${x}'
+	} $else $if T is bool {
+		return '${x}'
+	} $else {
+		return u64(ikey(x)).str()
+	}
+}
+
 // PMap is a Go map whose keys are pointers or interfaces, which V maps
 // cannot hold. It is used by reference (&PMap) like a Go map.
 @[heap]
 pub struct PMap[K, V] {
 pub mut:
-	keys map[voidptr]K
-	vals map[voidptr]V
+	keys map[string]K
+	vals map[string]V
 }
 
 pub fn new_pmap[K, V]() &PMap[K, V] {
@@ -31,33 +55,61 @@ pub fn new_pmap[K, V]() &PMap[K, V] {
 }
 
 pub fn (m &PMap[K, V]) get(k K, zero V) V {
-	return m.vals[ikey(k)] or { zero }
+	if isnil(m) {
+		return zero
+	}
+	p := mkey(k)
+	if p in m.vals {
+		return m.vals[p]
+	}
+	return zero
 }
 
 pub fn (m &PMap[K, V]) lookup(k K, zero V) (V, bool) {
-	if v := m.vals[ikey(k)] {
+	if isnil(m) {
+		return zero, false
+	}
+	p := mkey(k)
+	if v := m.vals[p] {
 		return v, true
 	}
 	return zero, false
 }
 
 pub fn (mut m PMap[K, V]) set(k K, v V) {
-	p := ikey(k)
+	p := mkey(k)
 	m.keys[p] = k
 	m.vals[p] = v
 }
 
 pub fn (mut m PMap[K, V]) delete(k K) {
-	p := ikey(k)
+	if isnil(m) {
+		return
+	}
+	p := mkey(k)
 	m.keys.delete(p)
 	m.vals.delete(p)
 }
 
 pub fn (m &PMap[K, V]) len() int {
+	if isnil(m) {
+		return 0
+	}
 	return m.vals.len
 }
 
+// rvals returns the values map for ranging (empty for a nil map).
+pub fn (m &PMap[K, V]) rvals() map[string]V {
+	if isnil(m) {
+		return map[string]V{}
+	}
+	return m.vals
+}
+
 pub fn (mut m PMap[K, V]) clear() {
+	if isnil(m) {
+		return
+	}
 	m.keys.clear()
 	m.vals.clear()
 }
@@ -84,7 +136,9 @@ pub fn unbox[T](x Any) T {
 	if x.type_idx() != typeof[T]().idx {
 		panic('interface conversion: interface {} is ${x.type_name()}, not ${typeof[T]().name}')
 	}
-	return unsafe { *(&T(ikey(x))) }
+	p := ikey(x)
+	r := unsafe { &T(p) }
+	return *r
 }
 
 // unref returns the pointer of dynamic type &T held by x.
@@ -312,3 +366,263 @@ pub fn new_val[T](v T) &T {
 		return p
 	}
 }
+
+// sprintf is a run-time fmt.Sprintf for format strings that are not known
+// at translation time. It handles basic dynamic types; other values print
+// as their V string form when possible.
+pub fn sprintf(format string, args []Any) string {
+	mut b := []u8{}
+	mut ai := 0
+	mut i := 0
+	for i < format.len {
+		c := format[i]
+		if c != `%` {
+			b << c
+			i++
+			continue
+		}
+		i++
+		if i >= format.len {
+			b << '%!(NOVERB)'.bytes()
+			break
+		}
+		mut minus := false
+		mut zero := false
+		mut plus := false
+		for i < format.len && format[i] in [`-`, `0`, `+`, `#`, ` `] {
+			match format[i] {
+				`-` { minus = true }
+				`0` { zero = true }
+				`+` { plus = true }
+				else {}
+			}
+			i++
+		}
+		mut width := 0
+		for i < format.len && format[i] >= `0` && format[i] <= `9` {
+			width = width * 10 + int(format[i] - `0`)
+			i++
+		}
+		mut prec := -1
+		if i < format.len && format[i] == `.` {
+			i++
+			prec = 0
+			for i < format.len && format[i] >= `0` && format[i] <= `9` {
+				prec = prec * 10 + int(format[i] - `0`)
+				i++
+			}
+		}
+		if i >= format.len {
+			b << '%!(NOVERB)'.bytes()
+			break
+		}
+		verb := format[i]
+		i++
+		if verb == `%` {
+			b << `%`
+			continue
+		}
+		if ai >= args.len {
+			b << '%!'.bytes()
+			b << verb
+			b << '(MISSING)'.bytes()
+			continue
+		}
+		mut s := fmt_arg(args[ai], verb, plus, prec)
+		ai++
+		if s.len < width {
+			pad := if zero && !minus { '0' } else { ' ' }
+			if minus {
+				s = s + ' '.repeat(width - s.len)
+			} else {
+				s = pad.repeat(width - s.len) + s
+			}
+		}
+		b << s.bytes()
+	}
+	if ai < args.len {
+		b << '%!(EXTRA '.bytes()
+		for j in ai .. args.len {
+			if j > ai {
+				b << ', '.bytes()
+			}
+			b << fmt_arg(args[j], `v`, false, -1).bytes()
+		}
+		b << `)`
+	}
+	return b.bytestr()
+}
+
+fn fmt_int(v i64, verb u8, plus bool) string {
+	return match verb {
+		`x` { '${v:x}' }
+		`X` { '${v:X}' }
+		`o` { '${v:o}' }
+		`b` { '${v:b}' }
+		`c` { rune(v).str() }
+		`q` { "'" + rune(v).str() + "'" }
+		`U` { 'U+' + '${v:04X}' }
+		else { if plus && v >= 0 { '+' + v.str() } else { v.str() } }
+	}
+}
+
+fn fmt_arg(a Any, verb u8, plus bool, prec int) string {
+	if a.type_idx() == typeof[Nil]().idx {
+		return '<nil>'
+	}
+	if a.type_idx() == typeof[string]().idx {
+		mut s := unbox2[Any, string](a)
+		if prec >= 0 && prec < s.len {
+			s = s[..prec]
+		}
+		if verb == `q` {
+			return '"' + s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') + '"'
+		}
+		if verb == `x` {
+			return s.bytes().hex()
+		}
+		return s
+	}
+	if a.type_idx() == typeof[int]().idx {
+		return fmt_int(i64(unbox2[Any, int](a)), verb, plus)
+	}
+	if a.type_idx() == typeof[i64]().idx {
+		return fmt_int(unbox2[Any, i64](a), verb, plus)
+	}
+	if a.type_idx() == typeof[u64]().idx {
+		return fmt_int(i64(unbox2[Any, u64](a)), verb, plus)
+	}
+	if a.type_idx() == typeof[rune]().idx {
+		return fmt_int(i64(unbox2[Any, rune](a)), verb, plus)
+	}
+	if a.type_idx() == typeof[u8]().idx {
+		return fmt_int(i64(unbox2[Any, u8](a)), verb, plus)
+	}
+	if a.type_idx() == typeof[bool]().idx {
+		return unbox2[Any, bool](a).str()
+	}
+	if a.type_idx() == typeof[f64]().idx {
+		f := unbox2[Any, f64](a)
+		if prec >= 0 {
+			return strconv_f(f, prec)
+		}
+		return f.str()
+	}
+	if is_error(a) {
+		return to_error(a).msg()
+	}
+	return '%!' + verb.ascii_str() + '(?)'
+}
+
+fn strconv_f(f f64, prec int) string {
+	mut p := f64(1)
+	for _ in 0 .. prec {
+		p *= 10
+	}
+	s := (f64(i64(f * p + if f < 0 { -0.5 } else { 0.5 })) / p).str()
+	return s
+}
+
+// caller mirrors runtime.Caller (no stack information in V).
+pub fn caller(skip int) (u64, string, int, bool) {
+	return 0, '', 0, false
+}
+
+// str_compare mirrors strings.Compare.
+pub fn str_compare(a string, b string) int {
+	if a == b {
+		return 0
+	}
+	return if a < b { -1 } else { 1 }
+}
+
+// last_index_any mirrors strings.LastIndexAny.
+pub fn last_index_any(s string, chars string) int {
+	rs := chars.runes()
+	mut i := s.len
+	for i > 0 {
+		i--
+		if s[i] < 0x80 {
+			if rune(s[i]) in rs {
+				return i
+			}
+			continue
+		}
+		mut j := i
+		for j > 0 && s[j] & 0xC0 == 0x80 {
+			j--
+		}
+		if s[j..i + 1].runes()[0] in rs {
+			return j
+		}
+		i = j
+	}
+	return -1
+}
+
+// search mirrors sort.Search.
+pub fn search(n int, f fn (int) bool) int {
+	mut i, mut j := 0, n
+	for i < j {
+		h := int(u32(i + j) >> 1)
+		if !f(h) {
+			i = h + 1
+		} else {
+			j = h
+		}
+	}
+	return i
+}
+
+// is_graphic approximates unicode.IsGraphic.
+pub fn is_graphic(r rune) bool {
+	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
+		return false
+	}
+	return r <= 0x10FFFF && !(r >= 0xD800 && r <= 0xDFFF)
+}
+
+// FnVal holds a function value stored in an interface.
+pub struct FnVal {
+pub:
+	p voidptr
+}
+
+// nil_pmap returns a nil map (reads see an empty map, like Go).
+pub fn nil_pmap[K, V]() &PMap[K, V] {
+	return unsafe { nil }
+}
+
+// new_buffer_string mirrors bytes.NewBufferString.
+pub fn new_buffer_string(s string) &strings.Builder {
+	mut b := strings.new_builder(s.len)
+	b.write_string(s)
+	return new_val[strings.Builder](b)
+}
+
+// cp returns a copy of x (an rvalue), so boxing it does not move x to the heap.
+@[inline]
+pub fn cp[T](x T) T {
+	return x
+}
+
+// unbox_str is unbox2 for named string types (V mis-casts &Alias(voidptr)).
+pub fn unbox_str[I, T](x I) T {
+	s := unbox2[I, string](x)
+	return T(s)
+}
+
+// same is Go == on a comparable type parameter: identity for pointers and
+// interfaces (V would compare pointees), value equality otherwise.
+pub fn same[T](pa voidptr, pb voidptr) bool {
+	a := unsafe { *(&T(pa)) }
+	b := unsafe { *(&T(pb)) }
+	$if T is $interface {
+		return a.type_idx() == b.type_idx() && ikey(a) == ikey(b)
+	} $else $if T is $pointer {
+		return voidptr(a) == voidptr(b)
+	} $else {
+		return a == b
+	}
+}
+

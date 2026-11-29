@@ -121,3 +121,226 @@ pub fn (mut a Bool) store(v bool) {
 	a.v = v
 	a.m.unlock()
 }
+
+// Function forms on plain integers. V has no 32/64-bit atomics on
+// arbitrary addresses here; a global mutex keeps them consistent.
+__global atomic_mu = sync.new_mutex()
+
+pub fn load_int32(addr &rune) rune {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	return unsafe { *addr }
+}
+
+pub fn store_int32(addr &rune, v rune) {
+	atomic_mu.lock()
+	unsafe {
+		*addr = v
+	}
+	atomic_mu.unlock()
+}
+
+pub fn add_int32(addr &rune, delta rune) rune {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		*addr += delta
+		return *addr
+	}
+}
+
+pub fn load_int64(addr &i64) i64 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	return unsafe { *addr }
+}
+
+pub fn store_int64(addr &i64, v i64) {
+	atomic_mu.lock()
+	unsafe {
+		*addr = v
+	}
+	atomic_mu.unlock()
+}
+
+pub fn add_int64(addr &i64, delta i64) i64 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		*addr += delta
+		return *addr
+	}
+}
+
+pub struct Uint32 {
+mut:
+	m sync.Mutex
+	v u32
+}
+
+pub fn (mut a Uint32) load() u32 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	return a.v
+}
+
+pub fn (mut a Uint32) store(v u32) {
+	a.m.lock()
+	a.v = v
+	a.m.unlock()
+}
+
+pub fn (mut a Uint32) add(d u32) u32 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	a.v += d
+	return a.v
+}
+
+pub fn (mut a Uint32) compare_and_swap(old u32, new u32) bool {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	if a.v == old {
+		a.v = new
+		return true
+	}
+	return false
+}
+
+pub struct Uint64 {
+mut:
+	m sync.Mutex
+	v u64
+}
+
+pub fn (mut a Uint64) load() u64 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	return a.v
+}
+
+pub fn (mut a Uint64) store(v u64) {
+	a.m.lock()
+	a.v = v
+	a.m.unlock()
+}
+
+pub fn (mut a Uint64) add(d u64) u64 {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	a.v += d
+	return a.v
+}
+
+pub fn (mut a Uint64) compare_and_swap(old u64, new u64) bool {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	if a.v == old {
+		a.v = new
+		return true
+	}
+	return false
+}
+
+
+pub fn load_uint32(addr &u32) u32 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	return unsafe { *addr }
+}
+
+pub fn store_uint32(addr &u32, v u32) {
+	atomic_mu.lock()
+	unsafe {
+		*addr = v
+	}
+	atomic_mu.unlock()
+}
+
+pub fn add_uint32(addr &u32, delta u32) u32 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		*addr += delta
+		return *addr
+	}
+}
+
+pub fn compare_and_swap_uint32(addr &u32, old u32, new u32) bool {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		if *addr == old {
+			*addr = new
+			return true
+		}
+	}
+	return false
+}
+
+pub fn load_uint64(addr &u64) u64 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	return unsafe { *addr }
+}
+
+pub fn store_uint64(addr &u64, v u64) {
+	atomic_mu.lock()
+	unsafe {
+		*addr = v
+	}
+	atomic_mu.unlock()
+}
+
+pub fn add_uint64(addr &u64, delta u64) u64 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		*addr += delta
+		return *addr
+	}
+}
+
+pub fn compare_and_swap_uint64(addr &u64, old u64, new u64) bool {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		if *addr == old {
+			*addr = new
+			return true
+		}
+	}
+	return false
+}
