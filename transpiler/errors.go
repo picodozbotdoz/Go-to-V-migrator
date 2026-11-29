@@ -14,6 +14,31 @@ type errPattern struct {
 	errObj types.Object
 }
 
+// errCompare renders mixed `err == concreteErr` comparisons by converting
+// the concrete side to IError (Go permits comparing an error interface with
+// any error implementer; V rejects IError == concrete). The wrap goes through
+// valueExpr, so constants, ErrBox-needing named types and pointers are all
+// handled by the regular error-target conversion. Pure error == error stays
+// on V's native comparison and nil is handled by nilCompare.
+func (t *pkgT) errCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
+	if (x.Op != token.EQL && x.Op != token.NEQ) || isErrorType(lt) == isErrorType(rt) {
+		return "", false
+	}
+	it := lt
+	if isErrorType(rt) {
+		it = rt
+	}
+	concrete := x.Y
+	if isErrorType(rt) {
+		concrete = x.X
+	}
+	st := t.typeOf(concrete)
+	if st == nil || types.IsInterface(st) {
+		return "", false
+	}
+	return t.valueExpr(x.X, it, false) + " " + x.Op.String() + " " + t.valueExpr(x.Y, it, false), true
+}
+
 // isResultCall reports whether e is a call whose Go signature ends in error.
 func (t *pkgT) isResultCall(e ast.Expr) bool {
 	c, ok := ast.Unparen(e).(*ast.CallExpr)
