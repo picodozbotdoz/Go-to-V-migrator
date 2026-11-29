@@ -291,6 +291,12 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	if isErrorType(tt) {
 		return "IError(none)"
 	}
+	if tp, ok := tt.(*types.TypeParam); ok {
+		// generic zero: V has no cast form for a type parameter; the
+		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
+		// type params). Covers map reads with comma-ok inside generics.
+		return t.vType(tp) + "{}"
+	}
 	if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil {
 		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {
 			t.needImportsFor(z)
