@@ -298,3 +298,38 @@ pub fn (mut m Map_) range(f fn (go2v.Any, go2v.Any) bool) {
 		}
 	}
 }
+
+// Cond mirrors sync.Cond on top of V's channel-based sync.Cond: wait()
+// releases the associated mutex and parks, signal() wakes one waiter,
+// broadcast() wakes all. Like Go, Signal with no waiter is a no-op, so
+// waiters must re-check their condition in a loop after waking.
+// Locker is the sync.Locker interface NewCond takes.
+pub interface Locker {
+mut:
+	lock_()
+	unlock()
+}
+
+pub struct Cond {
+mut:
+	c sync.Cond
+}
+
+pub fn new_cond(l Locker) &Cond {
+	mp := go2v.unref2[Locker, Mutex](l)
+	return &Cond{
+		c: sync.new_cond(&mp.m)
+	}
+}
+
+pub fn (mut c Cond) wait() {
+	c.c.wait()
+}
+
+pub fn (mut c Cond) signal() {
+	c.c.signal()
+}
+
+pub fn (mut c Cond) broadcast() {
+	c.c.broadcast()
+}
