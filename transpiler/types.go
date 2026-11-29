@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"bytes"
 	"fmt"
 	"go/constant"
 	"go/types"
@@ -35,7 +36,7 @@ func (t *pkgT) vType(tt types.Type) string {
 		if isErrorType(x) {
 			return "IError"
 		}
-		if pm, ok := isPMap(x); ok && x.Obj().Pkg() != nil {
+		if pm, ok := t.isPMap(x); ok && x.Obj().Pkg() != nil {
 			// V passes an alias of a reference type by address to methods
 			// of the referenced struct, so named PMaps use the PMap type
 			return t.pmapType(pm)
@@ -79,7 +80,7 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		return fmt.Sprintf("[%d]%s", x.Len(), t.elemType(x.Elem()))
 	case *types.Map:
-		if pm, ok := isPMap(x); ok {
+		if pm, ok := t.isPMap(x); ok {
 			return t.pmapType(pm)
 		}
 		return "map[" + t.vType(x.Key()) + "]" + t.elemType(x.Elem())
@@ -162,7 +163,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 	}
 	t.anon[key] = name + tps
 	saved, savedInd := t.out, t.ind
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = 0
 	switch u := tt.(type) {
 	case *types.Struct:
@@ -317,7 +318,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Pointer:
 		return t.vType(tt) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
-		if pm, ok := isPMap(tt); ok {
+		if pm, ok := t.isPMap(tt); ok {
 			return t.pmapNil(pm) // nil map, like Go
 		}
 		return t.vType(tt) + "{}"

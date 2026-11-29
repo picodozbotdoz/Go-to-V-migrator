@@ -13,7 +13,7 @@ import (
 // &go2v.PMap[K, V], which keys entries by identity (go2v.ikey) and keeps the
 // original keys for ranging. All map operations on them are method calls.
 
-func isPMap(tt types.Type) (*types.Map, bool) {
+func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	if tt == nil {
 		return nil, false
 	}
@@ -25,21 +25,21 @@ func isPMap(tt types.Type) (*types.Map, bool) {
 	case *types.Pointer, *types.Interface, *types.Struct:
 		return m, true
 	}
-	if refMaps[types.TypeString(m, nil)] {
+	if t.prog.refMaps[types.TypeString(m, nil)] {
 		return m, true
 	}
 	return nil, false
 }
 
-// refMaps holds map types stored as elements of other maps. Go maps are
-// references but V maps are values, so these become PMaps to keep aliasing.
-var refMaps = map[string]bool{}
-
-// ifaceMethods holds the names of all interface methods in the program.
-// Methods that may implement them keep V parameter types unchanged (no mut).
-var ifaceMethods = map[string]bool{}
+// refMaps/ifaceMethods are Program state (see Program in load.go): map
+// types stored as elements of other maps become PMaps to keep aliasing;
+// interface method names keep implementer parameter types unchanged.
+// Package-level in early go2v, they made concurrent transpilations race.
 
 func (p *Program) markRefMaps() {
+	if p.refMaps == nil {
+		p.refMaps = map[string]bool{}
+	}
 	var walk func(tt types.Type)
 	seen := map[types.Type]bool{}
 	walk = func(tt types.Type) {
@@ -50,7 +50,7 @@ func (p *Program) markRefMaps() {
 		switch x := tt.(type) {
 		case *types.Map:
 			if inner, ok := x.Elem().Underlying().(*types.Map); ok {
-				refMaps[types.TypeString(inner, nil)] = true
+				p.refMaps[types.TypeString(inner, nil)] = true
 			}
 			walk(x.Key())
 			walk(x.Elem())
@@ -75,7 +75,7 @@ func (p *Program) markRefMaps() {
 			walk(x.Underlying())
 		}
 	}
-	ifaceMethods = map[string]bool{}
+	p.ifaceMethods = map[string]bool{}
 	for _, pk := range p.Pkgs {
 		if (pk.Mode != modeTranslate && pk.Mode != modeShim) || pk.Info == nil {
 			continue
@@ -84,7 +84,7 @@ func (p *Program) markRefMaps() {
 			if tn, ok := o.(*types.TypeName); ok {
 				if it, ok := tn.Type().Underlying().(*types.Interface); ok {
 					for i := 0; i < it.NumMethods(); i++ {
-						ifaceMethods[it.Method(i).Name()] = true
+						p.ifaceMethods[it.Method(i).Name()] = true
 					}
 				}
 			}
@@ -184,7 +184,7 @@ func (t *pkgT) pmapStore(l ast.Expr, val string) bool {
 	if !ok {
 		return false
 	}
-	m, ok := isPMap(t.typeOf(ix.X))
+	m, ok := t.isPMap(t.typeOf(ix.X))
 	if !ok {
 		return false
 	}
@@ -192,7 +192,7 @@ func (t *pkgT) pmapStore(l ast.Expr, val string) bool {
 	// enclosing read to a fresh mut local: V rejects a mut method call on a
 	// call result, and the inner map must be reached through its reference.
 	if inner, ok := ast.Unparen(ix.X).(*ast.IndexExpr); ok {
-		if _, pm := isPMap(t.typeOf(inner.X)); pm {
+		if _, pm := t.isPMap(t.typeOf(inner.X)); pm {
 			tmp := t.pmapReadRecv(inner)
 			t.p("%s.set(%s, %s)", tmp, t.valueExpr(ix.Index, m.Key(), false), val)
 			return true
@@ -211,7 +211,7 @@ func (t *pkgT) pmapReadRecv(x ast.Expr) string {
 	if !ok {
 		return t.expr(x)
 	}
-	m, ok := isPMap(t.typeOf(ix.X))
+	m, ok := t.isPMap(t.typeOf(ix.X))
 	if !ok {
 		return t.expr(x)
 	}
@@ -232,7 +232,7 @@ func (t *pkgT) pmapMethodFunc(m *types.Func) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, ok := isPMap(named); !ok {
+	if _, ok := t.isPMap(named); !ok {
 		return "", false
 	}
 	return snake(named.Obj().Name()) + "_" + t.objName(m), true

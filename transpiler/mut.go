@@ -56,7 +56,7 @@ func (t *pkgT) analyzeMut() {
 				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
 			}
 			for i := 0; i < sig.Params().Len(); i++ {
-				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && ifaceMethods[fobj.Name()])}
+				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && t.prog.ifaceMethods[fobj.Name()])}
 			}
 			bodies = append(bodies, fd)
 		}

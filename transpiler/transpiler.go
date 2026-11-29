@@ -114,9 +114,11 @@ type Result struct {
 	Warnings  []string
 }
 
-// transpileMu serializes whole-program transpilations: refMaps and
-// ifaceMethods are package-level, so two concurrent TranspileDir calls would
-// otherwise reset each other's state mid-translation and produce wrong V.
+// transpileMu serializes whole-program transpilations. Since the
+// per-program state moved onto Program (refMaps, ifaceMethods,
+// initCounter, names, ...) TranspileDir is reentrant and the lock is
+// conservative belt-and-braces; kept until the harness decides on
+// parallel golden runs.
 var transpileMu sync.Mutex
 
 // TranspileDir loads the Go package in dir with its dependencies and returns
@@ -147,7 +149,6 @@ func TranspileDir(dir string) (*Result, error) {
 	if err := addShim("go2v"); err != nil {
 		return nil, err
 	}
-	refMaps = map[string]bool{}
 	prog.markRefMaps()
 	ts := map[*Package]*pkgT{}
 	for _, pk := range prog.Pkgs {
@@ -489,11 +490,9 @@ func (t *pkgT) packageInit() string {
 	return "fn init() {\n" + b.String() + "}\n"
 }
 
-var initCounter int
-
 func (t *pkgT) tmpInit() string {
-	initCounter++
-	return fmt.Sprintf("go2v_init_%d", initCounter)
+	t.prog.initCounter++
+	return fmt.Sprintf("go2v_init_%d", t.prog.initCounter)
 }
 
 func (t *pkgT) emitGenDecl(d *ast.GenDecl, top bool) {
@@ -776,7 +775,7 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 	if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
 		return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
 	}
-	if _, ok := isPMap(tt); ok {
+	if _, ok := t.isPMap(tt); ok {
 		return "unsafe { nil }" // nil map
 	}
 	switch u := tt.Underlying().(type) {
@@ -1033,7 +1032,7 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 			if named, ok := obj.Type().(*types.Named); ok {
 				switch named.Underlying().(type) {
 				case *types.Map, *types.Slice:
-					if _, pm := isPMap(named); !pm && !strings.HasPrefix(val, t.vType(named)+"(") {
+					if _, pm := t.isPMap(named); !pm && !strings.HasPrefix(val, t.vType(named)+"(") {
 						val = t.vType(named) + "(" + val + ")"
 					}
 				}

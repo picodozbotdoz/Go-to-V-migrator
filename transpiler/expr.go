@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"bytes"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -121,7 +122,7 @@ func (t *pkgT) nilFor(target types.Type) string {
 	if isErrorType(target) {
 		return "IError(none)"
 	}
-	if pm, ok := isPMap(target); ok {
+	if pm, ok := t.isPMap(target); ok {
 		return t.pmapNil(pm)
 	}
 	switch target.Underlying().(type) {
@@ -195,7 +196,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 		t.lvalue = false
 		idx := t.expr(x.Index)
 		if xt != nil {
-			if pm, ok := isPMap(xt); ok {
+			if pm, ok := t.isPMap(xt); ok {
 				t.lvalue = lv
 				return t.pmapIndex(x, pm)
 			}
@@ -576,7 +577,7 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	if eq {
 		op = "=="
 	}
-	if _, ok := isPMap(tt); ok {
+	if _, ok := t.isPMap(tt); ok {
 		if eq {
 			return "isnil(" + s + ")"
 		}
@@ -866,7 +867,7 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 	switch name {
 	case "len":
-		if _, ok := isPMap(t.typeOf(c.Args[0])); ok {
+		if _, ok := t.isPMap(t.typeOf(c.Args[0])); ok {
 			return t.expr(c.Args[0]) + ".len()"
 		}
 		return t.expr(c.Args[0]) + ".len"
@@ -919,7 +920,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) > 2 {
 				s += ", cap: " + t.expr(c.Args[2])
 			}
-			if _, isPM := isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isErrorType(u.Elem())) {
+			if _, isPM := t.isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isErrorType(u.Elem())) {
 				if z := t.nilFor(u.Elem()); z != "unsafe { nil }" {
 					s += ", init: " + z // V zero-fills interfaces with garbage
 				}
@@ -929,7 +930,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			}
 			return s + "}"
 		case *types.Map:
-			if pm, ok := isPMap(ty); ok {
+			if pm, ok := t.isPMap(ty); ok {
 				return t.pmapNew(pm)
 			}
 			return t.vType(ty) + "{}"
@@ -1126,7 +1127,7 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		}
 		return "[" + strings.Join(parts, ", ") + "]!"
 	case *types.Map:
-		if pm, ok := isPMap(ty); ok {
+		if pm, ok := t.isPMap(ty); ok {
 			if len(cl.Elts) == 0 {
 				return t.pmapNew(pm)
 			}
@@ -1216,7 +1217,7 @@ func (t *pkgT) keyedArray(cl *ast.CompositeLit, elem, ty types.Type, n int) stri
 func (t *pkgT) fieldValue(e ast.Expr, ft types.Type) string {
 	v := t.elemValue(e, ft)
 	_, isPtr := ft.Underlying().(*types.Pointer)
-	if _, pm := isPMap(ft); pm {
+	if _, pm := t.isPMap(ft); pm {
 		isPtr = true
 	}
 	if isPtr {
@@ -1301,7 +1302,7 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	defer func() { t.pre = savedPre }()
 	caps := t.capturesOf(fl)
 	t.fn = &funcCtx{sig: sig, result: isResultSig(sig), parent: saved}
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = savedInd + 1
 	params, copies := t.paramList(sig, fl.Type.Params)
 	for _, c := range copies {

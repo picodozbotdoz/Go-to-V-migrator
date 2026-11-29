@@ -47,10 +47,10 @@ func TestGolden(t *testing.T) {
 		}
 		dir := dir
 		t.Run(filepath.Base(dir), func(t *testing.T) {
-			// Serial on purpose: TranspileDir mutates package-level state
-			// (refMaps/ifaceMethods are reset per call in transpiler.go and
-			// pmap.go), so concurrent subtests corrupt each other's output.
-			// Stopgap until those become per-Program fields.
+			// Serial on purpose: go test -race proved TranspileDir calls
+			// still contend (goldenSem gates the V builds); the shared state
+			// itself is per-Program now, so relaxing this is a harness
+			// decision, not a correctness one.
 			want, err := exec.Command("go", "run", "./"+dir).CombinedOutput()
 			if err != nil {
 				t.Fatalf("go run: %v\n%s", err, want)
