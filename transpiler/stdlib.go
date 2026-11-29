@@ -475,7 +475,7 @@ var stdResultFuncs = map[string]bool{
 var stdZero = map[string]string{
 	"strings.Builder": "strings.new_builder(0)",
 	"bytes.Buffer":    "strings.new_builder(0)",
-	"io/fs.FileInfo":  "false",
+	"io/fs.FileInfo":  "os.Stat{}",
 }
 
 func hasTemplate(key string) bool {

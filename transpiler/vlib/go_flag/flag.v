@@ -18,13 +18,13 @@ enum Kind {
 // parsed value is written to; unused kinds are nil.
 pub struct Flag {
 pub mut:
-	name  string
-	usage string
-	kind  Kind
-	sp    &string = unsafe { nil }
-	bp    &bool   = unsafe { nil }
-	ip    &int    = unsafe { nil }
-	def   string
+	name      string
+	usage     string
+	kind      Kind
+	sp        &string = unsafe { nil }
+	bp        &bool   = unsafe { nil }
+	ip        &int    = unsafe { nil }
+	def_value string
 }
 
 // StrSlot is the heap storage behind flag.String's returned pointer.
@@ -56,11 +56,11 @@ pub fn string_(name string, def string, usage string) &string {
 		v: def
 	}
 	add(Flag{
-		name:  name
-		usage: usage
-		kind:  .str_kind
-		sp:    &slot.v
-		def:   def
+		name:      name
+		usage:     usage
+		kind:      .str_kind
+		sp:        &slot.v
+		def_value: def
 	})
 	return &slot.v
 }
@@ -72,11 +72,11 @@ pub fn bool_(name string, def bool, usage string) &bool {
 		v: def
 	}
 	add(Flag{
-		name:  name
-		usage: usage
-		kind:  .bool_kind
-		bp:    &slot.v
-		def:   def.str()
+		name:      name
+		usage:     usage
+		kind:      .bool_kind
+		bp:        &slot.v
+		def_value: def.str()
 	})
 	return &slot.v
 }
@@ -87,11 +87,11 @@ pub fn int_(name string, def int, usage string) &int {
 		v: def
 	}
 	add(Flag{
-		name:  name
-		usage: usage
-		kind:  .int_kind
-		ip:    &slot.v
-		def:   def.str()
+		name:      name
+		usage:     usage
+		kind:      .int_kind
+		ip:        &slot.v
+		def_value: def.str()
 	})
 	return &slot.v
 }
@@ -103,11 +103,11 @@ pub fn string_var(p &string, name string, def string, usage string) {
 		*p = def
 	}
 	add(Flag{
-		name:  name
-		usage: usage
-		kind:  .str_kind
-		sp:    unsafe { p }
-		def:   def
+		name:      name
+		usage:     usage
+		kind:      .str_kind
+		sp:        unsafe { p }
+		def_value: def
 	})
 }
 
@@ -117,11 +117,11 @@ pub fn bool_var(p &bool, name string, def bool, usage string) {
 		*p = def
 	}
 	add(Flag{
-		name:  name
-		usage: usage
-		kind:  .bool_kind
-		bp:    unsafe { p }
-		def:   def.str()
+		name:      name
+		usage:     usage
+		kind:      .bool_kind
+		bp:        unsafe { p }
+		def_value: def.str()
 	})
 }
 
@@ -131,11 +131,11 @@ pub fn int_var(p &int, name string, def int, usage string) {
 		*p = def
 	}
 	add(Flag{
-		name:  name
-		usage: usage
-		kind:  .int_kind
-		ip:    unsafe { p }
-		def:   def.str()
+		name:      name
+		usage:     usage
+		kind:      .int_kind
+		ip:        unsafe { p }
+		def_value: def.str()
 	})
 }
 
@@ -295,8 +295,8 @@ pub fn print_defaults() {
 			line += ' ' + f.kind.str().replace('_kind', '')
 		}
 		line += '\n    \t' + f.usage
-		if f.def != '' && f.def != 'false' && f.def != '0' {
-			line += ' (default ' + f.def + ')'
+		if f.def_value != '' && f.def_value != 'false' && f.def_value != '0' {
+			line += ' (default ' + f.def_value + ')'
 		}
 		eprintln(line)
 	}
