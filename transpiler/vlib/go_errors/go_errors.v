@@ -19,6 +19,22 @@ pub interface Go2vUnwrapper {
 	unwrap() []IError
 }
 
+// Go2vErrIs matches go2v's translation of a custom `Is(error) bool` method
+// (`fn (t &T) is_(err IError) bool`). errors.Is consults target.Is at every
+// node of the searched tree, exactly like Go.
+pub interface Go2vErrIs {
+	is_(err IError) bool
+}
+
+// is_checker_of reports target's Is method, if it has one.
+fn is_checker_of(target IError) ?Go2vErrIs {
+	t := target
+	if t is Go2vErrIs {
+		return t
+	}
+	return none
+}
+
 // NewErr backs errors.New. The id field holds the allocation address, so two
 // instances with equal messages stay unequal under V's field-wise interface
 // comparison, matching Go's pointer identity for *errors.errorString.
@@ -89,18 +105,27 @@ fn next_of(e IError) []IError {
 	return []
 }
 
-// is_ mirrors errors.Is: true when e equals target or any error reachable
-// through Unwrap chains / joined parts equals it.
+// is_ mirrors errors.Is: true when e equals target, or target.Is(node) holds
+// for any node, or any error reachable through Unwrap chains / joined parts
+// equals target. Go consults target.Is at every node (== first), including
+// the top level and each joined part.
 pub fn is_(e IError, target IError) bool {
 	if e is none {
 		return false
 	}
+	checker := is_checker_of(target)
 	mut stack := [e]
 	for stack.len > 0 {
 		cur := stack[stack.len - 1]
 		stack.delete(stack.len - 1)
 		if cur == target {
 			return true
+		}
+		if checker != none {
+			c := checker
+			if c.is_(cur) {
+				return true
+			}
 		}
 		stack << next_of(cur)
 	}
