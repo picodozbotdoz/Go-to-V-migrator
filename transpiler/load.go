@@ -110,6 +110,7 @@ type Program struct {
 	mutParam  map[types.Object]bool
 	copyParm  map[types.Object]bool
 	heapTypes map[types.Object]bool
+	globalFns map[types.Object]bool // exported __global vars: cross-module reads go through a pub fn accessor
 }
 
 // Load type-checks the package in dir and everything it imports, from source.
@@ -120,7 +121,7 @@ func Load(dir string) (*Program, error) {
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
 		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
-		heapTypes: map[types.Object]bool{}}
+		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{}}
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
 	// Pure-Go variants of std packages that otherwise use assembly.
@@ -177,7 +178,13 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 	if bp.Goroot {
 		base = stdVMod(bp.ImportPath)
 	} else {
-		base = safeIdent(snake(strings.ReplaceAll(path.Base(bp.ImportPath), "-", "_")))
+		name := path.Base(bp.ImportPath)
+		if name == "." || name == "/" || name == "" {
+			// ImportDir reports the root package as ImportPath "."; name the
+			// module after its directory instead.
+			name = path.Base(bp.Dir)
+		}
+		base = safeIdent(snake(strings.ReplaceAll(name, "-", "_")))
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
 		}
