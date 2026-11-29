@@ -8,6 +8,26 @@ import (
 	"testing"
 )
 
+// TestMain keeps this package's scratch (per-run V caches, tcc objects) off
+// the shared /tmp tmpfs: bare `go test ./...` inherits the environment's
+// TMPDIR, and the default 2GB tmpfs has cramped under fleet-wide parallel
+// runs (V-compiler SIGSEGVs were one symptom). scripts/golden.sh and
+// gate.sh already export their own TMPDIR; this covers direct go test.
+func TestMain(m *testing.M) {
+	d := filepath.Join("..", "scripts", ".tmp", "tmp")
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		d = os.TempDir()
+	}
+	if ad, err := filepath.Abs(d); err == nil {
+		// absolute: t.TempDir() puts the V working dirs INSIDE TMPDIR, and
+		// the child V process would resolve a relative TMPDIR against its
+		// own cwd, breaking cache/tcc paths.
+		d = ad
+	}
+	os.Setenv("TMPDIR", d)
+	os.Exit(m.Run())
+}
+
 // vBinary finds the V compiler: $V, then PATH.
 func vBinary(t *testing.T) string {
 	if v := os.Getenv("V"); v != "" {
