@@ -46,9 +46,10 @@ scripts/gate.sh [--race]               # pre-merge gate: vet + two forced full-s
 scripts/determinism.sh [--passes N]    # byte-determinism audit across transpile passes
 ```
 
-The `go test` suite runs golden programs **serially** (~1.5-2.5 min): `TranspileDir`
-still resets package-global state (`refMaps`/`ifaceMethods`) per call, so concurrent
-subtests corrupt each other's output until that state becomes per-Program (queued).
+The `go test` suite runs golden programs **serially** (~1.5-2.5 min). Per-package
+translation state (`refMaps`/`ifaceMethods`) lives on `Program`, so seriality is a
+harness decision now, not a correctness one (`-race` still showed contention around
+`TranspileDir` calls, and `goldenSem` gates V builds to one at a time for memory).
 Each test run gets its own private V cache directory (`VCACHE`), so several `go test`
 processes can run concurrently without corrupting each other's compiled modules.
 
@@ -110,21 +111,25 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   in a return); other shapes warn and keep V's `goto`, which may miscompile — forward
   `goto` remains unsupported. Generics cover generic functions and types as far as
   go/types needs them.
-- Inside an interface V reports the value type index for `T` and `*T` alike, so the two forms
-  cannot be told apart at run time: when a type switch lists both `case T` and `case *T`, the
-  pointer case wins and `T` values follow it (byte-identical as long as only pointers of such
-  structs enter the switch), and `%T` assumes `*T` for structs with pointer-receiver methods.
+- Pointers entering interfaces box into generated wrappers (`Go2vPtrBox_*`, declared in the
+  pointee's owning package so the type index is program-wide), so `T` and `*T` keep distinct
+  dynamic types: mixed `case T` / `case *T` switches are exact, assertions reject the wrong
+  form in both directions, `%T` spells both, mixed-form `==` is false, and mutation through
+  the interface still hits the original (`iface5_wrap`). Shim/mapped pointees, interfaces,
+  errors, type parameters, and cross-package `*basic` switches keep the legacy representation.
 - Interface `==` compares dynamic type, then value for basic types and Go-comparable structs
-  (field by field, pointer fields by identity). Because `T` and `*T` share a type index, both
-  forms of a comparable struct compare field-wise: a `*T` holder compares its pointee instead
-  of by address. Other dynamic values (pointer-only implementers, structs with slice/map/func
-  or interface fields) compare by identity.
+  (field by field, pointer fields by identity). Value and pointer forms of a struct are
+  distinct types now: value holders compare field-wise, pointer holders compare by pointer
+  identity, and mixed-form comparisons are false. Other dynamic values (pointer-only
+  implementers, structs with slice/map/func or interface fields) compare by identity.
 - V aliases share a type index with their underlying type, so a named basic/slice/map
   type is indistinguishable from its underlying type inside an interface: `%T` of a
   `NamedInt` prints `int`, and `%v`/`%T` switch arms that would rely on telling them
   apart are omitted.
-- Fixed arrays cannot be unboxed from an `any` (V generics limitation): such `%v`/`%T`
-  verbs degrade to `?`.
+- Fixed arrays box through `Go2vArrBox`, so switches/assertions on them inside `any` are
+  exact — but their `%v`/`%T` still degrade to `?` when the dynamic type is only known at
+  run time, as does `%T` of a pointer-to-basic holder (the run-time formatter knows
+  DynFormatter wrappers and basic types only).
 - `%T` of a V builtin error value inside an `any` prints `?`; Go's
   `*errors.errorString` dynamic type is not reproducible in V.
 - Interface `==` against a pointer-to-concrete-error compares the pointees; Go compares

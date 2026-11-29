@@ -15,6 +15,7 @@
   - `names.go` — V identifier sanitization (keywords/reserved lists; e.g. Go `Lock` → `lock_`, `RLock` → `r_lock`)
   - `stdlib.go` — std→V call rewrite templates (`$N` = arg, `$*` = all args)
   - `anytype.go`, `nilface.go`, `pmap.go` — `any`, nil-interface sentinels, pointer/interface map keys
+  - `ifacehelpers.go` — method-promotion forwarders and pointer-wrapper boxes (`T` vs `*T` dynamic types); `chanhelpers.go` — channel/select helper probes
 - `transpiler/vlib/` — hand-written V shim modules (`go2v`, `go_sync`, `go_io`, `go_slices`, ...) embedded via `go:embed`; **rebuild go2v after editing them**
 - `testdata/golden/<name>/` — golden test programs (plain Go, run by the test)
 - `scripts/golden.sh` — fast per-program golden loop
@@ -38,7 +39,7 @@ scripts/selfhost_scorecard.sh  # milestone-2 frontier tracker (transpile/V-compi
 
 V resolves module imports relative to the working directory — always run V **inside** the output dir. `-enable-globals` is needed only when package-level vars are mutated.
 
-The `go test` golden suite is **serial** (~1.5-2.5 min): `TranspileDir` resets package-global state per call, so concurrent subtests are unsafe until `refMaps`/`ifaceMethods` become per-Program state (queued). Each run gets a private `VCACHE` dir, so parallel `go test` processes are safe.
+The `go test` golden suite is **serial** (~1.5-2.5 min). Per-package state (`refMaps`/`ifaceMethods`) lives on `Program`, so seriality is a harness decision now, not a correctness one (`-race` still showed contention around `TranspileDir` calls, and `goldenSem` gates V builds to one at a time for memory). Each run gets a private `VCACHE` dir, so parallel `go test` processes are safe.
 
 ## Architecture rules
 
@@ -56,6 +57,6 @@ Multi-package goldens: copy import paths from `testdata/golden/pkgs/main.go`, ne
 ## Known constraints (see README "Known gaps" for the full list)
 
 - V `int` is 32-bit; Go `int` maps to V `int` (use `int64` in Go where 64-bit matters).
-- Partial results returned with a non-nil error are dropped; `recover` returns nil (warns); `goto` unsupported.
-- Inside interfaces V can't distinguish `T` from `*T`; type switches/`%T` assume `*T` for pointer-receiver structs.
+- Partial results returned with a non-nil error are dropped; `recover` returns nil (warns); forward `goto` unsupported (backward `goto` lowers to a labeled-loop wrapper under static safety checks — see README known gaps).
+- Pointers entering interfaces box into generated wrappers, so `T` and `*T` keep distinct dynamic types (`iface5_wrap` golden); shim/mapped/interface/error/type-param pointees keep the legacy representation.
 - Goroutines/channels/select are golden-tested (`chan_*`: spawn, select, close, plus real-concurrency `chan_sync`); send-on-closed panics via the `go2v_chsend` helper, select send arms hoist non-identifier values, and select receive arms cannot express comma-ok (V parser limitation — probed matrix in `chanhelpers.go`). Milestone 2 is self-hosting (go2v translates itself).
