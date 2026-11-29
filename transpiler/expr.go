@@ -323,6 +323,13 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	}
 	sel := t.info.Selections[x]
 	if sel != nil && sel.Kind() == types.FieldVal {
+		// promoted fields become explicit embedding paths (embedded
+		// pointer fields are emitted as plain reference fields without
+		// promotion; see ifacehelpers.go); selections crossing shim or
+		// mapped packages stay single-level (their structs are flattened)
+		if segs := t.embeddedPath(sel); segs != nil {
+			return t.expr(x.X) + "." + strings.Join(segs, ".") + "." + t.objName(sel.Obj())
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
