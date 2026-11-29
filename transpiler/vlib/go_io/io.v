@@ -12,3 +12,21 @@ pub interface Reader {
 mut:
 	read(mut p []u8) !int
 }
+
+pub fn read_all(mut r Reader) ![]u8 {
+	mut out := []u8{}
+	mut buf := []u8{len: 4096}
+	for {
+		n := r.read(mut buf) or {
+			if err.msg() == 'EOF' {
+				return out
+			}
+			return err
+		}
+		if n == 0 {
+			return out
+		}
+		out << buf[..n]
+	}
+	return out
+}

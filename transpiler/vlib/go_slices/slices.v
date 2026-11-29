@@ -62,24 +62,53 @@ pub fn reverse[E](mut s []E) {
 	}
 }
 
-pub fn sort[E](mut s []E) {
+pub fn sort_[E](mut s []E) {
 	s.sort(a < b)
 }
 
 pub fn sort_func[E](mut s []E, cmp fn (E, E) int) {
-	s.sort_with_compare(fn [cmp] [E](a &E, b &E) int {
-		return cmp(*a, *b)
-	})
+	sort_stable_func(mut s, cmp)
 }
 
+// sort_stable_func is a merge sort (stable, O(n log n)).
 pub fn sort_stable_func[E](mut s []E, cmp fn (E, E) int) {
-	// insertion sort keeps equal elements in order
-	for i in 1 .. s.len {
-		mut j := i
-		for j > 0 && cmp(s[j], s[j - 1]) < 0 {
-			s[j], s[j - 1] = s[j - 1], s[j]
-			j--
+	if s.len < 2 {
+		return
+	}
+	mut buf := s.clone()
+	merge_sort(mut s, mut buf, 0, s.len, cmp)
+}
+
+fn merge_sort[E](mut s []E, mut buf []E, lo int, hi int, cmp fn (E, E) int) {
+	if hi - lo < 2 {
+		return
+	}
+	mid := (lo + hi) / 2
+	merge_sort(mut s, mut buf, lo, mid, cmp)
+	merge_sort(mut s, mut buf, mid, hi, cmp)
+	mut i, mut j, mut k := lo, mid, lo
+	for i < mid && j < hi {
+		if cmp(s[j], s[i]) < 0 {
+			buf[k] = s[j]
+			j++
+		} else {
+			buf[k] = s[i]
+			i++
 		}
+		k++
+	}
+	for i < mid {
+		buf[k] = s[i]
+		i++
+		k++
+	}
+	for j < hi {
+		buf[k] = s[j]
+		j++
+		k++
+	}
+	for x in lo .. hi {
+		s[x] = buf[x]
 	}
 }
 

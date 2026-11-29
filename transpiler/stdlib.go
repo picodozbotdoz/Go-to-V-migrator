@@ -51,6 +51,9 @@ var stdFuncs = map[string]string{
 	"strconv.ParseInt":               "strconv.parse_int($0, $1, $2)",
 	"strconv.ParseFloat":             "strconv.atof64($0)",
 	"strconv.ParseUint":              "strconv.parse_uint($0, $1, $2)",
+	"strconv.Unquote":                "go2v_unquote($0)",
+	"strings.CutPrefix":              "go2v_cut_prefix($0, $1)",
+	"strings.CutSuffix":              "go2v_cut_suffix($0, $1)",
 	"strconv.FormatInt":              "strconv.format_int($0, $1)",
 	"strconv.Quote":                  "go2v_quote($0)",
 	"strconv.FormatBool":             "$0.str()",
@@ -92,6 +95,9 @@ var stdFuncs = map[string]string{
 }
 
 var stdHelpers = map[string]string{
+	"go2v_cut_prefix":    "fn go2v_cut_prefix(s string, p string) (string, bool) {\n\tif s.starts_with(p) {\n\t\treturn s[p.len..], true\n\t}\n\treturn s, false\n}\n",
+	"go2v_cut_suffix":    "fn go2v_cut_suffix(s string, p string) (string, bool) {\n\tif s.ends_with(p) {\n\t\treturn s[..s.len - p.len], true\n\t}\n\treturn s, false\n}\n",
+	"go2v_unquote":       go2vUnquote,
 	"go2v_index":         "fn go2v_index(s string, sub string) int {\n\treturn s.index(sub) or { -1 }\n}\n",
 	"go2v_last_index":    "fn go2v_last_index(s string, sub string) int {\n\treturn s.last_index(sub) or { -1 }\n}\n",
 	"go2v_split":         "fn go2v_split(s string, sep string) []string {\n\tif sep == '' {\n\t\treturn s.runes().map(it.str())\n\t}\n\treturn s.split(sep)\n}\n",
@@ -258,6 +264,11 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.WriteByte":      "$r.write_u8($0)",
 	"bytes.Buffer.String":         "$r.bytestr()",
 	"bytes.Buffer.Len":            "$r.len",
+	"bytes.Buffer.WriteRune":      "$r.write_rune($0)",
+	"bytes.Buffer.Write":          "$r.write($0) or { 0 }",
+	"bytes.Buffer.Truncate":       "$r.go_back_to($0)",
+	"bytes.Buffer.Bytes":          "$v[0..$v.len]",
+	"bytes.Buffer.Reset":          "$r.clear()",
 }
 
 func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
@@ -284,7 +295,12 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 		}
 		args = append(args, t.valueExpr(a, pt, false))
 	}
-	out := strings.ReplaceAll(tmpl, "$r", t.expr(sel.X))
+	recv := t.expr(sel.X)
+	val := recv
+	if _, isPtr := t.typeOf(sel.X).(*types.Pointer); isPtr {
+		val = "(*" + recv + ")"
+	}
+	out := strings.ReplaceAll(strings.ReplaceAll(tmpl, "$r", recv), "$v", val)
 	return t.applyTemplate(out, args), true
 }
 
@@ -292,7 +308,7 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 // is a V result (!T) expression. Others (like fmt.Println) ignore errors.
 var stdResultFuncs = map[string]bool{
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
-	"strconv.ParseBool": true, "strconv.ParseUint": true,
+	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 }
@@ -313,3 +329,107 @@ func hasTemplate(key string) bool {
 	}
 	return strings.HasPrefix(key, "fmt.")
 }
+
+// go2vUnquote is a V port of strconv.Unquote.
+const go2vUnquote = `fn go2v_unquote_hex(c u8) int {
+	if c >= ` + "`0`" + ` && c <= ` + "`9`" + ` {
+		return int(c - ` + "`0`" + `)
+	}
+	if c >= ` + "`a`" + ` && c <= ` + "`f`" + ` {
+		return int(c - ` + "`a`" + `) + 10
+	}
+	if c >= ` + "`A`" + ` && c <= ` + "`F`" + ` {
+		return int(c - ` + "`A`" + `) + 10
+	}
+	return -1
+}
+
+fn go2v_unquote(s string) !string {
+	if s.len < 2 {
+		return error('invalid syntax')
+	}
+	q := s[0]
+	if q != s[s.len - 1] {
+		return error('invalid syntax')
+	}
+	body := s[1..s.len - 1]
+	if q == 96 {
+		if body.contains('` + "`" + `') {
+			return error('invalid syntax')
+		}
+		return body.replace('\r', '')
+	}
+	if q != 34 && q != 39 {
+		return error('invalid syntax')
+	}
+	mut out := []u8{}
+	mut i := 0
+	for i < body.len {
+		c := body[i]
+		if c == q || c == 10 {
+			return error('invalid syntax')
+		}
+		if c != 92 {
+			out << c
+			i++
+			continue
+		}
+		if i + 1 >= body.len {
+			return error('invalid syntax')
+		}
+		e := body[i + 1]
+		i += 2
+		match e {
+			97 { out << 7 }
+			98 { out << 8 }
+			102 { out << 12 }
+			110 { out << 10 }
+			114 { out << 13 }
+			116 { out << 9 }
+			118 { out << 11 }
+			92 { out << 92 }
+			39, 34 {
+				if e != q {
+					return error('invalid syntax')
+				}
+				out << e
+			}
+			120, 117, 85 {
+				n := if e == 120 { 2 } else if e == 117 { 4 } else { 8 }
+				if i + n > body.len {
+					return error('invalid syntax')
+				}
+				mut v := 0
+				for j in 0 .. n {
+					d := go2v_unquote_hex(body[i + j])
+					if d < 0 {
+						return error('invalid syntax')
+					}
+					v = v * 16 + d
+				}
+				i += n
+				if e == 120 {
+					out << u8(v)
+				} else {
+					out << rune(v).bytes()
+				}
+			}
+			48, 49, 50, 51, 52, 53, 54, 55 {
+				if i + 2 > body.len {
+					return error('invalid syntax')
+				}
+				v := int(e - 48) * 64 + int(body[i] - 48) * 8 + int(body[i + 1] - 48)
+				i += 2
+				out << u8(v)
+			}
+			else {
+				return error('invalid syntax')
+			}
+		}
+	}
+	if q == 39 && out.bytestr().runes().len != 1 {
+		return error('invalid syntax')
+	}
+	return out.bytestr()
+}
+`

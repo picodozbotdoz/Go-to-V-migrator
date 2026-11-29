@@ -8,7 +8,7 @@ import (
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
 var stdMutCalls = map[string]bool{
-	"sort.Ints": true, "sort.Strings": true, "sort.Float64s": true, "sort.Slice": true,
+	"sort.Ints": true, "sort.Strings": true, "io.ReadAll": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 }
@@ -26,12 +26,13 @@ type paramInfo struct {
 	fn    *types.Func // nil for closures
 	recv  bool
 	isPtr bool
+	vari  bool // variadic parameter (V forbids `mut ...T`)
 }
 
 func (t *pkgT) analyzeMut() {
 	t.mut = map[types.Object]bool{}
 	t.mutParam = map[types.Object]bool{}
-	t.copyParm = map[types.Object]bool{}
+	t.copyParm = t.prog.copyParm
 	t.globals = map[types.Object]bool{}
 	t.mutRecvMethods = t.prog.mutRecv
 	t.mutParam = t.prog.mutParam
@@ -50,7 +51,7 @@ func (t *pkgT) analyzeMut() {
 				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
 			}
 			for i := 0; i < sig.Params().Len(); i++ {
-				params[sig.Params().At(i)] = paramInfo{fn: fobj}
+				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1}
 			}
 			bodies = append(bodies, fd)
 		}
@@ -63,7 +64,7 @@ func (t *pkgT) analyzeMut() {
 			if fl, ok := n.(*ast.FuncLit); ok {
 				sig := t.info.Types[fl].Type.(*types.Signature)
 				for i := 0; i < sig.Params().Len(); i++ {
-					params[sig.Params().At(i)] = paramInfo{}
+					params[sig.Params().At(i)] = paramInfo{vari: sig.Variadic() && i == sig.Params().Len()-1}
 				}
 			}
 			return true
@@ -129,6 +130,10 @@ func (t *pkgT) analyzeMut() {
 				if _, isStruct := pt.Elem().Underlying().(*types.Struct); !isStruct {
 					return // writes go through unsafe deref
 				}
+			}
+			if pi.vari {
+				t.copyParm[obj] = true
+				return
 			}
 			switch obj.Type().Underlying().(type) {
 			case *types.Pointer, *types.Slice, *types.Map, *types.Interface:
@@ -240,6 +245,32 @@ func (t *pkgT) analyzeBoxes() {
 			t.heapTypes[named.Obj()] = true
 		}
 	}
+	// struct types whose pointers are stored in fields, slices or maps: V's
+	// escape checks reject storing such pointers unless the type is @[heap]
+	markStored := func(tt types.Type) {
+		if p, ok := tt.(*types.Pointer); ok {
+			if named, ok := p.Elem().(*types.Named); ok && named.Obj().Pkg() == t.pkg {
+				if _, isStruct := named.Underlying().(*types.Struct); isStruct {
+					t.heapTypes[named.Obj()] = true
+				}
+			}
+		}
+	}
+	for _, tv := range t.info.Types {
+		if !tv.IsType() {
+			continue
+		}
+		switch u := tv.Type.Underlying().(type) {
+		case *types.Struct:
+			for i := 0; i < u.NumFields(); i++ {
+				markStored(u.Field(i).Type())
+			}
+		case *types.Slice:
+			markStored(u.Elem())
+		case *types.Map:
+			markStored(u.Elem())
+		}
+	}
 	t.boxed = map[types.Object]bool{}
 	t.boxDeclared = map[types.Object]bool{}
 	loopVars := map[types.Object]bool{}
@@ -264,6 +295,28 @@ func (t *pkgT) analyzeBoxes() {
 			return true
 		})
 	}
+	namedRes := map[types.Object]bool{}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			var ft *ast.FuncType
+			switch d := n.(type) {
+			case *ast.FuncDecl:
+				ft = d.Type
+			case *ast.FuncLit:
+				ft = d.Type
+			}
+			if ft != nil && ft.Results != nil {
+				for _, fld := range ft.Results.List {
+					for _, nm := range fld.Names {
+						if o := t.info.Defs[nm]; o != nil {
+							namedRes[o] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
 	for _, f := range t.files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			fl, ok := n.(*ast.FuncLit)
@@ -280,6 +333,10 @@ func (t *pkgT) analyzeBoxes() {
 					return true
 				}
 				if obj.Pos() >= fl.Pos() && obj.Pos() < fl.End() {
+					return true
+				}
+				if namedRes[obj] {
+					t.boxed[obj] = true
 					return true
 				}
 				if (t.mut[obj] || t.mutParam[obj]) && !loopVars[obj] && !t.copyParm[obj] {

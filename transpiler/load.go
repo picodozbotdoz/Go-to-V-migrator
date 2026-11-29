@@ -35,9 +35,25 @@ var vlib embed.FS
 // translateStd lists standard-library packages translated from source.
 // Everything outside the standard library is always translated.
 var translateStd = map[string]bool{
-	"go/token":     true,
-	"go/scanner":   true,
-	"unicode/utf8": true,
+	"go/token":            true,
+	"go/scanner":          true,
+	"unicode/utf8":        true,
+	"go/ast":              true,
+	"go/parser":           true,
+	"go/build/constraint": true,
+}
+
+// skipFiles lists std source files left out of translation (debug helpers
+// built on reflect). Nothing else in their packages depends on them.
+var skipFiles = map[string]bool{
+	"go/ast/print.go": true,
+}
+
+// skipFuncs lists std functions left out of translation because they need
+// OS facilities go2v does not map yet. Calling them from translated code
+// fails at V compile time.
+var skipFuncs = map[string]bool{
+	"go/parser.ParseDir": true,
 }
 
 // Package is one Go package of a program.
@@ -65,6 +81,7 @@ type Program struct {
 	names     map[types.Object]string
 	mutRecv   map[*types.Func]bool
 	mutParam  map[types.Object]bool
+	copyParm  map[types.Object]bool
 	heapTypes map[types.Object]bool
 }
 
@@ -75,7 +92,7 @@ func Load(dir string) (*Program, error) {
 		return nil, err
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
-		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{},
+		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
 		heapTypes: map[types.Object]bool{}}
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
@@ -180,7 +197,13 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		pk.Mode = modeTranslate
 	}
 	p.byPath[bp.ImportPath] = pk
-	names := append([]string{}, bp.GoFiles...)
+	var names []string
+	for _, n := range bp.GoFiles {
+		if pk.Mode == modeTranslate && skipFiles[bp.ImportPath+"/"+n] {
+			continue
+		}
+		names = append(names, n)
+	}
 	sort.Strings(names)
 	mode := parser.ParseComments
 	if pk.Mode != modeTranslate {

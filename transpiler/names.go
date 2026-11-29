@@ -205,6 +205,24 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 		used[k] = true
 	}
 	ast.Inspect(fn, func(nd ast.Node) bool {
+		if ts, ok := nd.(*ast.TypeSwitchStmt); ok {
+			// the per-clause implicit objects of `switch x := v.(type)` share one name
+			if as, ok := ts.Assign.(*ast.AssignStmt); ok && !t.switchNamed(ts) {
+				id := as.Lhs[0].(*ast.Ident)
+				base := safeIdent(snake(id.Name))
+				v := base
+				for i := 2; used[v]; i++ {
+					v = fmt.Sprintf("%s_%d", base, i)
+				}
+				used[v] = true
+				for _, c := range ts.Body.List {
+					if obj := t.info.Implicits[c]; obj != nil {
+						t.nm.names[obj] = v
+					}
+				}
+			}
+			return true
+		}
 		id, ok := nd.(*ast.Ident)
 		if !ok {
 			return true
@@ -243,6 +261,8 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 		case *types.Label:
 			t.nm.names[obj] = safeIdent(snake(id.Name))
 			return true
+		case *types.Func:
+			return true // methods of local interface types keep method naming
 		}
 		if id.Name == "_" {
 			t.nm.names[obj] = "_"
@@ -291,6 +311,16 @@ func (t *pkgT) objName(obj types.Object) string {
 			return n
 		}
 	case *types.Func:
+		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
+			if sig.Params().Len() == 0 && sig.Results().Len() == 1 && types.Identical(sig.Results().At(0).Type(), types.Typ[types.String]) {
+				switch o.Name() {
+				case "Error":
+					return "msg"
+				case "String":
+					return "str"
+				}
+			}
+		}
 		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil {
 			rt := sig.Recv().Type()
 			if p, ok := rt.(*types.Pointer); ok {
@@ -305,4 +335,14 @@ func (t *pkgT) objName(obj types.Object) string {
 		}
 	}
 	return safeIdent(snake(obj.Name()))
+}
+
+func (t *pkgT) switchNamed(ts *ast.TypeSwitchStmt) bool {
+	for _, c := range ts.Body.List {
+		if obj := t.info.Implicits[c]; obj != nil {
+			_, done := t.nm.names[obj]
+			return done
+		}
+	}
+	return false
 }

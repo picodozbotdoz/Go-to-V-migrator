@@ -207,6 +207,8 @@ func terminates(list []ast.Stmt) bool {
 		}
 	case *ast.BlockStmt:
 		return terminates(s.List)
+	case *ast.LabeledStmt:
+		return terminates([]ast.Stmt{s.Stmt})
 	case *ast.IfStmt:
 		if s.Else == nil {
 			return false

@@ -99,11 +99,19 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 	if tt == nil {
 		return x + ".str()"
 	}
+	if t.foreignPrivate(tt) {
+		t.warn(nil, "formatting %s (private to another package) approximated", tt)
+		return "'{...}'"
+	}
 	if isErrorType(tt) {
 		t.addHelper("errstr", "fn go2v_err_str(e IError) string {\n\tif e is none {\n\t\treturn '<nil>'\n\t}\n\treturn e.msg()\n}\n")
 		return "go2v_err_str(" + x + ")"
 	}
 	if verb == 'v' || verb == 's' {
+		if _, isPtr := tt.(*types.Pointer); isPtr && (t.hasMethod(tt, "Error") || t.hasMethod(tt, "String")) {
+			// V miscompiles .str() on some generic-returned references.
+			x = "(*" + x + ")"
+		}
 		if t.hasMethod(tt, "Error") {
 			return x + ".msg()"
 		}
@@ -176,21 +184,32 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool) string {
 		}
 		return name + "(" + x + ")"
 	case *types.Struct:
+		if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil && (!t.isTranslated(named.Obj().Pkg().Path()) || (named.Obj().Pkg() != t.pkg && !named.Obj().Exported())) {
+			t.warn(nil, "formatting %s (internals of a non-translated package) approximated", tt)
+			return "'{}'"
+		}
 		name := t.fmtHelperName(tt, verb, plus)
 		if _, done := t.helpers[name]; !done {
 			t.addHelper(name, "")
 			var parts []string
 			for i := 0; i < u.NumFields(); i++ {
 				f := u.Field(i)
-				p := t.fmtOf("s."+t.objName(f), f.Type(), verb, plus)
+				var p string
+				if _, isPtr := f.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(f.Type(), "String") && !t.hasMethod(f.Type(), "Error") {
+					// Go prints nested pointers as addresses
+					p = "'0x' + u64(voidptr(s." + t.objName(f) + ")).hex()"
+				} else {
+					p = t.fmtOf("s."+t.objName(f), f.Type(), verb, plus)
+				}
 				if plus {
 					p = vQuote(f.Name()+":") + " + " + p
 				}
 				parts = append(parts, p)
 			}
-			joined := strings.Join(parts, " + ' ' + ")
-			if joined == "" {
-				joined = "''"
+			joined := "''"
+			if len(parts) > 0 {
+				// an array join keeps V's expression depth small for wide structs
+				joined = "[" + strings.Join(parts, ", ") + "].join(' ')"
 			}
 			body := fmt.Sprintf("fn %s(s %s) string {\n\treturn '{' + %s + '}'\n}\n", name, t.vType(tt), joined)
 			t.helpers[name] = body
@@ -210,7 +229,7 @@ func (t *pkgT) fmtHelperName(tt types.Type, verb rune, plus bool) string {
 	return "go2v_fmt_" + mangle(t.vType(tt)) + "_" + suffix
 }
 
-// fmtIface formats an interface value by matching on known implementers.
+// fmtIface formats an interface value by testing for known implementers.
 func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool) string {
 	iface := tt.Underlying().(*types.Interface)
 	name := t.fmtHelperName(tt, verb, plus)
@@ -218,21 +237,25 @@ func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool) string {
 		return name + "(" + x + ")"
 	}
 	t.addHelper(name, "")
-	var branches []string
-	scope := t.pkg.Scope()
-	for _, n := range scope.Names() {
-		tn, ok := scope.Lookup(n).(*types.TypeName)
-		if !ok || types.IsInterface(tn.Type()) {
-			continue
+	var ifs []string
+	ts, ptr := t.implementerTypes(iface)
+	for i, nt := range ts {
+		var ct types.Type = nt
+		if ptr[i] {
+			ct = types.NewPointer(nt)
 		}
-		if types.Implements(tn.Type(), iface) {
-			branches = append(branches, fmt.Sprintf("\t\t%s { %s }", t.vType(tn.Type()), t.fmtOf("v", tn.Type(), verb, plus)))
-		} else if types.Implements(types.NewPointer(tn.Type()), iface) {
-			branches = append(branches, fmt.Sprintf("\t\t%s { %s }", t.vType(tn.Type()), t.fmtOf("&v", types.NewPointer(tn.Type()), verb, plus)))
+		ifs = append(ifs, fmt.Sprintf("\tif %s {\n\t\treturn %s\n\t}\n", t.ifaceTest("v", tt, ct), t.fmtOf(t.ifaceExtract("v", tt, ct), ct, verb, plus)))
+	}
+	if iface.Empty() {
+		for _, b := range []types.Type{types.Typ[types.Int], types.Typ[types.String], types.Typ[types.Bool], types.Typ[types.Float64], types.Typ[types.Int64], types.Typ[types.Rune], types.Typ[types.Byte]} {
+			ifs = append(ifs, fmt.Sprintf("\tif %s {\n\t\treturn %s\n\t}\n", t.ifaceTest("v", tt, b), t.fmtOf(t.ifaceExtract("v", tt, b), b, verb, plus)))
 		}
 	}
-	body := fmt.Sprintf("fn %s(v %s) string {\n\treturn match v {\n%s\n\t\telse { '?' }\n\t}\n}\n", name, t.vType(tt), strings.Join(branches, "\n"))
-	t.helpers[name] = body
+	nilCheck := ""
+	if n := t.nilIface(tt); n != "" {
+		nilCheck = "\tif v is " + n + " {\n\t\treturn '<nil>'\n\t}\n"
+	}
+	t.helpers[name] = fmt.Sprintf("fn %s(v %s) string {\n%s%s\treturn '?'\n}\n", name, t.vType(tt), nilCheck, strings.Join(ifs, ""))
 	return name + "(" + x + ")"
 }
 
@@ -531,8 +554,15 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 	case 'b':
 		return "'${" + x + ":" + spec + "b}'"
 	case 'T':
+		if types.IsInterface(tt) && !isErrorType(tt) {
+			return pad(t.dynTypeName(x, tt))
+		}
 		return pad(vQuote(goTypeString(tt, t.pkg)))
 	case 'p':
+		if types.IsInterface(tt) {
+			t.imports["go2v"] = true
+			return "'0x' + u64(go2v.ikey(" + x + ")).hex()"
+		}
 		return "'0x' + u64(voidptr(" + x + ")).hex()"
 	}
 	t.warn(a, "unsupported verb %%%c", p.verb)
@@ -607,3 +637,49 @@ func (t *pkgT) isStringTyped(e ast.Expr) bool {
 }
 
 var _ = strconv.Itoa
+
+// foreignPrivate reports whether tt mentions an unexported type of another
+// package, which V code here cannot name.
+func (t *pkgT) foreignPrivate(tt types.Type) bool {
+	switch x := tt.(type) {
+	case *types.Named:
+		return x.Obj().Pkg() != nil && x.Obj().Pkg() != t.pkg && !x.Obj().Exported()
+	case *types.Pointer:
+		return t.foreignPrivate(x.Elem())
+	case *types.Slice:
+		return t.foreignPrivate(x.Elem())
+	case *types.Array:
+		return t.foreignPrivate(x.Elem())
+	case *types.Map:
+		return t.foreignPrivate(x.Key()) || t.foreignPrivate(x.Elem())
+	}
+	return false
+}
+
+// dynTypeName renders Go's %T of an interface value: its dynamic type.
+func (t *pkgT) dynTypeName(x string, tt types.Type) string {
+	name := "go2v_typename_" + mangle(t.vType(tt))
+	if _, done := t.helpers[name]; !done {
+		t.addHelper(name, "")
+		iface := tt.Underlying().(*types.Interface)
+		var b strings.Builder
+		if n := t.nilIface(tt); n != "" {
+			b.WriteString("\tif v is " + n + " {\n\t\treturn '<nil>'\n\t}\n")
+		}
+		ts, ptr := t.implementerTypes(iface)
+		for i, nt := range ts {
+			var ct types.Type = nt
+			if ptr[i] {
+				ct = types.NewPointer(nt)
+			}
+			b.WriteString("\tif " + t.ifaceTest("v", tt, ct) + " {\n\t\treturn " + vQuote(types.TypeString(ct, func(p *types.Package) string { return p.Name() })) + "\n\t}\n")
+		}
+		if iface.Empty() {
+			for _, bt := range []types.Type{types.Typ[types.Int], types.Typ[types.String], types.Typ[types.Bool], types.Typ[types.Float64], types.Typ[types.Int64], types.Typ[types.Rune], types.Typ[types.Byte]} {
+				b.WriteString("\tif " + t.ifaceTest("v", tt, bt) + " {\n\t\treturn " + vQuote(bt.String()) + "\n\t}\n")
+			}
+		}
+		t.helpers[name] = "fn " + name + "(v " + t.vType(tt) + ") string {\n" + b.String() + "\treturn '?'\n}\n"
+	}
+	return name + "(" + x + ")"
+}
