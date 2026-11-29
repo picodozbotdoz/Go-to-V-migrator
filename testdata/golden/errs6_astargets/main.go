@@ -1,3 +1,18 @@
+// errors.As target coverage. Two target shapes are known-fundamental
+// limitations on V 0.5.2 (probed against 0.5.2 7647ce1; newer point
+// releases unavailable in this environment) and are warn-and-skipped by
+// the transpiler rather than covered here:
+//
+//   - named interface targets (`var mi MyErrIface; errors.As(err, &mi)`):
+//     the shim's generic walk cannot express "implements MyErrIface" -
+//     V rejects `as_[IError]` instantiations outright ("Option and Result
+//     types have been split" at the smart-cast return; `return cc as T`
+//     breaks V's C codegen with an unresolved generic helper), and a
+//     per-node implements-check needs fmt-lane-style iface helpers
+//     threaded through the walk.
+//   - boxed non-struct targets (`*Stat`-style named-int errors): their V
+//     nodes are ErrBox wrappers, so the dynamic type can never equal the
+//     Go target type.
 package main
 
 import (
@@ -64,4 +79,11 @@ func main() {
 	// var target still works
 	var w *WrapErr
 	fmt.Println("var:", errors.As(level(2), &w), w.Msg)
+	// multi-part join with the SAME target type: Go's As picks the first
+	// part in order (pins the shim's left-to-right walk)
+	joined := errors.Join(level(1), level(2), ErrBase)
+	var jw *WrapErr
+	fmt.Println("join order:", errors.As(joined, &jw), jw.Msg)
+	jw.Msg = "retargeted"
+	fmt.Println("join order 2:", errors.As(joined, &jw), jw.Msg)
 }

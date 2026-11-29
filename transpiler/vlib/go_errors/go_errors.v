@@ -2,7 +2,7 @@
 //
 // Translated call sites render as go_errors.<name> via the standard
 // names.go mapping (errors.Is -> is_, errors.As -> as_, errors.Join ->
-// join_, errors.New -> new_), except errors.As which needs its generic
+// join, errors.New -> new_), except errors.As which needs its generic
 // parameter injected at the call site (see the errStdCall section in
 // transpiler/stdlib.go).
 //
@@ -127,7 +127,12 @@ pub fn is_(e IError, target IError) bool {
 				return true
 			}
 		}
-		stack << next_of(cur)
+		// push children in reverse so the stack pops them in order,
+		// matching Go's left-to-right walk of Unwrap() []error parts
+		kids := next_of(cur)
+		for i := kids.len - 1; i >= 0; i-- {
+			stack << kids[i]
+		}
 	}
 	return false
 }
@@ -148,7 +153,12 @@ pub fn as_[T](e IError) ?T {
 		if cc is T {
 			return cc
 		}
-		stack << next_of(cc)
+		// push children in reverse so the stack pops them in order,
+		// matching Go's left-to-right walk of Unwrap() []error parts
+		kids := next_of(cc)
+		for i := kids.len - 1; i >= 0; i-- {
+			stack << kids[i]
+		}
 	}
 	return none
 }
