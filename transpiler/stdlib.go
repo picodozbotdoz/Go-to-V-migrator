@@ -1,0 +1,297 @@
+package transpiler
+
+import (
+	"fmt"
+	"go/ast"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"strings"
+)
+
+// stdValues maps stdlib package-level variables.
+var stdValues = map[string]string{
+	"os.Args":   "os.args",
+	"os.Stdout": "os.stdout()",
+	"os.Stderr": "os.stderr()",
+}
+
+// stdFuncs maps stdlib functions to V templates. $N is the N-th argument,
+// $* all arguments. A leading "import:" list is not needed: modules are
+// inferred from the template text.
+var stdFuncs = map[string]string{
+	"strings.Contains":               "$0.contains($1)",
+	"strings.ContainsRune":           "$0.contains(rune($1).str())",
+	"strings.ContainsAny":            "$0.contains_any($1)",
+	"strings.HasPrefix":              "$0.starts_with($1)",
+	"strings.HasSuffix":              "$0.ends_with($1)",
+	"strings.Index":                  "go2v_index($0, $1)",
+	"strings.LastIndex":              "go2v_last_index($0, $1)",
+	"strings.IndexByte":              "$0.index_u8($1)",
+	"strings.IndexRune":              "go2v_index($0, rune($1).str())",
+	"strings.Split":                  "go2v_split($0, $1)",
+	"strings.SplitN":                 "$0.split_nth($1, $2)",
+	"strings.Join":                   "$0.join($1)",
+	"strings.Repeat":                 "$0.repeat($1)",
+	"strings.ReplaceAll":             "$0.replace($1, $2)",
+	"strings.ToUpper":                "$0.to_upper()",
+	"strings.ToLower":                "$0.to_lower()",
+	"strings.TrimSpace":              "$0.trim_space()",
+	"strings.Trim":                   "$0.trim($1)",
+	"strings.TrimLeft":               "$0.trim_left($1)",
+	"strings.TrimRight":              "$0.trim_right($1)",
+	"strings.TrimPrefix":             "$0.trim_string_left($1)",
+	"strings.TrimSuffix":             "$0.trim_string_right($1)",
+	"strings.Fields":                 "$0.fields()",
+	"strings.Count":                  "$0.count($1)",
+	"strings.EqualFold":              "($0.to_lower() == $1.to_lower())",
+	"strings.Title":                  "$0.title()",
+	"strconv.Itoa":                   "$0.str()",
+	"strconv.Atoi":                   "strconv.atoi($0)",
+	"strconv.ParseInt":               "strconv.parse_int($0, $1, $2)",
+	"strconv.ParseFloat":             "strconv.atof64($0)",
+	"strconv.FormatInt":              "strconv.format_int($0, $1)",
+	"strconv.Quote":                  "go2v_quote($0)",
+	"strconv.FormatBool":             "$0.str()",
+	"math.Sqrt":                      "math.sqrt($0)",
+	"math.Abs":                       "math.abs($0)",
+	"math.Floor":                     "math.floor($0)",
+	"math.Ceil":                      "math.ceil($0)",
+	"math.Pow":                       "math.pow($0, $1)",
+	"math.Max":                       "math.max($0, $1)",
+	"math.Min":                       "math.min($0, $1)",
+	"math.Mod":                       "math.fmod($0, $1)",
+	"math.Round":                     "math.round($0)",
+	"math.Trunc":                     "math.trunc($0)",
+	"math.Log":                       "math.log($0)",
+	"math.Exp":                       "math.exp($0)",
+	"math.Sin":                       "math.sin($0)",
+	"math.Cos":                       "math.cos($0)",
+	"math.Inf":                       "math.inf($0)",
+	"math.IsNaN":                     "math.is_nan($0)",
+	"math.IsInf":                     "math.is_inf($0, $1)",
+	"math.Hypot":                     "math.hypot($0, $1)",
+	"os.Exit":                        "exit($0)",
+	"os.Getenv":                      "os.getenv($0)",
+	"os.ReadFile":                    "os.read_bytes($0)",
+	"os.WriteFile":                   "os.write_file($0, $1.bytestr())",
+	"errors.New":                     "error($0)",
+	"sort.Ints":                      "$0.sort()",
+	"sort.Strings":                   "$0.sort()",
+	"sort.Float64s":                  "$0.sort()",
+	"unicode.IsUpper":                "go2v_is_upper($0)",
+	"unicode.IsLower":                "go2v_is_lower($0)",
+	"unicode.IsDigit":                "($0 >= `0` && $0 <= `9`)",
+	"unicode.IsSpace":                "($0 == ` ` || $0 == `\\t` || $0 == `\\n` || $0 == `\\r` || $0 == `\\v` || $0 == `\\f`)",
+	"unicode.IsLetter":               "go2v_is_letter($0)",
+	"unicode.ToUpper":                "go2v_to_upper_rune($0)",
+	"unicode.ToLower":                "go2v_to_lower_rune($0)",
+	"utf8.RuneCountInString":         "$0.runes().len",
+	"unicode/utf8.RuneCountInString": "$0.runes().len",
+}
+
+var stdHelpers = map[string]string{
+	"go2v_index":         "fn go2v_index(s string, sub string) int {\n\treturn s.index(sub) or { -1 }\n}\n",
+	"go2v_last_index":    "fn go2v_last_index(s string, sub string) int {\n\treturn s.last_index(sub) or { -1 }\n}\n",
+	"go2v_split":         "fn go2v_split(s string, sep string) []string {\n\tif sep == '' {\n\t\treturn s.runes().map(it.str())\n\t}\n\treturn s.split(sep)\n}\n",
+	"go2v_is_upper":      "fn go2v_is_upper(r rune) bool {\n\ts := r.str()\n\treturn s.to_lower() != s\n}\n",
+	"go2v_is_lower":      "fn go2v_is_lower(r rune) bool {\n\ts := r.str()\n\treturn s.to_upper() != s\n}\n",
+	"go2v_is_letter":     "fn go2v_is_letter(r rune) bool {\n\ts := r.str()\n\treturn s.to_upper() != s.to_lower() || (r >= `a` && r <= `z`) || (r >= `A` && r <= `Z`)\n}\n",
+	"go2v_to_upper_rune": "fn go2v_to_upper_rune(r rune) rune {\n\treturn r.str().to_upper().runes()[0]\n}\n",
+	"go2v_to_lower_rune": "fn go2v_to_lower_rune(r rune) rune {\n\treturn r.str().to_lower().runes()[0]\n}\n",
+}
+
+// stdCall translates calls into stdlib packages.
+func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
+	key := path + "." + name
+	switch key {
+	case "fmt.Println":
+		return "println(" + t.sprint(c.Args, true) + ")", true
+	case "fmt.Print":
+		return "print(" + t.sprint(c.Args, false) + ")", true
+	case "fmt.Printf":
+		return "print(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
+	case "fmt.Sprintf":
+		return t.sprintf(c, c.Args[0], c.Args[1:]), true
+	case "fmt.Sprint":
+		return t.sprint(c.Args, false), true
+	case "fmt.Sprintln":
+		return t.sprint(c.Args, true) + " + '\\n'", true
+	case "fmt.Errorf":
+		return "error(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
+	case "fmt.Fprintf", "fmt.Fprintln", "fmt.Fprint":
+		w := types.ExprString(c.Args[0])
+		var s string
+		switch key {
+		case "fmt.Fprintf":
+			s = t.sprintf(c, c.Args[1], c.Args[2:])
+		case "fmt.Fprintln":
+			s = t.sprint(c.Args[1:], true) + " + '\\n'"
+		default:
+			s = t.sprint(c.Args[1:], false)
+		}
+		switch w {
+		case "os.Stdout":
+			return "print(" + s + ")", true
+		case "os.Stderr":
+			return "eprint(" + s + ")", true
+		}
+		if wt := t.typeOf(c.Args[0]); wt != nil {
+			if named, ok := derefType(wt).(*types.Named); ok && named.Obj().Pkg() != nil {
+				switch named.Obj().Pkg().Path() + "." + named.Obj().Name() {
+				case "strings.Builder", "bytes.Buffer":
+					target := c.Args[0]
+					if u, ok := ast.Unparen(target).(*ast.UnaryExpr); ok && u.Op == token.AND {
+						target = u.X
+					}
+					return t.expr(target) + ".write_string(" + s + ")", true
+				}
+			}
+		}
+		t.warn(c, "fmt.%s to arbitrary writer not supported yet", name)
+		return "print(" + s + ")", true
+	case "strings.Replace":
+		if n, ok := constInt(t.info.Types[c.Args[3]]); ok && n < 0 {
+			return t.expr(c.Args[0]) + ".replace(" + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
+		} else if ok && n == 1 {
+			return t.expr(c.Args[0]) + ".replace_once(" + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
+		}
+	case "strings.NewReplacer":
+	case "sort.Slice", "sort.SliceStable":
+		st := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
+		elem := t.vType(st.Elem())
+		t.addHelper("sortslice_"+elem, fmt.Sprintf(`fn go2v_sort_slice_%s(mut s []%s, less fn (int, int) bool) {
+	// insertion sort driven by index comparisons (stable)
+	for i in 1 .. s.len {
+		mut j := i
+		for j > 0 && less(j, j - 1) {
+			s[j], s[j - 1] = s[j - 1], s[j]
+			j--
+		}
+	}
+}
+`, mangle(elem), elem))
+		return "go2v_sort_slice_" + mangle(elem) + "(mut " + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
+	case "strings.Cut":
+		t.addHelper("cut", "fn go2v_cut(s string, sep string) (string, string, bool) {\n\tif i := s.index(sep) {\n\t\treturn s[..i], s[i + sep.len..], true\n\t}\n\treturn s, '', false\n}\n")
+		return "go2v_cut(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
+	case "strconv.Quote":
+		t.ensureQuoteHelper()
+	case "strconv.FormatFloat":
+		t.ensureFloatHelper()
+		if b, ok := t.info.Types[c.Args[1]].Value, true; ok && b != nil {
+			vi, _ := constant.Int64Val(constant.ToInt(b))
+			verb := rune(vi)
+			prec, _ := constInt(t.info.Types[c.Args[2]])
+			x := "f64(" + t.expr(c.Args[0]) + ")"
+			switch {
+			case verb == 'f' && prec >= 0:
+				return fmt.Sprintf("'${%s:.%df}'", x, prec), true
+			case verb == 'g' && prec < 0:
+				return "go2v_fmt_f64(" + x + ")", true
+			}
+		}
+	}
+	tmpl, ok := stdFuncs[key]
+	if !ok {
+		if isStdPkg(path) {
+			t.warn(c, "unmapped stdlib function %s", key)
+		}
+		return "", false
+	}
+	sig, _ := t.info.Types[c.Fun].Type.(*types.Signature)
+	var args []string
+	for i, a := range c.Args {
+		var pt types.Type
+		if sig != nil {
+			n := sig.Params().Len()
+			if sig.Variadic() && i >= n-1 {
+				pt = sig.Params().At(n - 1).Type().(*types.Slice).Elem()
+			} else if i < n {
+				pt = sig.Params().At(i).Type()
+			}
+		}
+		args = append(args, t.valueExpr(a, pt, false))
+	}
+	return t.applyTemplate(tmpl, args), true
+}
+
+func (t *pkgT) applyTemplate(tmpl string, args []string) string {
+	out := tmpl
+	for i := len(args) - 1; i >= 0; i-- {
+		a := args[i]
+		if atom(a) != a && !(strings.HasPrefix(a, "'") && strings.HasSuffix(a, "'") && !strings.Contains(a[1:len(a)-1], "'")) {
+			a = "(" + a + ")"
+		}
+		out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), a)
+	}
+	out = strings.ReplaceAll(out, "$*", strings.Join(args, ", "))
+	t.needImportsFor(out)
+	for name, h := range stdHelpers {
+		if strings.Contains(out, name+"(") {
+			t.addHelper(name, h)
+		}
+	}
+	if strings.Contains(out, "go2v_quote(") {
+		t.ensureQuoteHelper()
+	}
+	return out
+}
+
+// stdMethods maps methods on stdlib types: "pkg.Type.Method" -> template,
+// $r is the receiver.
+var stdMethods = map[string]string{
+	"strings.Builder.WriteString": "$r.write_string($0)",
+	"strings.Builder.WriteByte":   "$r.write_u8($0)",
+	"strings.Builder.WriteRune":   "$r.write_rune($0)",
+	"strings.Builder.String":      "$r.bytestr()",
+	"strings.Builder.Len":         "$r.len",
+	"strings.Builder.Reset":       "$r.clear()",
+	"bytes.Buffer.WriteString":    "$r.write_string($0)",
+	"bytes.Buffer.WriteByte":      "$r.write_u8($0)",
+	"bytes.Buffer.String":         "$r.bytestr()",
+	"bytes.Buffer.Len":            "$r.len",
+}
+
+func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
+	m := s.Obj().(*types.Func)
+	sig := m.Type().(*types.Signature)
+	rt := derefType(sig.Recv().Type())
+	named, ok := rt.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg() == t.pkg {
+		return "", false
+	}
+	key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + m.Name()
+	tmpl, ok := stdMethods[key]
+	if !ok {
+		if isStdPkg(named.Obj().Pkg().Path()) {
+			t.warn(c, "unmapped stdlib method %s", key)
+		}
+		return "", false
+	}
+	var args []string
+	for i, a := range c.Args {
+		var pt types.Type
+		if i < sig.Params().Len() {
+			pt = sig.Params().At(i).Type()
+		}
+		args = append(args, t.valueExpr(a, pt, false))
+	}
+	out := strings.ReplaceAll(tmpl, "$r", t.expr(sel.X))
+	return t.applyTemplate(out, args), true
+}
+
+// stdResultFuncs lists Go stdlib functions returning error whose V mapping
+// is a V result (!T) expression. Others (like fmt.Println) ignore errors.
+var stdResultFuncs = map[string]bool{
+	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
+	"strconv.ParseBool": true, "strconv.ParseUint": true,
+	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
+	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
+}
+
+// stdZero gives zero values for stdlib types.
+var stdZero = map[string]string{
+	"strings.Builder": "strings.new_builder(0)",
+	"bytes.Buffer":    "strings.new_builder(0)",
+}

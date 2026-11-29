@@ -1,0 +1,331 @@
+package transpiler
+
+import (
+	"fmt"
+	"go/constant"
+	"go/types"
+	"strconv"
+	"strings"
+)
+
+// stdTypes maps qualified Go stdlib type names to V types.
+var stdTypes = map[string]string{
+	"strings.Builder": "strings.Builder",
+	"time.Duration":   "i64",
+	"bytes.Buffer":    "strings.Builder",
+}
+
+func (t *pkgT) vType(tt types.Type) string {
+	switch x := tt.(type) {
+	case *types.Basic:
+		return basicV(x)
+	case *types.Alias:
+		return t.vType(types.Unalias(x))
+	case *types.Named:
+		if isErrorType(x) {
+			return "IError"
+		}
+		obj := x.Obj()
+		if obj.Pkg() == nil {
+			return obj.Name()
+		}
+		if obj.Pkg() != t.pkg {
+			key := obj.Pkg().Path() + "." + obj.Name()
+			if v, ok := stdTypes[key]; ok {
+				if i := strings.Index(v, "."); i > 0 {
+					t.imports[v[:i]] = true
+				}
+				return v
+			}
+			mod := safeIdent(snake(obj.Pkg().Name()))
+			t.imports[mod] = true
+			return mod + "." + pascal(obj.Name())
+		}
+		name := t.objName(obj)
+		if x.TypeArgs().Len() > 0 {
+			var as []string
+			for i := 0; i < x.TypeArgs().Len(); i++ {
+				as = append(as, t.vType(x.TypeArgs().At(i)))
+			}
+			name += "[" + strings.Join(as, ", ") + "]"
+		}
+		return name
+	case *types.Pointer:
+		return "&" + t.vType(x.Elem())
+	case *types.Slice:
+		return "[]" + t.elemType(x.Elem())
+	case *types.Array:
+		return fmt.Sprintf("[%d]%s", x.Len(), t.elemType(x.Elem()))
+	case *types.Map:
+		return "map[" + t.vType(x.Key()) + "]" + t.elemType(x.Elem())
+	case *types.Chan:
+		return "chan " + t.elemType(x.Elem())
+	case *types.Signature:
+		return t.sigString(x, true)
+	case *types.TypeParam:
+		return pascal(x.Obj().Name())
+	case *types.Interface:
+		if x.Empty() {
+			t.warn(nil, "empty interface used as a type; mapped to voidptr")
+			return "voidptr"
+		}
+		return t.anonType(x)
+	case *types.Struct:
+		return t.anonType(x)
+	case *types.Tuple:
+		var ps []string
+		for i := 0; i < x.Len(); i++ {
+			ps = append(ps, t.vType(x.At(i).Type()))
+		}
+		return "(" + strings.Join(ps, ", ") + ")"
+	}
+	return fmt.Sprintf("UNSUPPORTED_%T", tt)
+}
+
+// elemType renders container element types; bare fn types are aliased
+// because `[]fn () int{}` does not parse in V.
+func (t *pkgT) elemType(tt types.Type) string {
+	if sig, ok := tt.(*types.Signature); ok {
+		s := t.sigString(sig, true)
+		name := "Go2vFn" + mangleUpper(s)
+		t.addHelper("fnalias_"+name, "type "+name+" = "+s+"\n")
+		return name
+	}
+	return t.vType(tt)
+}
+
+func mangleUpper(s string) string {
+	var b strings.Builder
+	up := true
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			if up && r >= 'a' && r <= 'z' {
+				r -= 32
+			}
+			b.WriteRune(r)
+			up = false
+		} else {
+			up = true
+		}
+	}
+	return b.String()
+}
+
+// anonType hoists anonymous struct/interface types to named declarations.
+func (t *pkgT) anonType(tt types.Type) string {
+	if t.anon == nil {
+		t.anon = map[string]string{}
+	}
+	key := tt.String()
+	if n, ok := t.anon[key]; ok {
+		return n
+	}
+	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
+	t.anon[key] = name
+	saved, savedInd := t.out, t.ind
+	t.out = newBuf()
+	t.ind = 0
+	switch u := tt.(type) {
+	case *types.Struct:
+		t.p("struct %s {", name)
+		t.emitStructFields(u)
+		t.p("}")
+	case *types.Interface:
+		t.p("interface %s {", name)
+		for i := 0; i < u.NumMethods(); i++ {
+			m := u.Method(i)
+			t.p("\t%s%s", t.objName(m), t.sigString(m.Type().(*types.Signature), false))
+		}
+		t.p("}")
+	}
+	t.hoisted = append(t.hoisted, t.out.String())
+	t.out, t.ind = saved, savedInd
+	return name
+}
+
+func basicV(b *types.Basic) string {
+	switch b.Kind() {
+	case types.Bool, types.UntypedBool:
+		return "bool"
+	case types.Int, types.UntypedInt:
+		return "int"
+	case types.Int8:
+		return "i8"
+	case types.Int16:
+		return "i16"
+	case types.Int32, types.UntypedRune:
+		return "rune"
+	case types.Int64:
+		return "i64"
+	case types.Uint:
+		return "u64"
+	case types.Uint8:
+		return "u8"
+	case types.Uint16:
+		return "u16"
+	case types.Uint32:
+		return "u32"
+	case types.Uint64:
+		return "u64"
+	case types.Uintptr:
+		return "usize"
+	case types.Float32:
+		return "f32"
+	case types.Float64, types.UntypedFloat:
+		return "f64"
+	case types.String, types.UntypedString:
+		return "string"
+	case types.UnsafePointer:
+		return "voidptr"
+	case types.UntypedNil:
+		return "voidptr"
+	}
+	return "UNSUPPORTED_" + b.Name()
+}
+
+func (t *pkgT) zeroValue(tt types.Type) string {
+	if isErrorType(tt) {
+		return "IError(none)"
+	}
+	if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil {
+		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {
+			t.needImportsFor(z)
+			return z
+		}
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		var z string
+		switch {
+		case u.Info()&types.IsBoolean != 0:
+			z = "false"
+		case u.Info()&types.IsString != 0:
+			z = "''"
+		case u.Info()&types.IsFloat != 0:
+			z = "0.0"
+		default:
+			z = "0"
+		}
+		vt := t.vType(tt)
+		if vt == "int" || vt == "bool" || vt == "string" || vt == "f64" {
+			return z
+		}
+		return vt + "(" + z + ")"
+	case *types.Pointer:
+		return "&" + t.vType(u.Elem()) + "(unsafe { nil })"
+	case *types.Slice, *types.Map:
+		return t.vType(tt) + "{}"
+	case *types.Array:
+		return t.vType(tt) + "{}"
+	case *types.Struct:
+		return t.vType(tt) + "{}"
+	case *types.Signature:
+		return t.elemType(tt) + "(unsafe { nil })"
+	case *types.Chan:
+		return t.vType(tt) + "{}"
+	case *types.Interface:
+		t.warn(nil, "zero value of interface type %s is not representable in V", tt)
+		return t.vType(tt) + "(unsafe { nil })"
+	}
+	return "0"
+}
+
+// constLit renders a constant value as a V literal of the given type.
+func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
+	vt := t.vType(tt)
+	switch v.Kind() {
+	case constant.Bool:
+		return strconv.FormatBool(constant.BoolVal(v))
+	case constant.String:
+		s := vQuote(constant.StringVal(v))
+		if _, named := tt.(*types.Named); named {
+			return vt + "(" + s + ")"
+		}
+		return s
+	case constant.Int:
+		s := v.ExactString()
+		if b, ok := tt.Underlying().(*types.Basic); ok && b.Info()&types.IsFloat != 0 {
+			s += ".0"
+			if vt == "f64" {
+				return s
+			}
+			return vt + "(" + s + ")"
+		}
+		if vt == "int" {
+			return s
+		}
+		if vt == "rune" {
+			if i, ok := constant.Int64Val(v); ok && i >= 32 && i < 127 && i != '`' && i != '\\' {
+				if _, named := tt.(*types.Named); !named {
+					return "`" + string(rune(i)) + "`"
+				}
+			}
+		}
+		if vt == "u64" || vt == "i64" {
+			// avoid overflowing int literals
+			return vt + "(" + s + ")"
+		}
+		return vt + "(" + s + ")"
+	case constant.Float:
+		f, _ := constant.Float64Val(v)
+		s := strconv.FormatFloat(f, 'g', -1, 64)
+		if !strings.ContainsAny(s, ".eEn") {
+			s += ".0"
+		}
+		if b, ok := tt.Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+			if vt == "int" {
+				return s
+			}
+			return vt + "(" + s + ")"
+		}
+		if vt == "f64" {
+			return s
+		}
+		return vt + "(" + s + ")"
+	}
+	return v.ExactString()
+}
+
+// vQuote quotes s as a V single-quoted string literal.
+func vQuote(s string) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	for i := 0; i < len(s); {
+		c := s[i]
+		switch c {
+		case '\'':
+			b.WriteString(`\'`)
+		case '\\':
+			b.WriteString(`\\`)
+		case '$':
+			b.WriteString(`\$`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\r':
+			b.WriteString(`\r`)
+		case 0:
+			b.WriteString(`\x00`)
+		default:
+			if c < 0x20 || c == 0x7f {
+				fmt.Fprintf(&b, `\x%02x`, c)
+			} else if c >= 0x80 {
+				// keep valid UTF-8 sequences, escape invalid bytes
+				r, size := decodeRune(s[i:])
+				if r == 0xFFFD && size <= 1 {
+					fmt.Fprintf(&b, `\x%02x`, c)
+				} else {
+					b.WriteString(s[i : i+size])
+				}
+				i += size
+				continue
+			} else {
+				b.WriteByte(c)
+			}
+		}
+		i++
+	}
+	b.WriteByte('\'')
+	return b.String()
+}

@@ -1,0 +1,392 @@
+package transpiler
+
+import (
+	"go/ast"
+	"go/token"
+	"go/types"
+)
+
+// stdMutCalls lists stdlib functions that mutate their first argument.
+var stdMutCalls = map[string]bool{
+	"sort.Ints": true, "sort.Strings": true, "sort.Float64s": true, "sort.Slice": true,
+	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
+	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
+}
+
+// stdMutMethods lists stdlib methods with mutable receivers.
+var stdMutMethods = map[string]bool{
+	"strings.Builder.WriteString": true, "strings.Builder.WriteByte": true,
+	"strings.Builder.WriteRune": true, "strings.Builder.Write": true, "strings.Builder.Reset": true,
+	"strings.Builder.Grow": true, "strings.Builder.String": true,
+	"bytes.Buffer.WriteString": true, "bytes.Buffer.WriteByte": true, "bytes.Buffer.WriteRune": true,
+	"bytes.Buffer.Write": true, "bytes.Buffer.Reset": true, "bytes.Buffer.String": true,
+}
+
+type paramInfo struct {
+	fn    *types.Func // nil for closures
+	recv  bool
+	isPtr bool
+}
+
+func (t *pkgT) analyzeMut() {
+	t.mut = map[types.Object]bool{}
+	t.mutParam = map[types.Object]bool{}
+	t.copyParm = map[types.Object]bool{}
+	t.globals = map[types.Object]bool{}
+	t.mutRecvMethods = map[*types.Func]bool{}
+	params := map[types.Object]paramInfo{}
+	var bodies []ast.Node
+	for _, f := range t.files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fobj := t.info.Defs[fd.Name].(*types.Func)
+			sig := fobj.Type().(*types.Signature)
+			if r := sig.Recv(); r != nil {
+				_, isPtr := r.Type().(*types.Pointer)
+				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
+			}
+			for i := 0; i < sig.Params().Len(); i++ {
+				params[sig.Params().At(i)] = paramInfo{fn: fobj}
+			}
+			bodies = append(bodies, fd)
+		}
+		// package var initialisers may contain closures
+		bodies = append(bodies, f)
+	}
+	// closure params
+	for _, b := range bodies {
+		ast.Inspect(b, func(n ast.Node) bool {
+			if fl, ok := n.(*ast.FuncLit); ok {
+				sig := t.info.Types[fl].Type.(*types.Signature)
+				for i := 0; i < sig.Params().Len(); i++ {
+					params[sig.Params().At(i)] = paramInfo{}
+				}
+			}
+			return true
+		})
+	}
+
+	t.paramSet = map[types.Object]bool{}
+	for p := range params {
+		t.paramSet[p] = true
+	}
+	defer t.analyzeBoxes()
+	changed := true
+	t.assigned = map[types.Object]bool{}
+	markAssigned := func(obj types.Object) {
+		if obj == nil {
+			return
+		}
+		t.assigned[obj] = true
+		if _, ok := params[obj]; ok {
+			if !t.copyParm[obj] {
+				t.copyParm[obj] = true
+			}
+			t.mut[obj] = true
+			return
+		}
+		if obj.Parent() == t.pkg.Scope() {
+			t.globals[obj] = true
+			return
+		}
+		t.mut[obj] = true
+	}
+	// markContent marks the root of e as having its contents mutated.
+	var markContent func(e ast.Expr)
+	markContent = func(e ast.Expr) {
+		root, viaRef := t.rootIdent(e)
+		if root == nil {
+			return
+		}
+		obj := t.info.Uses[root]
+		if obj == nil {
+			obj = t.info.Defs[root]
+		}
+		if obj == nil {
+			return
+		}
+		if _, isVar := obj.(*types.Var); !isVar {
+			return
+		}
+		if pi, ok := params[obj]; ok {
+			t.mut[obj] = true
+			if pi.recv {
+				if pi.isPtr {
+					if !t.mutRecvMethods[pi.fn] {
+						t.mutRecvMethods[pi.fn] = true
+						changed = true
+					}
+				} else if !t.copyParm[obj] {
+					t.copyParm[obj] = true
+				}
+				return
+			}
+			if pt, ok := obj.Type().Underlying().(*types.Pointer); ok {
+				if _, isStruct := pt.Elem().Underlying().(*types.Struct); !isStruct {
+					return // writes go through unsafe deref
+				}
+			}
+			switch obj.Type().Underlying().(type) {
+			case *types.Pointer, *types.Slice, *types.Map, *types.Interface:
+				if !t.mutParam[obj] && !t.copyParm[obj] {
+					t.mutParam[obj] = true
+					changed = true
+				}
+			default:
+				if viaRef {
+					if !t.mutParam[obj] {
+						t.mutParam[obj] = true
+						changed = true
+					}
+				} else {
+					t.copyParm[obj] = true
+				}
+			}
+			return
+		}
+		if obj.Parent() == t.pkg.Scope() {
+			t.globals[obj] = true
+			return
+		}
+		t.mut[obj] = true
+	}
+	rangeMut := map[*ast.RangeStmt]bool{}
+	for changed {
+		changed = false
+		for _, b := range bodies {
+			ast.Inspect(b, func(n ast.Node) bool {
+				switch s := n.(type) {
+				case *ast.AssignStmt:
+					for _, l := range s.Lhs {
+						if id, ok := l.(*ast.Ident); ok {
+							if s.Tok == token.DEFINE {
+								if _, isDef := t.info.Defs[id]; isDef {
+									continue
+								}
+							}
+							markAssigned(t.info.Uses[id])
+						} else {
+							markContent(l)
+						}
+					}
+				case *ast.IncDecStmt:
+					if id, ok := ast.Unparen(s.X).(*ast.Ident); ok {
+						markAssigned(t.info.Uses[id])
+					} else {
+						markContent(s.X)
+					}
+				case *ast.RangeStmt:
+					if id, ok := s.Value.(*ast.Ident); ok && s.Tok == token.DEFINE {
+						if obj := t.info.Defs[id]; obj != nil && t.mut[obj] && !t.assigned[obj] && !rangeMut[s] {
+							if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
+								rangeMut[s] = true
+								changed = true
+								markContent(s.X)
+							}
+						}
+					}
+					if s.Tok == token.ASSIGN {
+						for _, e := range []ast.Expr{s.Key, s.Value} {
+							if id, ok := e.(*ast.Ident); ok {
+								markAssigned(t.info.Uses[id])
+							} else if e != nil {
+								markContent(e)
+							}
+						}
+					}
+				case *ast.UnaryExpr:
+					if s.Op == token.AND {
+						if _, isLit := s.X.(*ast.CompositeLit); !isLit {
+							markContent(s.X)
+							if id, ok := ast.Unparen(s.X).(*ast.Ident); ok {
+								if obj := t.info.Uses[id]; obj != nil && obj.Parent() != t.pkg.Scope() {
+									t.mut[obj] = true
+								}
+							}
+						}
+					}
+				case *ast.CallExpr:
+					t.markCallMut(s, markContent, params)
+				}
+				return true
+			})
+		}
+	}
+}
+
+// analyzeBoxes finds locals shared with closures that are mutated; Go
+// closures capture by reference, V by value, so these live in a heap box.
+func (t *pkgT) analyzeBoxes() {
+	// method values bound to a receiver require the type to live on the heap in V
+	t.heapTypes = map[types.Object]bool{}
+	called := map[ast.Expr]bool{}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				called[ast.Unparen(c.Fun)] = true
+			}
+			return true
+		})
+	}
+	for sel, s := range t.info.Selections {
+		if s.Kind() != types.MethodVal || called[sel] {
+			continue
+		}
+		if named, ok := derefType(s.Recv()).(*types.Named); ok {
+			t.heapTypes[named.Obj()] = true
+		}
+	}
+	t.boxed = map[types.Object]bool{}
+	t.boxDeclared = map[types.Object]bool{}
+	loopVars := map[types.Object]bool{}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch s := n.(type) {
+			case *ast.ForStmt:
+				if as, ok := s.Init.(*ast.AssignStmt); ok {
+					for _, l := range as.Lhs {
+						if id, ok := l.(*ast.Ident); ok && t.info.Defs[id] != nil {
+							loopVars[t.info.Defs[id]] = true
+						}
+					}
+				}
+			case *ast.RangeStmt:
+				for _, e := range []ast.Expr{s.Key, s.Value} {
+					if id, ok := e.(*ast.Ident); ok && t.info.Defs[id] != nil {
+						loopVars[t.info.Defs[id]] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			fl, ok := n.(*ast.FuncLit)
+			if !ok {
+				return true
+			}
+			ast.Inspect(fl.Body, func(m ast.Node) bool {
+				id, ok := m.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				obj, ok := t.info.Uses[id].(*types.Var)
+				if !ok || obj.IsField() || obj.Parent() == t.pkg.Scope() || obj.Pkg() != t.pkg {
+					return true
+				}
+				if obj.Pos() >= fl.Pos() && obj.Pos() < fl.End() {
+					return true
+				}
+				if (t.mut[obj] || t.mutParam[obj]) && !loopVars[obj] && !t.copyParm[obj] {
+					if _, isParam := t.paramSet[obj]; !isParam {
+						t.boxed[obj] = true
+					}
+				}
+				return true
+			})
+			return true
+		})
+	}
+}
+
+func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params map[types.Object]paramInfo) {
+	fun := ast.Unparen(c.Fun)
+	// builtins
+	if id, ok := fun.(*ast.Ident); ok {
+		if b, ok := t.info.Uses[id].(*types.Builtin); ok {
+			switch b.Name() {
+			case "delete", "copy", "clear":
+				if len(c.Args) > 0 {
+					markContent(c.Args[0])
+				}
+			}
+			return
+		}
+	}
+	if sel, ok := fun.(*ast.SelectorExpr); ok {
+		if s := t.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
+			m := s.Obj().(*types.Func)
+			if t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m) || (types.IsInterface(s.Recv()) && t.ifaceMethodMut(m)) {
+				markContent(sel.X)
+			}
+		} else if id, ok := sel.X.(*ast.Ident); ok {
+			if pn, ok := t.info.Uses[id].(*types.PkgName); ok {
+				if stdMutCalls[pn.Imported().Path()+"."+sel.Sel.Name] && len(c.Args) > 0 {
+					markContent(c.Args[0])
+				}
+			}
+		}
+	}
+	// arguments passed to mut params
+	sig, ok := t.info.Types[c.Fun].Type.(*types.Signature)
+	if !ok {
+		return
+	}
+	for i, a := range c.Args {
+		if i >= sig.Params().Len() {
+			break
+		}
+		if t.mutParam[sig.Params().At(i)] {
+			markContent(a)
+		}
+	}
+}
+
+func (t *pkgT) stdMethodMut(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig.Recv() == nil {
+		return false
+	}
+	rt := derefType(sig.Recv().Type())
+	named, ok := rt.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	return stdMutMethods[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()]
+}
+
+// rootIdent finds the variable at the root of a selector/index chain.
+// viaRef reports whether the chain dereferences a pointer, slice or map.
+func (t *pkgT) rootIdent(e ast.Expr) (*ast.Ident, bool) {
+	viaRef := false
+	for {
+		switch x := e.(type) {
+		case *ast.Ident:
+			return x, viaRef
+		case *ast.ParenExpr:
+			e = x.X
+		case *ast.SelectorExpr:
+			if id, ok := x.X.(*ast.Ident); ok {
+				if _, isPkg := t.info.Uses[id].(*types.PkgName); isPkg {
+					return nil, false
+				}
+			}
+			if tv, ok := t.info.Types[x.X]; ok {
+				if _, isPtr := tv.Type.Underlying().(*types.Pointer); isPtr {
+					viaRef = true
+				}
+			}
+			e = x.X
+		case *ast.IndexExpr:
+			if tv, ok := t.info.Types[x.X]; ok {
+				switch tv.Type.Underlying().(type) {
+				case *types.Slice, *types.Map, *types.Pointer:
+					viaRef = true
+				}
+			}
+			e = x.X
+		case *ast.StarExpr:
+			viaRef = true
+			e = x.X
+		case *ast.SliceExpr:
+			viaRef = true
+			e = x.X
+		default:
+			return nil, false
+		}
+	}
+}
