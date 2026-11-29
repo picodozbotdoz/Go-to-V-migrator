@@ -45,6 +45,14 @@ func (t *pkgT) stmt(s ast.Stmt) {
 				return
 			}
 		}
+		if _, ok := t.foreignGlobalObj(s.X); ok {
+			op := "+"
+			if s.Tok.String() == "--" {
+				op = "-"
+			}
+			t.globalStore(s.X, t.expr(s.X)+" "+op+" 1")
+			return
+		}
 		t.p("%s%s", t.expr(s.X), s.Tok.String())
 	case *ast.DeclStmt:
 		t.emitGenDecl(s.Decl.(*ast.GenDecl), false)
@@ -270,8 +278,9 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && t.anyDeref(s.Lhs) {
-			// V rejects derefs in parallel assignment: go through temps
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.anyForeignGlobal(s.Lhs)) {
+			// V rejects derefs in parallel assignment, and foreign globals
+			// must store through their setters: go through temps
 			var tmps []string
 			for i, r := range s.Rhs {
 				tmp := t.tmp("pa")
@@ -311,6 +320,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				return
 			}
 		}
+		if _, ok := t.foreignGlobalObj(s.Lhs[0]); ok {
+			op := strings.TrimSuffix(s.Tok.String(), "=")
+			t.globalStore(s.Lhs[0], t.expr(s.Lhs[0])+" "+op+" ("+t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)+")")
+			return
+		}
 		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
 	}
 }
@@ -318,6 +332,9 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 // emitStore assigns val to an lvalue.
 func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if t.pmapStore(l, val) {
+		return
+	}
+	if t.globalStore(l, val) {
 		return
 	}
 	if st, ok := ast.Unparen(l).(*ast.StarExpr); ok && t.derefdIdent(st.X) {

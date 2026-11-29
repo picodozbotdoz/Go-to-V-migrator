@@ -992,9 +992,20 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 			gt := t.vType(obj.Type())
 			t.p("__global %s %s", t.objName(obj), gt)
 			if t.prog.globalFns[obj] {
-				// V forbids pub globals: give other modules a read accessor.
+				// V forbids pub globals: give other modules a read accessor
+				// and a setter (assignments go through globalStore).
 				t.p("pub fn go2v_g_%s() %s {", t.objName(obj), gt)
 				t.p("\treturn %s", t.objName(obj))
+				t.p("}")
+				t.p("")
+				t.p("pub fn go2v_g_%s_set(v %s) {", t.objName(obj), gt)
+				if _, isSl := obj.Type().Underlying().(*types.Slice); isSl {
+					// V rejects array = array; Go's assignment aliases the
+					// source slice, which unsafe preserves (clone would not)
+					t.p("\t%s = unsafe { v }", t.objName(obj))
+				} else {
+					t.p("\t%s = v", t.objName(obj))
+				}
 				t.p("}")
 				t.p("")
 			}

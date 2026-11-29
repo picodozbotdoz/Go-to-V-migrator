@@ -141,6 +141,10 @@ func (t *pkgT) assignPackage() {
 			if nm == "main" || nm == "init" {
 				v = nm
 			}
+			if strings.HasPrefix(v, "go2v_g_") {
+				// reserved for cross-module global accessor pairs
+				v += "_"
+			}
 			for n.pkgUsed[v] {
 				v += "_"
 			}
