@@ -67,6 +67,16 @@ func checkMode(path string, mode int) string {
 	return "ok"
 }
 
+// mirror of transpiler.go resolveEmbedPatterns: err ORed with another
+// condition in a fold-style early return
+func checkEither(path string, min int) string {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) < min {
+		return "reject"
+	}
+	return "accept:" + string(b)
+}
+
 // mirror of Result.WriteDir(): std write with wrapped error, read back
 func writeOut(content string) error {
 	p := tmpPath()
@@ -107,6 +117,7 @@ func main() {
 	fmt.Println("shims:", addShimLike("go2v"), addShimLike("") == nil)
 	fmt.Println("has:", hasFile("no-such-errs4-file.txt"))
 	fmt.Println("mode:", checkMode("no-such-errs4-file.txt", 1), checkMode("no-such-errs4-file.txt", 2))
+	fmt.Println("either:", checkEither("no-such-errs4-file.txt", 1))
 	fmt.Println("write:", writeOut("payload") == nil)
 	fmt.Println("must:", mustParse("31"))
 }
