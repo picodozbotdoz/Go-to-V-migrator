@@ -45,6 +45,9 @@ type pkgT struct {
 	globalInit map[types.Object][]string // init statements of __global vars
 	initFns    []string                  // translated Go init functions, in order
 
+	embedData map[string]string // go:embed files, embed.FS-relative name -> content
+	embedRoot string            // output directory the embedded tree is written to
+
 	// per-function state
 	fn    *funcCtx
 	out   *bytes.Buffer
@@ -103,8 +106,9 @@ type funcCtx struct {
 
 // Result is a translated package.
 type Result struct {
-	Files    map[string]string // file name -> V source
-	Warnings []string
+	Files     map[string]string // file name -> V source
+	DataFiles map[string]string // go:embed tree: written to the output root
+	Warnings  []string
 }
 
 // transpileMu serializes whole-program transpilations: refMaps and
@@ -189,6 +193,9 @@ func TranspileDir(dir string) (*Result, error) {
 			}
 			for name, src := range r.Files {
 				res.Files[prefix+name] = src
+			}
+			for name, src := range r.DataFiles {
+				res.Files[name] = src // go:embed tree: never module-prefixed
 			}
 			res.Warnings = append(res.Warnings, r.Warnings...)
 		}
@@ -314,6 +321,14 @@ func (t *pkgT) run() (*Result, error) {
 		}
 		hdr.WriteString("\n")
 		res.Files["go2v_helpers.v"] = hdr.String() + b.String()
+	}
+	// go:embed data: the embedded tree is written under .go2v_data (V
+	// ignores dot-directories) and the generated embed FS reads it from
+	// disk relative to the working directory. Data files bypass the module
+	// prefix TranspileDir applies to Files.
+	res.DataFiles = map[string]string{}
+	for name, content := range t.embedData {
+		res.DataFiles[filepath.ToSlash(filepath.Join(t.embedRoot, name))] = content
 	}
 	res.Warnings = t.warns
 	return res, nil
@@ -490,7 +505,7 @@ func (t *pkgT) emitGenDecl(d *ast.GenDecl, top bool) {
 		for _, s := range d.Specs {
 			vs := s.(*ast.ValueSpec)
 			if top {
-				t.emitGlobalVar(vs)
+				t.emitGlobalVar(vs, d.Doc)
 			} else {
 				t.emitLocalVarSpec(vs)
 			}
@@ -742,19 +757,229 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 	return ""
 }
 
-func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
+// emitEmbedFS translates a go:embed variable. The //go:embed patterns are
+// resolved against the package directory at transpile time; the files are
+// copied into the output under t.embedRoot (a dot-directory, which V never
+// scans) and the variable becomes a Go2vEmbedFS reading that tree through
+// the mapped os module at run time.
+func (t *pkgT) emitEmbedFS(vs *ast.ValueSpec, doc *ast.CommentGroup, obj types.Object) {
+	pats := embedPatterns(doc, vs.Doc)
+	if len(pats) == 0 || len(vs.Names) != 1 {
+		t.warn(vs, "go:embed variable %s: no //go:embed directive, skipped", vs.Names[0].Name)
+		return
+	}
+	pkgDir := filepath.Dir(t.fset.Position(vs.Pos()).Filename)
+	files, err := resolveEmbedPatterns(pkgDir, pats)
+	if err != nil {
+		t.warn(vs, "go:embed %s: %v", vs.Names[0].Name, err)
+		return
+	}
+	if t.embedData == nil {
+		t.embedData = map[string]string{}
+		t.embedRoot = ".go2v_data"
+		if t.vpkg.VMod != "main" {
+			t.embedRoot += "/" + t.vpkg.VMod
+		}
+	}
+	// one tree per variable: different patterns (all: vs not) must not see
+	// each other's files
+	sub := t.objName(obj)
+	for name, content := range files {
+		t.embedData[sub+"/"+name] = content
+	}
+	t.addHelper("go2v_embedfs", go2vEmbedFSHelper)
+	t.p("%sconst %s = Go2vEmbedFS{root: '%s/%s'}", pubIf(vs.Names[0].Name), t.objName(obj), t.embedRoot, sub)
+	t.p("")
+}
+
+// embedLitValue bakes a go:embed variable of type string or []byte into a
+// compile-time literal (single-file patterns only).
+func (t *pkgT) embedLitValue(pats []string, vs *ast.ValueSpec, tt types.Type) (string, bool) {
+	if len(pats) != 1 || len(vs.Names) != 1 {
+		return "", false
+	}
+	pkgDir := filepath.Dir(t.fset.Position(vs.Pos()).Filename)
+	files, err := resolveEmbedPatterns(pkgDir, pats)
+	if err != nil || len(files) != 1 {
+		return "", false
+	}
+	content := ""
+	for _, v := range files {
+		content = v
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		if u.Info()&types.IsString != 0 {
+			return vQuote(content), true
+		}
+	case *types.Slice:
+		if b, ok := u.Elem().(*types.Basic); ok && b.Kind() == types.Byte {
+			return vQuote(content) + ".bytes()", true
+		}
+	}
+	return "", false
+}
+
+// embedPatterns extracts the paths of //go:embed directives from the var's
+// doc comments (go:embed accepts several lines, each with several patterns).
+func embedPatterns(docs ...*ast.CommentGroup) []string {
+	var pats []string
+	for _, doc := range docs {
+		if doc == nil {
+			continue
+		}
+		for _, c := range doc.List {
+			text := strings.TrimSpace(strings.TrimPrefix(c.Text, "//"))
+			if !strings.HasPrefix(text, "go:embed") {
+				continue
+			}
+			pats = append(pats, strings.Fields(strings.TrimPrefix(text, "go:embed"))...)
+		}
+	}
+	return pats
+}
+
+// resolveEmbedPatterns reads the files matched by the patterns relative to
+// pkgDir. Directory patterns walk recursively, skipping "_"- and "."
+// -prefixed names unless the pattern carried the all: prefix, matching
+// go:embed's rules for the subset go2v uses.
+func resolveEmbedPatterns(pkgDir string, pats []string) (map[string]string, error) {
+	files := map[string]bool{}
+	for _, p := range pats {
+		all := strings.HasPrefix(p, "all:")
+		if all {
+			p = strings.TrimPrefix(p, "all:")
+		}
+		keep := func(rel string) bool {
+			if all {
+				return true
+			}
+			for _, el := range strings.Split(rel, "/") {
+				if strings.HasPrefix(el, ".") || strings.HasPrefix(el, "_") {
+					return false
+				}
+			}
+			return true
+		}
+		if strings.ContainsAny(p, "*?[") {
+			ms, err := filepath.Glob(filepath.Join(pkgDir, filepath.FromSlash(p)))
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range ms {
+				if fi, err := os.Stat(m); err != nil || fi.IsDir() {
+					continue
+				}
+				rel, err := filepath.Rel(pkgDir, m)
+				if err != nil {
+					continue
+				}
+				rel = filepath.ToSlash(rel)
+				if keep(rel) {
+					files[rel] = true
+				}
+			}
+			continue
+		}
+		full := filepath.Join(pkgDir, filepath.FromSlash(p))
+		fi, err := os.Stat(full)
+		if err != nil {
+			return nil, fmt.Errorf("pattern %s: %v", p, err)
+		}
+		if !fi.IsDir() {
+			if keep(p) {
+				files[p] = true
+			}
+			continue
+		}
+		err = filepath.WalkDir(full, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(pkgDir, path)
+			if err != nil {
+				return nil
+			}
+			rel = filepath.ToSlash(rel)
+			if keep(rel) {
+				files[rel] = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := map[string]string{}
+	for _, name := range sortedNames(files) {
+		b, err := os.ReadFile(filepath.Join(pkgDir, filepath.FromSlash(name)))
+		if err != nil {
+			return nil, err
+		}
+		out[name] = string(b)
+	}
+	return out, nil
+}
+
+func sortedNames(m map[string]bool) []string {
+	var ns []string
+	for n := range m {
+		ns = append(ns, n)
+	}
+	sort.Strings(ns)
+	return ns
+}
+
+// go2vEmbedFSHelper is the inline V type backing embed.FS variables. It
+// covers the io/fs surface go2v-mapped code uses: ReadFile (method form),
+// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir; fs.ReadDir
+// returns sorted names so fs.DirEntry.Name renders as the string itself).
+const go2vEmbedFSHelper = `pub struct Go2vEmbedFS {
+pub:
+	root string
+}
+
+pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
+	return os.read_bytes(os.join_path(efs.root, name)) or {
+		return error('open ' + name + ': file does not exist')
+	}
+}
+
+pub fn (efs Go2vEmbedFS) stat(name string) !bool {
+	if os.exists(os.join_path(efs.root, name)) {
+		return true
+	}
+	return error('stat ' + name + ': file does not exist')
+}
+
+pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]string {
+	mut ns := os.ls(os.join_path(efs.root, dir)) or {
+		return error('open ' + dir + ': file does not exist')
+	}
+	ns.sort()
+	return ns
+}
+
+`
+
+func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 	for i, id := range vs.Names {
 		if id.Name == "_" {
 			continue
 		}
 		obj := t.info.Defs[id]
 		if isEmbedFSType(obj.Type()) {
-			// go:embed cannot be translated: the data is not in the output.
-			t.warn(vs, "go:embed variable %s is not supported yet", id.Name)
+			t.emitEmbedFS(vs, doc, obj)
 			continue
 		}
 		var val string
-		if len(vs.Values) == len(vs.Names) {
+		if v, ok := t.embedLitValue(embedPatterns(doc, vs.Doc), vs, obj.Type()); ok {
+			// go:embed into string or []byte: content baked in at compile time
+			val = v
+		} else if len(vs.Values) == len(vs.Names) {
 			val = t.exprTo(vs.Values[i], obj.Type())
 		} else if len(vs.Values) == 0 {
 			val = t.zeroValue(obj.Type())
@@ -782,9 +1007,20 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 			gt := t.vType(obj.Type())
 			t.p("__global %s %s", t.objName(obj), gt)
 			if t.prog.globalFns[obj] {
-				// V forbids pub globals: give other modules a read accessor.
+				// V forbids pub globals: give other modules a read accessor
+				// and a setter (assignments go through globalStore).
 				t.p("pub fn go2v_g_%s() %s {", t.objName(obj), gt)
 				t.p("\treturn %s", t.objName(obj))
+				t.p("}")
+				t.p("")
+				t.p("pub fn go2v_g_%s_set(v %s) {", t.objName(obj), gt)
+				if _, isSl := obj.Type().Underlying().(*types.Slice); isSl {
+					// V rejects array = array; Go's assignment aliases the
+					// source slice, which unsafe preserves (clone would not)
+					t.p("\t%s = unsafe { v }", t.objName(obj))
+				} else {
+					t.p("\t%s = v", t.objName(obj))
+				}
 				t.p("}")
 				t.p("")
 			}

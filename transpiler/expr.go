@@ -404,6 +404,11 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 				return "unsafe { &" + t.expr(x.X) + " }"
 			}
 		}
+		if v, ok := t.foreignGlobalObj(x.X); ok && v.Pkg() != nil {
+			// the address of a foreign global is not representable in V
+			// (its storage is module-private); fails at V compile time
+			t.warn(x, "cannot take the address of another package's variable %s.%s", v.Pkg().Name(), v.Name())
+		}
 		return "&" + t.expr(x.X)
 	case token.XOR:
 		return "~" + t.expr(x.X)
