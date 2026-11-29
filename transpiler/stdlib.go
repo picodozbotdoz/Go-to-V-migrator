@@ -6,6 +6,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"strconv"
 	"strings"
 )
 
@@ -267,16 +268,44 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	return t.applyTemplate(tmpl, args), true
 }
 
+// applyTemplate fills a std→V rewrite template. Substitution is single-pass
+// over the template text: argument text may itself contain "$0" or "$*"
+// (self-hosted code renders go2v's own templates) and must never be
+// re-substituted.
 func (t *pkgT) applyTemplate(tmpl string, args []string) string {
-	out := tmpl
-	for i := len(args) - 1; i >= 0; i-- {
-		a := args[i]
+	wrap := func(a string) string {
 		if atom(a) != a && !(strings.HasPrefix(a, "'") && strings.HasSuffix(a, "'") && !strings.Contains(a[1:len(a)-1], "'")) {
 			a = "(" + a + ")"
 		}
-		out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), a)
+		return a
 	}
-	out = strings.ReplaceAll(out, "$*", strings.Join(args, ", "))
+	var b strings.Builder
+	for i := 0; i < len(tmpl); i++ {
+		if tmpl[i] != '$' || i+1 >= len(tmpl) {
+			b.WriteByte(tmpl[i])
+			continue
+		}
+		rest := tmpl[i+1:]
+		switch {
+		case rest[0] == '*':
+			b.WriteString(strings.Join(args, ", "))
+			i++
+		case rest[0] >= '0' && rest[0] <= '9':
+			j := 0
+			for j < len(rest) && rest[j] >= '0' && rest[j] <= '9' {
+				j++
+			}
+			if n, err := strconv.Atoi(rest[:j]); err == nil && n < len(args) {
+				b.WriteString(wrap(args[n]))
+				i += j
+				continue
+			}
+			b.WriteByte('$')
+		default:
+			b.WriteByte('$')
+		}
+	}
+	out := b.String()
 	t.needImportsFor(out)
 	for name, h := range stdHelpers {
 		if strings.Contains(out, name+"(") {
