@@ -1495,10 +1495,27 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtFinish(vQuote(goTypeName(tt)), false, f)
 	case 'p':
 		if types.IsInterface(tt) {
+			// pointer identity of the boxed value (addresses are not
+			// reproducible across runtimes; only nil is goldenable)
 			t.imports["go2v"] = true
-			return "'0x' + u64(go2v.ikey(" + x + ")).hex()"
+			return t.fmtFinish("'0x' + u64(go2v.ikey("+x+")).hex()", false, f)
 		}
-		return "'0x' + u64(voidptr(" + x + ")).hex()"
+		if tt != nil {
+			if _, isPtr := tt.Underlying().(*types.Pointer); isPtr {
+				// nil prints 0x0 exactly like Go; live addresses differ
+				return t.fmtFinish("'0x' + u64(voidptr("+x+")).hex()", false, f)
+			}
+			switch tt.Underlying().(type) {
+			case *types.Slice, *types.Map, *types.Signature:
+				// Go prints &s[0]-style addresses: not goldenable, keep an
+				// address-shaped value
+				t.imports["go2v"] = true
+				return t.fmtFinish("'0x' + u64(go2v.ikey("+x+")).hex()", false, f)
+			}
+			// non-pointer operand: Go's %!p(type=value) marker
+			return t.fmtBad(x, tt, 'p', plus, f)
+		}
+		return t.fmtBad(x, tt, 'p', plus, f)
 	case 'w':
 		// fmt.Errorf's %w formats its error operand exactly like %v (the
 		// wrap chain itself is not represented in the V output).
