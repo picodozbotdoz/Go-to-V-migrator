@@ -38,8 +38,17 @@ with `go run`, transpiles it, runs the V output and requires **byte-identical st
 
 ```sh
 V=/path/to/v go test ./transpiler/     # full suite (skips if V is missing)
-V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
+V=/path/to/v scripts/golden.sh calc    # loop named program(s): transpile, run V, diff vs Go
+V=/path/to/v scripts/golden.sh --quick # every program: one build, PASS/FAIL table with timings
+scripts/golden.sh                      # no args: just list the golden program names
 ```
+
+The `go test` suite runs golden programs **serially** and takes about 2.5 minutes:
+`TranspileDir` still resets package-global state (`refMaps`/`ifaceMethods`) per call, so
+concurrent subtests corrupt each other's output until that state becomes per-Program
+(the proper fix is queued). Each test run also gets its own private V cache directory
+(`VCACHE`), so several `go test` processes can run concurrently without corrupting each
+other's compiled modules.
 
 The golden names encode the area they cover (`strs`, `defers`, `ptrmaps`, ...). Shim
 modules are exercised the same way as translated code: `go_sync` runs both directly
