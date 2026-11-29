@@ -38,8 +38,17 @@ with `go run`, transpiles it, runs the V output and requires **byte-identical st
 
 ```sh
 V=/path/to/v go test ./transpiler/     # full suite (skips if V is missing)
-V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
+V=/path/to/v scripts/golden.sh calc    # loop named program(s): transpile, run V, diff vs Go
+V=/path/to/v scripts/golden.sh --quick # every program: one build, PASS/FAIL table with timings
+scripts/golden.sh                      # no args: just list the golden program names
 ```
+
+The `go test` suite runs golden programs **serially** and takes about 2.5 minutes:
+`TranspileDir` still resets package-global state (`refMaps`/`ifaceMethods`) per call, so
+concurrent subtests corrupt each other's output until that state becomes per-Program
+(the proper fix is queued). Each test run also gets its own private V cache directory
+(`VCACHE`), so several `go test` processes can run concurrently without corrupting each
+other's compiled modules.
 
 The golden names encode the area they cover (`strs`, `defers`, `ptrmaps`, ...). Shim
 modules are exercised the same way as translated code: `go_sync` runs both directly
@@ -55,7 +64,7 @@ dedicated golden yet; calling an API a shim does not provide fails at V compile 
 | Functions | multiple returns, named results, variadics, recursion, closures | multi-return, `...T`, `fn [captures] ()` |
 | Closures | capture by reference | mutated captures move to a heap box (`Go2vBox[T]`) so Go semantics hold |
 | Control flow | if/else with init, for (3 forms + `range n`), labels, switch (tag, tagless, fallthrough), type switch | `if`, C-style `for`, `match`, if-chains, `match x { T {} }` |
-| Types | structs, methods (value/pointer receivers), embedding, anonymous structs, named slices | structs with `pub mut:`, `(mut r T)` only when the method mutates |
+| Types | structs, methods (value/pointer receivers), embedding incl. embedded pointer types with promoted method sets, anonymous structs, named slices | structs with `pub mut:`, `(mut r T)` only when the method mutates; embedded pointer fields become reference fields plus generated forwarding methods, so promoted calls keep sharing the pointee |
 | Collections | slices (aliasing, append, copy, slicing), arrays, maps (comma-ok, delete, range) | V arrays (`unsafe {}` where Go aliases), fixed arrays, maps |
 | Constants | `iota`, typed/untyped consts, shifts | values computed by `go/types`, typed per use site |
 | Pointers | `&x`, `*p`, `new`, nil checks, linked structures | references, `unsafe { nil }` |
@@ -77,6 +86,9 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 ## Known gaps (tracked for later milestones)
 
 - V `int` is 32-bit; Go `int` maps to V `int`. Use `int64` in Go where 64-bit range matters.
+- Self-reslices (`x = x[:n]`) go through a `go2v_reslice_*` helper that extends with zero
+  elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
+  would panic (`hi > cap`) the helper extends silently.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
 - `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover
   generic functions and types as far as go/types needs them.
@@ -89,8 +101,24 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   forms of a comparable struct compare field-wise: a `*T` holder compares its pointee instead
   of by address. Other dynamic values (pointer-only implementers, structs with slice/map/func
   or interface fields) compare by identity.
-- `fmt` verbs on `any` values whose dynamic type is only known at run time are limited.
-- Goroutines/channels/select have a first-pass mapping (`spawn`, `chan`) but are untested (milestone 3).
+- V aliases share a type index with their underlying type, so a named basic/slice/map
+  type is indistinguishable from its underlying type inside an interface: `%T` of a
+  `NamedInt` prints `int`, and `%v`/`%T` switch arms that would rely on telling them
+  apart are omitted.
+- Fixed arrays cannot be unboxed from an `any` (V generics limitation): such `%v`/`%T`
+  verbs degrade to `?`.
+- `%T` of a V builtin error value inside an `any` prints `?`; Go's
+  `*errors.errorString` dynamic type is not reproducible in V.
+- Interface `==` against a pointer-to-concrete-error compares the pointees; Go compares
+  the pointer identity. (Pure `error == error` and mixed error/concrete comparisons
+  otherwise match Go.)
+- Go `uint` and `uint64` both map to V `u64`, so the two types are not distinguishable
+  at run time inside interfaces (same `%T`/`type_idx`).
+- `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
+  for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
+- Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
+  golden-tested single-goroutine (`chan_*`); real concurrency remains untested
+  (milestone 3).
 
 ## Roadmap
 

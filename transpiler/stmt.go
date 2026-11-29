@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -105,9 +106,9 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.DeferStmt:
 		t.emitDefer(s)
 	case *ast.GoStmt:
-		t.p("spawn %s", t.expr(s.Call))
+		t.emitGo(s)
 	case *ast.SendStmt:
-		t.p("%s <- %s", t.expr(s.Chan), t.expr(s.Value))
+		t.p("%s <- %s", t.expr(s.Chan), t.sendValue(s.Value))
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
@@ -128,6 +129,12 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		} else {
 			t.p("_ := %s or { %s }", t.rawExpr(e), zeros)
 		}
+		return
+	}
+	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+		// a bare channel receive used as a statement: V requires the value
+		// to be used, so bind it to a throwaway
+		t.p("_ := %s", t.expr(e))
 		return
 	}
 	t.p("%s", t.expr(e))
@@ -216,6 +223,14 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if !define && t.emitAppendAssign(s.Lhs[0], s.Rhs[0]) {
 				return
 			}
+			// x = x[:n] — Go may extend the slice within its cap; V cannot
+			// slice beyond len, so grow explicitly first
+			if !define {
+				if sl, ok := ast.Unparen(s.Rhs[0]).(*ast.SliceExpr); ok && sl.High != nil && t.isSelfReslice(s.Lhs[0], sl.X) {
+					t.emitSelfReslice(s.Lhs[0], sl)
+					return
+				}
+			}
 			lt := t.typeOf(s.Lhs[0])
 			if define {
 				obj := t.info.Defs[s.Lhs[0].(*ast.Ident)]
@@ -278,9 +293,10 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.anyForeignGlobal(s.Lhs)) {
-			// V rejects derefs in parallel assignment, and foreign globals
-			// must store through their setters: go through temps
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs)) {
+			// V rejects derefs in parallel assignment, foreign globals must
+			// store through their setters, and call results cannot be
+			// assigned twice: go through temps
 			var tmps []string
 			for i, r := range s.Rhs {
 				tmp := t.tmp("pa")
@@ -327,6 +343,45 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
 	}
+}
+
+// isSelfReslice reports whether l is a slice resliced from itself (Go:
+// x = x[:n]). Go may extend within the slice's cap; V rejects slicing
+// beyond len, so the caller routes these through a grow-then-slice helper.
+func (t *pkgT) isSelfReslice(l, base ast.Expr) bool {
+	if _, ok := t.typeOf(l).Underlying().(*types.Slice); !ok {
+		return false
+	}
+	ls := t.lhsName(l, false)
+	return ls != "_" && ls == t.expr(base)
+}
+
+// emitSelfReslice lowers Go's x = x[lo:hi] for slices, extending with zero
+// elements first when hi runs past the current length (Go caps this at cap;
+// silently extending matches the common reuse idiom).
+func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
+	st := t.typeOf(l).Underlying().(*types.Slice)
+	elem := t.vType(st.Elem())
+	tps := ""
+	if hasTypeParam(st.Elem()) {
+		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+	}
+	fn := "go2v_reslice_" + mangle(elem)
+	if _, done := t.helpers[fn]; !done {
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(a []%s%s, lo int, hi int) []%s {\n\tmut r := unsafe { a }\n\tif hi > r.len {\n\t\tr << []%s{len: hi - r.len}\n\t}\n\treturn r[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+	}
+	intOf := func(e ast.Expr) string {
+		s := t.expr(e)
+		if b, ok := t.typeOf(e).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 && b.Kind() == types.Int {
+			return s
+		}
+		return "int(" + s + ")"
+	}
+	lo := "0"
+	if sl.Low != nil {
+		lo = intOf(sl.Low)
+	}
+	t.emitStore(l, fn+"("+t.expr(sl.X)+", "+lo+", "+intOf(sl.High)+")")
 }
 
 // emitStore assigns val to an lvalue.
@@ -518,18 +573,26 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 }
 
 func (t *pkgT) emitCommaOkRecv(s *ast.AssignStmt, r *ast.UnaryExpr, define bool) {
+	// Go's `a, b := <-ch` may redeclare only part of the pair; each side gets
+	// `:=` only when it is genuinely new, `=` otherwise.
+	vDefine := define && t.isNewDef(s.Lhs[0])
+	okDefine := define && t.isNewDef(s.Lhs[1])
 	op := "="
-	if define {
+	if vDefine {
 		op = ":="
 	}
-	okName := t.lhsName(s.Lhs[1], define)
-	vName := t.lhsName(s.Lhs[0], define)
+	okOp := "="
+	if okDefine {
+		okOp = ":="
+	}
+	okName := t.lhsName(s.Lhs[1], okDefine)
+	vName := t.lhsName(s.Lhs[0], vDefine)
 	ct := t.typeOf(r.X).Underlying().(*types.Chan)
 	tmpOk := t.tmp("ok")
 	t.p("mut %s := true", tmpOk)
 	t.p("%s %s <-%s or { %s = false; %s }", vName, op, t.expr(r.X), tmpOk, t.zeroValue(ct.Elem()))
 	if okName != "_" {
-		t.p("%s %s %s", okName, op, tmpOk)
+		t.p("%s %s %s", okName, okOp, tmpOk)
 	}
 }
 
@@ -651,6 +714,7 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 		delete(t.fn.errRename, pat.errObj)
 		body := t.out.String()
 		t.out = saved
+		t.ind = savedInd
 		rhs = c + " or {\n" + body + strings.Repeat("\t", savedInd) + "}"
 	}
 	if len(vals) == 0 {
@@ -1708,22 +1772,56 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 // ---- select ----
 
 func (t *pkgT) emitSelect(s *ast.SelectStmt) {
-	t.p("select {")
-	t.ind++
+	// V 0.5.2 crashes compiling a select whose send arms appear before a
+	// receive arm. Go polls ready arms in random order, so reordering arms
+	// (receive first, then send, then default) preserves Go semantics.
+	var recv, send, deft []*ast.CommClause
 	for _, c := range s.Body.List {
 		cc := c.(*ast.CommClause)
+		switch cc.Comm.(type) {
+		case nil:
+			deft = append(deft, cc)
+		case *ast.SendStmt:
+			send = append(send, cc)
+		default:
+			recv = append(recv, cc)
+		}
+	}
+	var prologue []string
+	type selArm struct {
+		cc   *ast.CommClause
+		head string
+	}
+	var arms []selArm
+	for _, cc := range append(append(recv, send...), deft...) {
+		var head string
 		switch comm := cc.Comm.(type) {
 		case nil:
-			t.p("else {")
+			head = "else {"
 		case *ast.SendStmt:
-			t.p("%s <- %s {", t.expr(comm.Chan), t.expr(comm.Value))
+			// hoist non-identifier send values; Go evaluates every select
+			// operand up front, so doing it before the select matches Go
+			pre, val := t.selectSendValue(comm.Value)
+			if pre != "" {
+				prologue = append(prologue, pre)
+			}
+			head = t.expr(comm.Chan) + " <- " + val + " {"
 		case *ast.ExprStmt:
-			t.p("_ := %s {", t.expr(comm.X))
+			head = "_ := " + t.expr(comm.X) + " {"
 		case *ast.AssignStmt:
 			lhs := t.lhsName(comm.Lhs[0], comm.Tok == token.DEFINE)
-			t.p("%s %s %s {", lhs, comm.Tok, t.expr(comm.Rhs[0]))
+			head = lhs + " " + comm.Tok.String() + " " + t.expr(comm.Rhs[0]) + " {"
 		}
-		t.block(cc.Body)
+		arms = append(arms, selArm{cc, head})
+	}
+	for _, p := range prologue {
+		t.p("%s", p)
+	}
+	t.p("select {")
+	t.ind++
+	for _, a := range arms {
+		t.p("%s", a.head)
+		t.block(a.cc.Body)
 		t.p("}")
 	}
 	t.ind--
@@ -1747,6 +1845,48 @@ func isBasicU(tt types.Type) bool {
 func (t *pkgT) anyDeref(lhs []ast.Expr) bool {
 	for _, l := range lhs {
 		if _, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// tupleCallOnTarget reports whether a parallel assignment calls a method on
+// one of the variables it assigns (Go: i, e = i-1, e.Next()). V 0.5.2 passes
+// the address of the target variable instead of its value to such a call, so
+// the caller must lower the right-hand side through temps.
+func (t *pkgT) tupleCallOnTarget(s *ast.AssignStmt) bool {
+	if len(s.Lhs) < 2 || len(s.Rhs) != len(s.Lhs) {
+		return false
+	}
+	targets := map[string]bool{}
+	for _, l := range s.Lhs {
+		targets[t.lhsName(l, false)] = true
+	}
+	for _, r := range s.Rhs {
+		hit := false
+		ast.Inspect(r, func(n ast.Node) bool {
+			if hit {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			ast.Inspect(sel.X, func(m ast.Node) bool {
+				if id, ok := m.(*ast.Ident); ok && targets[t.expr(id)] {
+					hit = true
+					return false
+				}
+				return !hit
+			})
+			return !hit
+		})
+		if hit {
 			return true
 		}
 	}

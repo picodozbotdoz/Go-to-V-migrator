@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
@@ -54,6 +55,7 @@ type pkgT struct {
 	warns []string
 
 	anon           map[string]string
+	anonTpl        []*ifaceTemplate // hoisted generic anon interfaces (ifacehelpers.go)
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
 	swBreak        string
@@ -109,10 +111,17 @@ type Result struct {
 	Warnings  []string
 }
 
+// transpileMu serializes whole-program transpilations: refMaps and
+// ifaceMethods are package-level, so two concurrent TranspileDir calls would
+// otherwise reset each other's state mid-translation and produce wrong V.
+var transpileMu sync.Mutex
+
 // TranspileDir loads the Go package in dir with its dependencies and returns
 // V sources. Translated and shimmed dependencies become V modules in
 // subdirectories named after their V module.
 func TranspileDir(dir string) (*Result, error) {
+	transpileMu.Lock()
+	defer transpileMu.Unlock()
 	prog, err := Load(dir)
 	if err != nil {
 		return nil, err
@@ -544,6 +553,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("%sstruct %s%s {", pub, name, tparams)
 		t.emitStructFields(u)
 		t.p("}")
+		if named, ok := obj.Type().(*types.Named); ok {
+			t.emitEmbedForwarders(named)
+		}
 	case *types.Interface:
 		t.p("%sinterface %s%s {", pub, name, tparams)
 		t.ind++
@@ -675,11 +687,19 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 
 func (t *pkgT) emitStructFields(st *types.Struct) {
 	var embeds []*types.Var
+	// embedded pointer fields become plain mutable reference fields (V
+	// embeds always hold values, which would break Go's shared-mutation
+	// semantics; emitEmbedForwarders generates the promoted methods)
 	var fields []*types.Var
+	var ptrEmbeds []*types.Var
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		if f.Embedded() {
-			embeds = append(embeds, f)
+			if _, ok := f.Type().(*types.Pointer); ok {
+				ptrEmbeds = append(ptrEmbeds, f)
+			} else {
+				embeds = append(embeds, f)
+			}
 		} else {
 			fields = append(fields, f)
 		}
@@ -688,10 +708,17 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 	for _, f := range embeds {
 		t.p("%s", t.vType(derefType(f.Type())))
 	}
-	if len(fields) > 0 {
+	if len(fields)+len(ptrEmbeds) > 0 {
 		t.ind--
 		t.p("pub mut:")
 		t.ind++
+	}
+	for _, f := range ptrEmbeds {
+		def := t.fieldDefault(f.Type())
+		if def != "" {
+			def = " = " + def
+		}
+		t.p("%s %s%s", t.objName(f), t.vType(f.Type()), def)
 	}
 	for _, f := range fields {
 		def := t.fieldDefault(f.Type())

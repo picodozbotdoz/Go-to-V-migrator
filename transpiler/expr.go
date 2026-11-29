@@ -164,6 +164,15 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if t.derefdIdent(x.X) {
 			return t.expr(x.X)
 		}
+		if pt, ok := t.typeOf(x.X).(*types.Pointer); ok {
+			if _, isSlice := pt.Elem().Underlying().(*types.Slice); isSlice {
+				if _, named := pt.Elem().(*types.Named); !named {
+					// unnamed []T: V treats a reference to the slice as the
+					// slice itself (len/append/index auto-deref)
+					return t.expr(x.X)
+				}
+			}
+		}
 		return "*" + t.expr(x.X)
 	case *ast.UnaryExpr:
 		return t.unary(x)
@@ -199,7 +208,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 			}
 		}
 		t.lvalue = lv
-		return t.expr(x.X) + "[" + idx + "]"
+		base := t.expr(x.X)
+		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref && !lv {
+			// Go (*p)[i]: V only indexes through a pointer inside unsafe
+			return "unsafe { " + base + "[" + idx + "] }"
+		}
+		return base + "[" + idx + "]"
 	case *ast.IndexListExpr:
 		return t.expr(x.X)
 	case *ast.SliceExpr:
@@ -216,6 +230,10 @@ func (t *pkgT) expr(e ast.Expr) string {
 				base = base + "[..]"
 				return base + "[" + lo + ".." + hi + "]"
 			}
+		}
+		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref {
+			// Go (*p)[lo:hi]: V needs unsafe to slice through a pointer
+			return "unsafe { " + base + "[" + lo + ".." + hi + "] }"
 		}
 		return base + "[" + lo + ".." + hi + "]"
 	case *ast.CompositeLit:
@@ -335,6 +353,13 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	}
 	sel := t.info.Selections[x]
 	if sel != nil && sel.Kind() == types.FieldVal {
+		// promoted fields become explicit embedding paths (embedded
+		// pointer fields are emitted as plain reference fields without
+		// promotion; see ifacehelpers.go); selections crossing shim or
+		// mapped packages stay single-level (their structs are flattened)
+		if segs := t.embeddedPath(sel); segs != nil {
+			return t.expr(x.X) + "." + strings.Join(segs, ".") + "." + t.objName(sel.Obj())
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
@@ -416,6 +441,9 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 	lt := t.typeOf(x.X)
 	rt := t.typeOf(x.Y)
 	if x.Op == token.EQL || x.Op == token.NEQ {
+		if s, ok := t.errCompare(x, lt, rt); ok {
+			return s
+		}
 		if s, ok := t.ifaceCompare(x, lt, rt); ok {
 			return s
 		}
@@ -692,6 +720,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				continue
 			}
 			if u, ok := inner.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if _, isLit := ast.Unparen(u.X).(*ast.CompositeLit); isLit {
+					// &T{...} escapes in Go; keep it as the heap reference
+					// itself (V accepts &T where a mut T is expected) —
+					// a plain local copy would live on the V stack.
+					tmp := t.tmp("marg")
+					t.pre = append(t.pre, "mut "+tmp+" := "+s)
+					out = append(out, "mut "+tmp)
+					continue
+				}
 				s = t.expr(u.X)
 				inner = ast.Unparen(u.X)
 			}
@@ -1148,6 +1185,9 @@ func (t *pkgT) elemValue(e ast.Expr, et types.Type) string {
 // typedFirst makes V infer the element type from the first element.
 func (t *pkgT) typedFirst(v string, e ast.Expr, et types.Type) string {
 	if types.IsInterface(et) {
+		if strings.HasPrefix(v, t.vType(et)+"(") {
+			return v // already an explicit constructor of et: don't double-wrap
+		}
 		return t.vType(et) + "(" + v + ")"
 	}
 	if tv := t.info.Types[e]; tv.Type != nil && !isUntyped(tv.Type) && types.Identical(tv.Type, et) {
@@ -1163,6 +1203,9 @@ func (t *pkgT) typedFirst(v string, e ast.Expr, et types.Type) string {
 
 func (t *pkgT) typedFirstStr(v string, et types.Type) string {
 	if types.IsInterface(et) {
+		if strings.HasPrefix(v, t.vType(et)+"(") {
+			return v // already an explicit constructor of et: don't double-wrap
+		}
 		return t.vType(et) + "(" + v + ")"
 	}
 	vt := t.vType(et)

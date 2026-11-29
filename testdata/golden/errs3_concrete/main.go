@@ -76,4 +76,23 @@ func main() {
 	sentinel := errors.New("sentinel")
 	var ref error = sentinel
 	fmt.Println("sentinel:", ref == sentinel, ref != nil)
+	// mixed interface-vs-concrete comparisons, both directions
+	// (restore e: the earlier block cleared it to nil)
+	e = CodeErr{3, "low"}
+	fmt.Println("mixed eq:", e == CodeErr{3, "low"}, e == CodeErr{4, "low"})
+	fmt.Println("mixed neq:", e != CodeErr{3, "low"}, e != CodeErr{9, "low"})
+	fmt.Println("mixed rev:", CodeErr{3, "low"} == e, CodeErr{9, "x"} != e)
+	fmt.Println("mixed stat:", s == Stat(2), Stat(2) == s, s == Stat(3))
+	// pointer payloads compare by identity in Go; V compares pointees, so
+	// only same-pointer identity is portable here
+	p2 := p
+	fmt.Println("mixed ptr:", p == p2)
+	fmt.Println("mixed fresh:", makeErr(6) == CodeErr{6, "made"}, take(CodeErr{7, "given"}) == "code 7: given")
+	// error-typed struct fields compared against concrete values
+	fmt.Println("field cmp:", b.e == Stat(8), b.e == Stat(9), b.e != CodeErr{1, "x"})
+	h2 := box{CodeErr{3, "low"}}
+	fmt.Println("field struct:", h2.e == e, h2.e == CodeErr{3, "low"})
+	// concrete error var on the left
+	var ce CodeErr = CodeErr{3, "low"}
+	fmt.Println("concrete var:", e == ce, ce == CodeErr{3, "low"})
 }

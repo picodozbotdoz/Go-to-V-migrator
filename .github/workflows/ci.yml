@@ -24,15 +24,11 @@ jobs:
         run: '"$V" version'
       - name: Build go2v
         run: go build -o go2v ./cmd/go2v
-      - run: go vet ./...
-      # -v + SKIP gate: golden tests must RUN here, never silently skip
-      # (golden_test.go skips when $V is missing, which plain `go test` hides).
-      - name: Test (unit + golden)
-        run: |
-          set -o pipefail
-          go test -v ./... | tee /tmp/gotest.log
-          if grep -q -- '--- SKIP' /tmp/gotest.log; then
-            echo '::error::A test was skipped in CI (golden tests must run):'
-            grep -- '--- SKIP' /tmp/gotest.log
-            exit 1
-          fi
+      # scripts/gate.sh = go vet + two forced `go test -count=1` runs with
+      # failure attribution (which golden, which stage), flaky-vs-deterministic
+      # classification and fail-on-skip (golden tests must RUN, never silently
+      # skip). Plain mode here because CI time matters; for flake triage run
+      # `scripts/gate.sh --race` locally, which adds a third -race run and
+      # catches transpiler data races the plain runs only hint at.
+      - name: Integration gate (unit + golden)
+        run: scripts/gate.sh

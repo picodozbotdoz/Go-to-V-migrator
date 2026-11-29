@@ -33,8 +33,8 @@ func TestGolden(t *testing.T) {
 	// test` processes is not safe: concurrent runs from different checkouts
 	// compile different generated sources under the same V module names and
 	// the cache hands one build another run's stale entries. t.Cleanup (not
-	// defer) so the cache outlives the parallel subtests, which resume only
-	// after this function returns.
+	// defer) so the cache outlives the subtests even if they go parallel
+	// again once TranspileDir stops mutating global state.
 	vcache, err := os.MkdirTemp("", "go2v-golden-vcache-")
 	if err != nil {
 		t.Fatalf("vcache: %v", err)
