@@ -97,6 +97,13 @@ var stdFuncs = map[string]string{
 	"os.Getenv":                      "os.getenv($0)",
 	"os.ReadFile":                    "os.read_bytes($0)",
 	"os.WriteFile":                   "os.write_file($0, $1.bytestr())",
+	"os.MkdirAll":                    "os.mkdir_all($0)",
+	"os.Mkdir":                       "os.mkdir($0)",
+	"os.Remove":                      "os.rm($0)",
+	"os.TempDir":                     "os.temp_dir()",
+	"os.ReadDir":                     "go2v_read_dir_os($0)",
+	"path.Base":                      "go2v_path_base($0)",
+	"strings.NewReplacer":            "go2v.new_replacer($*)",
 	"errors.New":                     "error($0)",
 	"sort.Ints":                      "$0.sort()",
 	"sort.Strings":                   "$0.sort()",
@@ -124,6 +131,10 @@ var stdHelpers = map[string]string{
 	"go2v_is_letter":     "fn go2v_is_letter(r rune) bool {\n\ts := r.str()\n\treturn s.to_upper() != s.to_lower() || (r >= `a` && r <= `z`) || (r >= `A` && r <= `Z`)\n}\n",
 	"go2v_to_upper_rune": "fn go2v_to_upper_rune(r rune) rune {\n\treturn r.str().to_upper().runes()[0]\n}\n",
 	"go2v_to_lower_rune": "fn go2v_to_lower_rune(r rune) rune {\n\treturn r.str().to_lower().runes()[0]\n}\n",
+	// go2v_read_dir_os is os.ReadDir reduced to entry names, sorted like Go.
+	"go2v_read_dir_os": "fn go2v_read_dir_os(dir string) ![]string {\n\tmut names := os.ls(dir)!\n\tnames.sort()\n\treturn names\n}\n",
+	// go2v_path_base is path.Base on slash paths.
+	"go2v_path_base": "fn go2v_path_base(p string) string {\n\tif p == '' {\n\t\treturn '.'\n\t}\n\tmut s := p\n\tfor s.len > 0 && s[s.len - 1] == `/` {\n\t\ts = s[..s.len - 1]\n\t}\n\tif s == '' {\n\t\treturn '/'\n\t}\n\tif x := s.last_index('/') {\n\t\treturn s[x + 1..]\n\t}\n\treturn s\n}\n",
 }
 
 // stdCall translates calls into stdlib packages.
@@ -229,6 +240,23 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "go2v_cut(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 	case "strconv.Quote":
 		t.ensureQuoteHelper()
+	case "io/fs.ReadDir", "io/fs.ReadFile", "io/fs.Stat":
+		// The only fs.FS translated programs hold is embed.FS (mapped to
+		// go2v.GoEmbedFS); the helpers take it directly, so the fs.FS
+		// interface conversion of the first argument is dropped.
+		if len(c.Args) != 2 {
+			t.warn(c, "fs.%s: expected (fsys, name) arguments", name)
+			return "", false
+		}
+		t.imports["go2v"] = true
+		h := "embed_stat"
+		switch key {
+		case "io/fs.ReadDir":
+			h = "embed_read_dir"
+		case "io/fs.ReadFile":
+			h = "embed_read_file"
+		}
+		return "go2v." + h + "(" + t.expr(c.Args[0]) + ", " + t.valueExpr(c.Args[1], types.Typ[types.String], false) + ")", true
 	case "strconv.FormatFloat":
 		t.ensureFloatHelper()
 		if b, ok := t.info.Types[c.Args[1]].Value, true; ok && b != nil {
@@ -252,8 +280,23 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "", false
 	}
 	sig, _ := t.info.Types[c.Fun].Type.(*types.Signature)
+	// Only render arguments the template references: unused Go parameters
+	// (e.g. os.FileMode perms, an alias of fs.FileMode) would otherwise
+	// render a type from the unmapped fs package.
+	maxRef := len(c.Args) - 1
+	if !strings.Contains(tmpl, "$*") {
+		for i := len(c.Args) - 1; i >= 0; i-- {
+			if strings.Contains(tmpl, fmt.Sprintf("$%d", i)) {
+				maxRef = i
+				break
+			}
+		}
+	}
 	var args []string
 	for i, a := range c.Args {
+		if i > maxRef {
+			break
+		}
 		var pt types.Type
 		if sig != nil {
 			n := sig.Params().Len()
@@ -341,6 +384,10 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Truncate":       "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":          "$v[0..$v.len]",
 	"bytes.Buffer.Reset":          "$r.clear()",
+	// os.ReadDir/fs.ReadDir are mapped to name slices; DirEntry methods
+	// therefore render on plain strings.
+	"io/fs.DirEntry.Name":      "$v",
+	"strings.Replacer.Replace": "$r.replace($0)",
 }
 
 func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
@@ -385,6 +432,7 @@ var stdResultFuncs = map[string]bool{
 	"strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
+	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true,
 }
 
 // stdZero gives zero values for stdlib types.
