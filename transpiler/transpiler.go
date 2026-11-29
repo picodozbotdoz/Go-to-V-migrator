@@ -56,6 +56,8 @@ type pkgT struct {
 	raw            ast.Expr
 	boxed          map[types.Object]bool
 	paramSet       map[types.Object]bool
+	assigned       map[types.Object]bool
+	heapTypes      map[types.Object]bool
 	boxDeclared    map[types.Object]bool
 	pre            []string
 }
@@ -344,6 +346,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	}
 	switch u := obj.Type().Underlying().(type) {
 	case *types.Struct:
+		if t.heapTypes[obj] {
+			t.p("@[heap]")
+		}
 		t.p("%sstruct %s%s {", pub, name, tparams)
 		t.emitStructFields(u)
 		t.p("}")

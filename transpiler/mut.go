@@ -75,10 +75,12 @@ func (t *pkgT) analyzeMut() {
 	}
 	defer t.analyzeBoxes()
 	changed := true
+	t.assigned = map[types.Object]bool{}
 	markAssigned := func(obj types.Object) {
 		if obj == nil {
 			return
 		}
+		t.assigned[obj] = true
 		if _, ok := params[obj]; ok {
 			if !t.copyParm[obj] {
 				t.copyParm[obj] = true
@@ -151,6 +153,7 @@ func (t *pkgT) analyzeMut() {
 		}
 		t.mut[obj] = true
 	}
+	rangeMut := map[*ast.RangeStmt]bool{}
 	for changed {
 		changed = false
 		for _, b := range bodies {
@@ -176,6 +179,15 @@ func (t *pkgT) analyzeMut() {
 						markContent(s.X)
 					}
 				case *ast.RangeStmt:
+					if id, ok := s.Value.(*ast.Ident); ok && s.Tok == token.DEFINE {
+						if obj := t.info.Defs[id]; obj != nil && t.mut[obj] && !t.assigned[obj] && !rangeMut[s] {
+							if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
+								rangeMut[s] = true
+								changed = true
+								markContent(s.X)
+							}
+						}
+					}
 					if s.Tok == token.ASSIGN {
 						for _, e := range []ast.Expr{s.Key, s.Value} {
 							if id, ok := e.(*ast.Ident); ok {
@@ -208,6 +220,25 @@ func (t *pkgT) analyzeMut() {
 // analyzeBoxes finds locals shared with closures that are mutated; Go
 // closures capture by reference, V by value, so these live in a heap box.
 func (t *pkgT) analyzeBoxes() {
+	// method values bound to a receiver require the type to live on the heap in V
+	t.heapTypes = map[types.Object]bool{}
+	called := map[ast.Expr]bool{}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				called[ast.Unparen(c.Fun)] = true
+			}
+			return true
+		})
+	}
+	for sel, s := range t.info.Selections {
+		if s.Kind() != types.MethodVal || called[sel] {
+			continue
+		}
+		if named, ok := derefType(s.Recv()).(*types.Named); ok {
+			t.heapTypes[named.Obj()] = true
+		}
+	}
 	t.boxed = map[types.Object]bool{}
 	t.boxDeclared = map[types.Object]bool{}
 	loopVars := map[types.Object]bool{}

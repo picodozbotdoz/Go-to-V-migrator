@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/constant"
+	"go/token"
 	"go/types"
 	"strings"
 )
@@ -135,6 +136,18 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		case "os.Stderr":
 			return "eprint(" + s + ")", true
 		}
+		if wt := t.typeOf(c.Args[0]); wt != nil {
+			if named, ok := derefType(wt).(*types.Named); ok && named.Obj().Pkg() != nil {
+				switch named.Obj().Pkg().Path() + "." + named.Obj().Name() {
+				case "strings.Builder", "bytes.Buffer":
+					target := c.Args[0]
+					if u, ok := ast.Unparen(target).(*ast.UnaryExpr); ok && u.Op == token.AND {
+						target = u.X
+					}
+					return t.expr(target) + ".write_string(" + s + ")", true
+				}
+			}
+		}
 		t.warn(c, "fmt.%s to arbitrary writer not supported yet", name)
 		return "print(" + s + ")", true
 	case "strings.Replace":
@@ -152,9 +165,7 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	for i in 1 .. s.len {
 		mut j := i
 		for j > 0 && less(j, j - 1) {
-			tmp := s[j]
-			s[j] = s[j - 1]
-			s[j - 1] = tmp
+			s[j], s[j - 1] = s[j - 1], s[j]
 			j--
 		}
 	}

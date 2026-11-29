@@ -822,6 +822,11 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			return tmp, t.expr(e) + " = " + tmp
 		}
 		n := t.objName(obj)
+		if t.mut[obj] && !t.assigned[obj] && !t.boxed[obj] {
+			if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
+				return "mut " + n, "" // mutate the pointee through a mutable reference
+			}
+		}
 		if t.mut[obj] {
 			tmp := n + "_"
 			return tmp, "mut " + n + " := " + tmp
