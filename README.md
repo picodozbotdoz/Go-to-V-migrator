@@ -98,8 +98,24 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   forms of a comparable struct compare field-wise: a `*T` holder compares its pointee instead
   of by address. Other dynamic values (pointer-only implementers, structs with slice/map/func
   or interface fields) compare by identity.
-- `fmt` verbs on `any` values whose dynamic type is only known at run time are limited.
-- Goroutines/channels/select have a first-pass mapping (`spawn`, `chan`) but are untested (milestone 3).
+- V aliases share a type index with their underlying type, so a named basic/slice/map
+  type is indistinguishable from its underlying type inside an interface: `%T` of a
+  `NamedInt` prints `int`, and `%v`/`%T` switch arms that would rely on telling them
+  apart are omitted.
+- Fixed arrays cannot be unboxed from an `any` (V generics limitation): such `%v`/`%T`
+  verbs degrade to `?`.
+- `%T` of a V builtin error value inside an `any` prints `?`; Go's
+  `*errors.errorString` dynamic type is not reproducible in V.
+- Interface `==` against a pointer-to-concrete-error compares the pointees; Go compares
+  the pointer identity. (Pure `error == error` and mixed error/concrete comparisons
+  otherwise match Go.)
+- Go `uint` and `uint64` both map to V `u64`, so the two types are not distinguishable
+  at run time inside interfaces (same `%T`/`type_idx`).
+- `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
+  for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
+- Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
+  golden-tested single-goroutine (`chan_*`); real concurrency remains untested
+  (milestone 3).
 
 ## Roadmap
 
