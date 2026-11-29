@@ -3,3 +3,5 @@
 /out/
 # script scratch state (gate.sh logs, golden.sh build/cache)
 scripts/.tmp/
+# self-host scorecard scratch (go2v transpiling itself)
+/.tmp/

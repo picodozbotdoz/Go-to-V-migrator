@@ -1,0 +1,46 @@
+name: nightly-race
+# Daily flake/race triage, separate from PR CI (plain ci.yml keeps the fast loop).
+#
+# Runs scripts/gate.sh --race: go vet + two forced test runs + a third run
+# under -race, with failure attribution. Expected duration ~15-20 min on
+# ubuntu-latest (locally the race run alone is ~3-4 min; CI runners are
+# slower and the suite grows with every golden). timeout-minutes 40 is a
+# runaway guard, not the expected duration.
+#
+# Scheduled runs execute on the default branch; workflow_dispatch lets us
+# trigger it manually on any ref when triaging a suspected race.
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily 03:17 UTC, off the top of the hour
+  workflow_dispatch: {}
+env:
+  V_VERSION: "0.5.2"
+jobs:
+  gate-race:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Install V (${{ env.V_VERSION }})
+        run: |
+          curl -sSL -f -o /tmp/v.zip "https://github.com/vlang/v/releases/download/${V_VERSION}/v_linux.zip"
+          unzip -q /tmp/v.zip -d $HOME
+          echo "V=$HOME/v/v" >> $GITHUB_ENV
+      - name: V works
+        run: '"$V" version'
+      - name: Build go2v
+        run: go build -o go2v ./cmd/go2v
+      - name: Gate (vet + 2 forced runs + race run)
+        run: scripts/gate.sh --race
+      # The gate log holds the DATA RACE reports and per-golden attribution;
+      # keep it inspectable even when the job fails.
+      - name: Collect gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-race-logs
+          path: scripts/.tmp/
+          if-no-files-found: ignore
