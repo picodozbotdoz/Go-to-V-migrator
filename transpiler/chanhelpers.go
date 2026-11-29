@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"go/ast"
+	"go/types"
 )
 
 // sendValue renders the value of a channel send (`ch <- v`). V's parser reads
@@ -39,4 +40,32 @@ func (t *pkgT) selectSendValue(e ast.Expr) (prologue string, value string) {
 	}
 	tmp := t.tmp("sv")
 	return tmp + " := " + s, tmp
+}
+
+// emitGo lowers a Go `go f(args)` statement. V's `spawn` rejects calls with
+// mutable non-reference arguments, so calls other than closure literals are
+// routed through a capturing closure: the closure has no spawn-time arguments,
+// and its captures give the spawned thread the argument values evaluated at
+// the go statement, as Go does.
+func (t *pkgT) emitGo(s *ast.GoStmt) {
+	call := s.Call
+	if _, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit {
+		t.p("spawn %s", t.expr(call))
+		return
+	}
+	caps := t.capturesOf(call)
+	t.p("spawn fn %s() {", capList(caps))
+	t.ind++
+	if t.isResultCall(call) {
+		sig := t.info.Types[ast.Unparen(call.Fun)].Type.Underlying().(*types.Signature)
+		if z := t.resultZeros(sig); z != "" {
+			t.p("_ := %s or { %s }", t.rawExpr(call), z)
+		} else {
+			t.p("%s or {}", t.rawExpr(call))
+		}
+	} else {
+		t.p("%s", t.expr(call))
+	}
+	t.ind--
+	t.p("}()")
 }

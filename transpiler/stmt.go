@@ -97,7 +97,7 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.DeferStmt:
 		t.emitDefer(s)
 	case *ast.GoStmt:
-		t.p("spawn %s", t.expr(s.Call))
+		t.emitGo(s)
 	case *ast.SendStmt:
 		t.p("%s <- %s", t.expr(s.Chan), t.sendValue(s.Value))
 	case *ast.EmptyStmt:
