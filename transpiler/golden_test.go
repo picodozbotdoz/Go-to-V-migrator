@@ -20,6 +20,11 @@ func vBinary(t *testing.T) string {
 	return ""
 }
 
+// goldenSem caps concurrent V builds: several programs translate to full
+// module trees (go_types-scale), which exceeds available memory when every
+// test builds at once.
+var goldenSem = make(chan struct{}, 1)
+
 // TestGolden transpiles each program in testdata/golden and checks that the
 // V build prints exactly what the Go program prints.
 func TestGolden(t *testing.T) {
@@ -31,7 +36,8 @@ func TestGolden(t *testing.T) {
 		}
 		dir := dir
 		t.Run(filepath.Base(dir), func(t *testing.T) {
-			t.Parallel()
+			// Serial on purpose: TranspileDir mutates package-level state
+			// (refMaps, ifaceMethods, initCounter), so concurrent calls race.
 			want, err := exec.Command("go", "run", "./"+dir).CombinedOutput()
 			if err != nil {
 				t.Fatalf("go run: %v\n%s", err, want)
@@ -44,10 +50,16 @@ func TestGolden(t *testing.T) {
 			if err := res.WriteDir(out); err != nil {
 				t.Fatal(err)
 			}
+			goldenSem <- struct{}{}
+			defer func() { <-goldenSem }()
 			// V resolves module imports relative to the working directory.
 			cmd := exec.Command(v, "-enable-globals", "-w", "run", ".")
 			cmd.Dir = out
-			cmd.Env = append(os.Environ(), "VCACHE="+filepath.Join(os.TempDir(), "go2v-vcache"))
+			// Cache per worktree and per program: sibling checkouts running
+			// the same tests must not share (and corrupt) one cache.
+			wd, _ := os.Getwd()
+			tree := filepath.Base(filepath.Dir(wd))
+			cmd.Env = append(os.Environ(), "VCACHE="+filepath.Join(os.TempDir(), "go2v-vcache", tree, filepath.Base(dir)))
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
