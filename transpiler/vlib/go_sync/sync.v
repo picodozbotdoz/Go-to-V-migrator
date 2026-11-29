@@ -145,3 +145,156 @@ pub fn (mut p Pool) put(x go2v.Any) {
 	}
 	p.items << x
 }
+
+// once_value is sync.OnceValue: it returns a function that computes f's
+// value the first time it is called and returns the cached value after
+// that. State lives in a heap box and a Once behind pointer captures, so
+// concurrent first callers block until f completes and then all see the
+// same value. Two V 0.5.2 quirks shape this code: closures inside a
+// generic function must re-declare the generic parameters
+// (`fn [caps][A]()`), and nesting a second generic closure inside
+// Once.do mis-specializes the C output when the outer function is
+// instantiated with more than one type argument - so the once logic is
+// inlined here instead of delegating to Once.do.
+struct ValueBox[A] {
+mut:
+	v A
+}
+
+pub fn once_value[A](f fn () A) fn () A {
+	mut o := &Once{}
+	mut box := &ValueBox[A]{}
+	return fn [mut o, mut box, f][A]() A {
+		o.m.lock()
+		if !o.done {
+			o.done = true
+			box.v = f()
+		}
+		o.m.unlock()
+		return box.v
+	}
+}
+
+// Map mirrors sync.Map. Value keys (string/int/i64/bool/f64) are tagged by
+// dynamic type so equal values share one entry; any other key type falls
+// back to pointer identity. Every method is mutex-guarded; Range snapshots
+// the entries and invokes f outside the lock so callbacks may call back
+// into the map, and its iteration order is unspecified, as in Go.
+pub struct Map_ {
+mut:
+	mu   sync.Mutex
+	m    map[string]go2v.Any
+	keys map[string]go2v.Any
+}
+
+fn map_key(k go2v.Any) string {
+	if k is string {
+		return 's' + k
+	}
+	if k is int {
+		return 'i' + k.str()
+	}
+	if k is i64 {
+		return 'I' + k.str()
+	}
+	if k is bool {
+		return 'b' + k.str()
+	}
+	if k is f64 {
+		return 'f' + k.str()
+	}
+	return 'p' + u64(go2v.ikey(k)).str()
+}
+
+fn (mut m Map_) ensure() {
+	if isnil(m.m) {
+		m.m = map[string]go2v.Any{}
+	}
+	if isnil(m.keys) {
+		m.keys = map[string]go2v.Any{}
+	}
+}
+
+pub fn (mut m Map_) load(k go2v.Any) (go2v.Any, bool) {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	if v := m.m[map_key(k)] {
+		return v, true
+	}
+	return go2v.Any(go2v.Nil{}), false
+}
+
+pub fn (mut m Map_) store(k go2v.Any, v go2v.Any) {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	m.m[sk] = v
+	m.keys[sk] = k
+}
+
+pub fn (mut m Map_) delete(k go2v.Any) {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	m.m.delete(sk)
+	m.keys.delete(sk)
+}
+
+pub fn (mut m Map_) load_or_store(k go2v.Any, v go2v.Any) (go2v.Any, bool) {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	if existing := m.m[sk] {
+		return existing, true
+	}
+	m.m[sk] = v
+	m.keys[sk] = k
+	return v, false
+}
+
+pub fn (mut m Map_) load_and_delete(k go2v.Any) (go2v.Any, bool) {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	if existing := m.m[sk] {
+		m.m.delete(sk)
+		m.keys.delete(sk)
+		return existing, true
+	}
+	return go2v.Any(go2v.Nil{}), false
+}
+
+pub fn (mut m Map_) range(f fn (go2v.Any, go2v.Any) bool) {
+	m.mu.lock()
+	m.ensure()
+	mut sks := []string{}
+	mut vals := []go2v.Any{}
+	mut ks := []go2v.Any{}
+	for sk, v in m.m {
+		sks << sk
+		vals << v
+		ks << (m.keys[sk] or { go2v.Any(go2v.Nil{}) })
+	}
+	m.mu.unlock()
+	for i, sk in sks {
+		_ = sk
+		if !f(ks[i], vals[i]) {
+			break
+		}
+	}
+}
