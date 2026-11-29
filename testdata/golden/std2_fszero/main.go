@@ -1,7 +1,7 @@
-// Zero values of the io/fs types as mapped onto embed.FS helpers: DirEntry
-// is a name string, embed.FS is go2v.GoEmbedFS, and fs.ReadDir reports its
-// error with a nil result. The fs variable holds no embedded data (no
-// //go:embed directive), so both Go and V see the same empty filesystem.
+// Zero values of the io/fs types as mapped onto the go:embed helpers:
+// DirEntry is a name string, and fs.ReadDir reports its error with a nil
+// result. The FS holds one embedded file so ReadDir on the root succeeds
+// deterministically on both sides.
 //
 // fs.Stat is intentionally absent: its folded or-block materializes the
 // zero of the mapped FileInfo interface, and a `var fi fs.FileInfo` /
@@ -15,20 +15,23 @@ import (
 	"io/fs"
 )
 
-func main() {
-	fsys := embed.FS{}
+//go:embed data.txt
+var fsys embed.FS
 
+func main() {
 	// ReadDir error path with the entry slice declared outside a fold.
 	var ents []fs.DirEntry
 	var rerr error
 	ents, rerr = fs.ReadDir(fsys, "missing")
 	fmt.Println(rerr != nil, len(ents), ents == nil)
 
-	// the embed.FS var passed through a second ReadDir call; an empty
-	// embed.FS has no entries anywhere, so this errors on both sides too
-	// (V's helper does not yet synthesize the always-present root ".")
+	// the embed.FS var passed through a second ReadDir call: the root
+	// contains exactly the one embedded file, sorted
 	var names []fs.DirEntry
 	var nerr error
-	names, nerr = fs.ReadDir(fsys, "missing/deeper")
+	names, nerr = fs.ReadDir(fsys, ".")
 	fmt.Println(nerr != nil, len(names))
+	for _, n := range names {
+		fmt.Println(n.Name())
+	}
 }
