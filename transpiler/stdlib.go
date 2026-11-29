@@ -164,6 +164,21 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	case "fmt.Sprintln":
 		return t.sprint(c.Args, true) + " + '\\n'", true
 	case "fmt.Errorf":
+		// %w builds a traversal-capable wrapper (errs8_wrapchain); dynamic
+		// formats and %-verb-less formats keep the plain error(...) shape
+		if wa := t.errorfWrapArgs(c); len(wa) > 0 {
+			msg := t.sprintf(c, c.Args[0], c.Args[1:])
+			if len(wa) == 1 {
+				t.addHelper("go2v_wrap_err1", go2vWrapErr1Helper)
+				return "go2v_wrap_err1(" + msg + ", " + t.valueExpr(c.Args[1+wa[0]], errNamedType, false) + ")", true
+			}
+			t.addHelper("go2v_wrap_err", go2vWrapErrHelper)
+			var parts []string
+			for _, ai := range wa {
+				parts = append(parts, t.valueExpr(c.Args[1+ai], errNamedType, false))
+			}
+			return "go2v_wrap_err(" + msg + ", [" + strings.Join(parts, ", ") + "])", true
+		}
 		return "error(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
 	case "fmt.Fprintf", "fmt.Fprintln", "fmt.Fprint":
 		w := types.ExprString(c.Args[0])
@@ -598,12 +613,13 @@ fn go2v_unquote(s string) !string {
 // errStdFuncs is never rendered; it only answers hasTemplate so that
 // errors.Join call sites are treated as plain calls.
 var errStdFuncs = map[string]string{
-	"errors.Join": "go_errors.join($*)",
+	"errors.Join":   "go_errors.join($*)",
+	"errors.Unwrap": "go_errors.unwrap($0)",
 }
 
 // errStdCall renders errors.* call sites against the go_errors shim.
 func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
-	if key != "errors.New" && key != "errors.Is" && key != "errors.As" && key != "errors.Join" {
+	if key != "errors.New" && key != "errors.Is" && key != "errors.As" && key != "errors.Join" && key != "errors.Unwrap" {
 		return "", false
 	}
 	t.imports["go_errors"] = true
@@ -643,6 +659,11 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 			args = append(args, s)
 		}
 		return "go_errors.join(" + strings.Join(args, ", ") + ")", true
+	case "errors.Unwrap":
+		if len(c.Args) != 1 {
+			return "", false
+		}
+		return "go_errors.unwrap(" + errArg(0) + ")", true
 	case "errors.As":
 		if len(c.Args) != 2 {
 			return "", false
@@ -698,3 +719,83 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 	}
 	return "", false
 }
+
+// errNamedType is Go's named `error` type; valueExpr conversions must
+// target it (not the underlying interface) so operands render as
+// IError(...) rather than V anonymous-interface wrappers.
+var errNamedType = types.Universe.Lookup("error").Type()
+
+// errorfWrapArgs lists the argument indexes of fmt.Errorf's %w verbs (0
+// for errors.New-style messages, indexes into c.Args[1:] here), or nil
+// when the format is dynamic or carries no %w - shapes that keep the
+// plain error(...) rendering.
+func (t *pkgT) errorfWrapArgs(c *ast.CallExpr) []int {
+	tv := t.info.Types[c.Args[0]]
+	if tv.Value == nil || tv.Value.Kind() != constant.String {
+		return nil
+	}
+	pieces, ok := parseFormat(constant.StringVal(tv.Value))
+	if !ok {
+		return nil
+	}
+	var idx []int
+	for _, p := range pieces {
+		if p.verb == 'w' && p.arg < len(c.Args)-1 {
+			idx = append(idx, p.arg)
+		}
+	}
+	return idx
+}
+
+const go2vWrapErrHelper = `struct Go2vWrapErr {
+	msg_  string
+	parts []IError
+}
+
+fn (w &Go2vWrapErr) msg() string {
+	return w.msg_
+}
+
+fn (w &Go2vWrapErr) code() int {
+	return 0
+}
+
+// unwrap feeds the go_errors shim's Go2vUnwrapper so errors.Is/As walk
+// Errorf chains exactly like Go's Unwrap() []error form (multi-%w).
+fn (w &Go2vWrapErr) unwrap() []IError {
+	return w.parts
+}
+
+fn go2v_wrap_err(msg string, parts []IError) IError {
+	return &Go2vWrapErr{msg_: msg, parts: parts}
+}
+`
+
+const go2vWrapErr1Helper = `struct Go2vWrapErr1 {
+	msg_  string
+	part_ IError
+}
+
+fn (w &Go2vWrapErr1) msg() string {
+	return w.msg_
+}
+
+fn (w &Go2vWrapErr1) code() int {
+	return 0
+}
+
+// unwrap feeds Go2vUnwrapper (errors.Is/As traversal).
+fn (w &Go2vWrapErr1) unwrap() []IError {
+	return [w.part_]
+}
+
+// unwrap1 feeds Go2vUnwrap1 (errors.Unwrap single form; Go's single-%w
+// wrapError implements Unwrap() error, multi-%w only the slice form).
+fn (w &Go2vWrapErr1) unwrap1() IError {
+	return w.part_
+}
+
+fn go2v_wrap_err1(msg string, part IError) IError {
+	return &Go2vWrapErr1{msg_: msg, part_: part}
+}
+`
