@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"sort"
 	"strings"
@@ -100,6 +101,7 @@ func (p *Program) markRefMaps() {
 		if pk.Mode != modeTranslate {
 			continue
 		}
+		p.markLazyMaps(pk)
 		for _, tv := range pk.Info.Types {
 			walk(tv.Type)
 		}
@@ -656,4 +658,47 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 	b.WriteString("\treturn go2v.mkey(k)\n")
 	t.helpers[name] = "fn " + name + "(k " + t.vType(tt) + ") string {\n" + b.String() + "}\n"
 	return name
+}
+
+// markLazyMaps makes PMaps of map types allocated lazily through a local
+// alias: `m := x.f; if m == nil { m = make(...); x.f = m }; m[k] = v`.
+// V maps are values, so the field would keep a stale copy of the local.
+func (p *Program) markLazyMaps(pk *Package) {
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			is, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			cond, ok := is.Cond.(*ast.BinaryExpr)
+			if !ok || cond.Op != token.EQL {
+				return true
+			}
+			x, ok := cond.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			obj, _ := pk.Info.Uses[x].(*types.Var)
+			if obj == nil || obj.Parent() == pk.Types.Scope() {
+				return true
+			}
+			m, ok := obj.Type().Underlying().(*types.Map)
+			if !ok {
+				return true
+			}
+			for _, st := range is.Body.List {
+				as, ok := st.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 {
+					continue
+				}
+				if _, sel := as.Lhs[0].(*ast.SelectorExpr); !sel {
+					continue
+				}
+				if r, ok := as.Rhs[0].(*ast.Ident); ok && pk.Info.Uses[r] == obj {
+					p.refMaps[types.TypeString(m, nil)] = true
+				}
+			}
+			return true
+		})
+	}
 }

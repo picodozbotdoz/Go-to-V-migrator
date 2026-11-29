@@ -279,7 +279,7 @@ fn format_int_base(i i64, base int) string {
 	}
 	digits := '0123456789abcdefghijklmnopqrstuvwxyz'
 	mut neg := i < 0
-	mut u := if neg { u64(-i) } else { u64(i) }
+	mut u := if neg { u64(0) - u64(i) } else { u64(i) }
 	mut b := []u8{}
 	for u > 0 {
 		b << digits[int(u % u64(base))]
@@ -1780,4 +1780,107 @@ pub fn empty[T]() []T {
 		arr.data = malloc(1)
 	}
 	return a
+}
+
+// format_int mirrors strconv.FormatInt (V's format_int mishandles min i64).
+pub fn format_int(i i64, base int) string {
+	return format_int_base(i, base)
+}
+
+fn go2v_num_err(f string, s string, msg string) IError {
+	return error('strconv.' + f + ': parsing ' + go2v_quote_str(s) + ': ' + msg)
+}
+
+fn go2v_quote_str(s string) string {
+	return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
+fn go2v_parse_u(f string, s0 string, base_ int, bits int) !u64 {
+	mut s := s0
+	mut base := base_
+	if s.len == 0 {
+		return go2v_num_err(f, s0, 'invalid syntax')
+	}
+	base0 := base == 0
+	if base == 0 {
+		base = 10
+		if s[0] == `0` {
+			if s.len >= 3 && (s[1] | 0x20) == `b` {
+				base = 2
+				s = s[2..]
+			} else if s.len >= 3 && (s[1] | 0x20) == `o` {
+				base = 8
+				s = s[2..]
+			} else if s.len >= 3 && (s[1] | 0x20) == `x` {
+				base = 16
+				s = s[2..]
+			} else {
+				base = 8
+				s = s[1..]
+			}
+		}
+	}
+	if base < 2 || base > 36 {
+		return error('strconv.' + f + ': parsing ' + go2v_quote_str(s0) + ': invalid base ' + base.str())
+	}
+	bsz := if bits == 0 { 64 } else { bits }
+	max_val := if bsz >= 64 { u64(0xffffffffffffffff) } else { (u64(1) << u64(bsz)) - 1 }
+	mut n := u64(0)
+	mut overflow := false
+	for c in s {
+		if c == `_` && base0 {
+			continue
+		}
+		d := if c >= `0` && c <= `9` {
+			int(c - `0`)
+		} else if (c | 0x20) >= `a` && (c | 0x20) <= `z` {
+			int((c | 0x20) - `a`) + 10
+		} else {
+			99
+		}
+		if d >= base {
+			return go2v_num_err(f, s0, 'invalid syntax')
+		}
+		if overflow {
+			continue
+		}
+		if n > (max_val - u64(d)) / u64(base) {
+			overflow = true
+			continue
+		}
+		n = n * u64(base) + u64(d)
+	}
+	if overflow {
+		return go2v_num_err(f, s0, 'value out of range')
+	}
+	return n
+}
+
+// parse_uint mirrors strconv.ParseUint, including range errors.
+pub fn parse_uint(s string, base int, bits int) !u64 {
+	return go2v_parse_u('ParseUint', s, base, bits)
+}
+
+// parse_int mirrors strconv.ParseInt, including range errors.
+pub fn parse_int(s0 string, base int, bits int) !i64 {
+	if s0.len == 0 {
+		return go2v_num_err('ParseInt', s0, 'invalid syntax')
+	}
+	mut s := s0
+	neg := s[0] == `-`
+	if s[0] == `+` || s[0] == `-` {
+		s = s[1..]
+	}
+	un := go2v_parse_u('ParseInt', s, base, 64) or {
+		return error(err.msg().replace(go2v_quote_str(s), go2v_quote_str(s0)))
+	}
+	bsz := u64(if bits == 0 { 64 } else { bits })
+	cutoff := u64(1) << (bsz - 1)
+	if !neg && un >= cutoff {
+		return go2v_num_err('ParseInt', s0, 'value out of range')
+	}
+	if neg && un > cutoff {
+		return go2v_num_err('ParseInt', s0, 'value out of range')
+	}
+	return if neg { i64(u64(0) - un) } else { i64(un) }
 }
