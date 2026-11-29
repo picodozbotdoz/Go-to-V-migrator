@@ -76,6 +76,7 @@ type pkgT struct {
 	redoVLabel     string                // V loop name standing in for a backward goto label
 	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
 	slicedArrays   map[string]bool       // Go fixed arrays sliced in this package (lowered to V slices)
+	shimMutParm    map[types.Object]bool // params forced mut by a shim interface declaration
 }
 
 func (t *pkgT) markDerefd(o types.Object) {
@@ -1241,6 +1242,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
+	t.markShimIfaceMutParams(obj)
 	params, pcopies := t.paramList(sig, d.Type.Params)
 	copies = append(copies, pcopies...)
 	ret := t.resultString(sig)
@@ -1347,7 +1349,18 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.vType(ty.(*types.Slice).Elem())
 		}
+		forced := t.shimMutParm[v]
 		switch {
+		case forced && t.copyParm[v]:
+			// the interface wants a mut param; re-alias into a plain
+			// mutable local: `mut p := unsafe { p_ }` would type p as
+			// &[]u8 in V, breaking by-value uses
+			cp := t.copyName(name)
+			parts = append(parts, "mut "+cp+" "+typ)
+			copies = append(copies, fmt.Sprintf("mut %s := %s{}", name, typ))
+			copies = append(copies, fmt.Sprintf("%s = unsafe { %s }", name, cp))
+		case forced:
+			parts = append(parts, "mut "+name+" "+typ)
 		case t.copyParm[v]:
 			cp := t.copyName(name)
 			parts = append(parts, cp+" "+typ)
@@ -1367,6 +1380,89 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 	}
 	return strings.Join(parts, ", "), copies
+}
+
+// markShimIfaceMutParams forces a V-mut first parameter on methods that
+// implement a shim interface whose V signature declares it mut (recorded
+// as "pkg.Iface.Method" in stdMutCalls, e.g. io.Reader.Read). V matches
+// interfaces structurally, so the implementer's param mut-ness must equal
+// the interface's.
+// markShimIfaceMutParams forces a V-mut first parameter on methods that
+// implement a shim interface whose V signature declares it mut.
+func (t *pkgT) markShimIfaceMutParams(obj *types.Func) {
+	if t.shimIfaceMutParam(obj, 0) {
+		if t.shimMutParm == nil {
+			t.shimMutParm = map[types.Object]bool{}
+		}
+		t.shimMutParm[obj.Type().(*types.Signature).Params().At(0)] = true
+	}
+}
+
+// shimIfaceMutParam reports whether parameter idx of method m (which may be
+// a promoted method) must be V-mut because m implements a shim interface
+// whose V signature declares that param mut (stdMutCalls key
+// "pkg.Iface.Method" marks the first parameter). V matches interfaces
+// structurally, so the implementer's param mut-ness must equal the
+// interface's.
+func (t *pkgT) shimIfaceMutParam(m *types.Func, idx int) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil || sig.Recv() == nil || idx != 0 {
+		return false
+	}
+	// The receiver type as Go declares it already carries the right method
+	// set (*T includes value-receiver methods); also try the pointer for
+	// value-receiver implementers, which V always passes as references.
+	recvT := sig.Recv().Type()
+	ptrT := types.NewPointer(derefType(recvT))
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeShim || pk.Types == nil {
+			continue
+		}
+		for _, tname := range pk.Types.Scope().Names() {
+			tobj := pk.Types.Scope().Lookup(tname)
+			tn, ok := tobj.(*types.TypeName)
+			if !ok || !tn.Exported() {
+				continue
+			}
+			iface, ok := tn.Type().Underlying().(*types.Interface)
+			if !ok {
+				continue
+			}
+			if !(types.Implements(recvT, iface) || types.Implements(ptrT, iface)) {
+				continue
+			}
+			for i := 0; i < iface.NumMethods(); i++ {
+				im := iface.Method(i)
+				if im.Name() != m.Name() {
+					continue
+				}
+				key := pk.Path + "." + tn.Name() + "." + im.Name()
+				if stdMutCalls[key] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// skippedStdMethod reports whether m matches a skipFuncs entry
+// ("pkg.Func" or "pkg.Type.Method"), including promoted methods whose base
+// was skipped: their forwarders would call a function that was not emitted.
+func (t *pkgT) skippedStdMethod(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil {
+		return false
+	}
+	if sig.Recv() == nil {
+		return skipFuncs[m.Pkg().Path()+"."+m.Name()]
+	}
+	recv := derefType(sig.Recv().Type())
+	named, ok := recv.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	return skipFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()]
 }
 
 func (t *pkgT) aliasIfRef(v string, ty types.Type) string {

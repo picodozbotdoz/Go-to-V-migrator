@@ -395,6 +395,11 @@ func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 					return "f64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")"
 				}
 			}
+			// typed Go int constants: widen too (Go's int is 64-bit on the
+			// checked platform, V's is 32-bit — comparisons stay valid)
+			if i, ok := constant.Int64Val(v); ok && (i > 1<<31-1 || i < -1<<31) {
+				return "i64(" + s + ")"
+			}
 			return s
 		}
 		if vt == "rune" {

@@ -217,6 +217,15 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 				return call, true
 			}
 		}
+	case "slices.Grow":
+		// V has no capacity: grow extends the slice length. The follow-up
+		// X[len(X):][:n] and X[:len(X)+n] idiom slices render as views of
+		// the appended cells (see SliceExpr lowering).
+		if st, ok := t.typeOf(c.Args[0]).Underlying().(*types.Slice); ok {
+			elem := t.vType(st.Elem())
+			t.addHelper("grow_"+mangle(elem), fmt.Sprintf("fn go2v_grow_%s(mut s []%s, n int) []%s {\n\tif n > 0 {\n\t\ts << []%s{len: n}\n\t}\n\treturn s\n}\n", mangle(elem), elem, elem, elem))
+			return "go2v_grow_" + mangle(elem) + "(mut " + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
+		}
 	case "sort.Sort", "sort.Stable":
 		t.addHelper("sortsort", "fn go2v_sort_sort[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j, j - 1); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
 		return "go2v_sort_sort(mut " + t.expr(c.Args[0]) + ")", true
@@ -374,6 +383,7 @@ var stdMethods = map[string]string{
 	"strings.Reader.UnreadRune":   "$r.unread_rune()",
 	"strings.Reader.Len":          "$r.len()",
 	"strings.Builder.WriteString": "$r.write_string($0)",
+	"strings.Builder.Grow":        "$r.ensure_cap($0)",
 	"strings.Builder.WriteByte":   "$r.write_u8($0)",
 	"strings.Builder.WriteRune":   "$r.write_rune($0)",
 	"strings.Builder.String":      "$r.bytestr()",

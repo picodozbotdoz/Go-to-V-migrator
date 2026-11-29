@@ -2,7 +2,6 @@ package transpiler
 
 import (
 	"bytes"
-	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -497,15 +496,7 @@ func (t *pkgT) isSelfReslice(l, base ast.Expr) bool {
 // silently extending matches the common reuse idiom).
 func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 	st := t.typeOf(l).Underlying().(*types.Slice)
-	elem := t.vType(st.Elem())
-	tps := ""
-	if hasTypeParam(st.Elem()) {
-		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
-	}
-	fn := "go2v_reslice_" + mangle(elem)
-	if _, done := t.helpers[fn]; !done {
-		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(a []%s%s, lo int, hi int) []%s {\n\tmut r := unsafe { a }\n\tif hi > r.len {\n\t\tr << []%s{len: hi - r.len}\n\t}\n\treturn r[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
-	}
+	fn := t.resliceFn(st)
 	intOf := func(e ast.Expr) string {
 		s := t.expr(e)
 		if b, ok := t.typeOf(e).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 && b.Kind() == types.Int {
@@ -517,7 +508,8 @@ func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 	if sl.Low != nil {
 		lo = intOf(sl.Low)
 	}
-	t.emitStore(l, fn+"("+t.expr(sl.X)+", "+lo+", "+intOf(sl.High)+")")
+	base := "mut " + t.expr(sl.X)
+	t.emitStore(l, fn+"("+base+", "+lo+", "+intOf(sl.High)+")")
 }
 
 // emitStore assigns val to an lvalue.
@@ -827,6 +819,16 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 	t.p("%s %s %s", strings.Join(names, ", "), op, rhs)
 }
 
+// stripTemplateOr removes a trailing `or { zero }` that a mapped-method
+// template appended to a result call, so the V propagate shorthand
+// `call!` can be attached to the bare call.
+func (t *pkgT) stripTemplateOr(c string) string {
+	if orIdx := strings.LastIndex(c, " or {"); orIdx >= 0 && strings.HasSuffix(c, "}") {
+		return c[:orIdx]
+	}
+	return c
+}
+
 // emitPattern emits a folded `call or { body }` form.
 func (t *pkgT) emitPattern(pat *errPattern) {
 	as := pat.assign
@@ -836,7 +838,7 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 	c := t.rawExpr(call)
 	var rhs string
 	if t.isPropagateOnly(pat.ifs.Body, pat.errObj) {
-		rhs = c + "!"
+		rhs = t.stripTemplateOr(c) + "!"
 	} else {
 		saved := t.out
 		savedInd := t.ind
@@ -914,7 +916,7 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	// result function
 	if len(results) == 1 && sig.Results().Len() > 1 {
 		// return f() where f returns the same tuple
-		t.p("return %s!", t.rawExpr(results[0]))
+		t.p("return %s!", t.stripTemplateOr(t.rawExpr(results[0])))
 		return
 	}
 	if len(results) == 0 {
