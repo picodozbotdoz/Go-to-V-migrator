@@ -140,6 +140,28 @@ func TranspileDir(dir string) (*Result, error) {
 			ts[pk].analyze()
 		}
 	}
+	// Second mutability pass: mut inference depends on the implementers of
+	// an interface (mut receivers put interface methods into `mut:`), and a
+	// package analyzed earlier cannot see implementers found later. The
+	// shared mutRecv map is complete only after every package ran once.
+	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeTranslate {
+			ts[pk].analyzeMut()
+		}
+	}
+	// Exported package variables become V `__global`s, which V cannot make
+	// pub: cross-module reads go through pub accessor functions.
+	for _, pk := range prog.Pkgs {
+		if pk.Mode != modeTranslate {
+			continue
+		}
+		scope := pk.Types.Scope()
+		for _, nm := range scope.Names() {
+			if v, ok := scope.Lookup(nm).(*types.Var); ok && v.Parent() == scope && ast.IsExported(nm) && ts[pk].globals[v] {
+				prog.globalFns[v] = true
+			}
+		}
+	}
 	for _, pk := range prog.Pkgs {
 		switch pk.Mode {
 		case modeShim:
@@ -170,6 +192,22 @@ func newPkgT(prog *Program, pk *Package) *pkgT {
 		nm: &namer{names: prog.names, pkgUsed: map[string]bool{}}, localTypeUsed: map[string]bool{}, helpers: map[string]string{}}
 }
 
+// mappedVModules lists mapped std packages whose Go name is a real V
+// module; only these get an `import` when a reference falls through to the
+// plain module qualifier. Other mapped packages (path, go/build, io/fs,
+// embed, ...) have no V module: their references fail at V compile time by
+// design, without a bogus import line.
+var mappedVModules = map[string]bool{
+	"os": true, "strings": true, "strconv": true, "math": true,
+	"time": true, "sync": true, "utf8": true, "log": true,
+}
+
+// isEmbedFSType reports whether ty is embed.FS (go:embed).
+func isEmbedFSType(ty types.Type) bool {
+	named, ok := derefType(ty).(*types.Named)
+	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "embed" && named.Obj().Name() == "FS"
+}
+
 // modRef returns the V module qualifier for objects of package tp and
 // records the import.
 func (t *pkgT) modRef(tp *types.Package) string {
@@ -177,8 +215,13 @@ func (t *pkgT) modRef(tp *types.Package) string {
 		t.imports[pk.VMod] = true
 		return pk.VMod
 	}
-	mod := safeIdent(snake(tp.Name()))
-	t.imports[mod] = true
+	// Mapped packages rewrite to the V module named after the Go package
+	// (os, strings, strconv, math, ...). Import names are not shadowable
+	// identifiers, so no `safeIdent` suffix; templates reference them bare.
+	mod := snake(tp.Name())
+	if mappedVModules[mod] {
+		t.imports[mod] = true
+	}
 	return mod
 }
 
@@ -678,6 +721,11 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 			continue
 		}
 		obj := t.info.Defs[id]
+		if isEmbedFSType(obj.Type()) {
+			// go:embed cannot be translated: the data is not in the output.
+			t.warn(vs, "go:embed variable %s is not supported yet", id.Name)
+			continue
+		}
 		var val string
 		if len(vs.Values) == len(vs.Names) {
 			val = t.exprTo(vs.Values[i], obj.Type())
@@ -704,7 +752,15 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec) {
 			lines := append(t.pre, t.objName(obj)+" = "+t.castIfNeeded(val, obj.Type()))
 			t.pre = nil
 			t.globalInit[obj] = lines
-			t.p("__global %s %s", t.objName(obj), t.vType(obj.Type()))
+			gt := t.vType(obj.Type())
+			t.p("__global %s %s", t.objName(obj), gt)
+			if t.prog.globalFns[obj] {
+				// V forbids pub globals: give other modules a read accessor.
+				t.p("pub fn go2v_g_%s() %s {", t.objName(obj), gt)
+				t.p("\treturn %s", t.objName(obj))
+				t.p("}")
+				t.p("")
+			}
 		} else {
 			t.p("%sconst %s = %s", pubIf(id.Name), t.objName(obj), t.castIfNeeded(val, obj.Type()))
 		}

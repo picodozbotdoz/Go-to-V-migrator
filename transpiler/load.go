@@ -110,6 +110,7 @@ type Program struct {
 	mutParam  map[types.Object]bool
 	copyParm  map[types.Object]bool
 	heapTypes map[types.Object]bool
+	globalFns map[types.Object]bool // exported __global vars: cross-module reads go through a pub fn accessor
 }
 
 // Load type-checks the package in dir and everything it imports, from source.
@@ -120,7 +121,7 @@ func Load(dir string) (*Program, error) {
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
 		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
-		heapTypes: map[types.Object]bool{}}
+		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{}}
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
 	// Pure-Go variants of std packages that otherwise use assembly.
