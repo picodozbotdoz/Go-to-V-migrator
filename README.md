@@ -41,6 +41,13 @@ V=/path/to/v go test ./transpiler/     # full suite (skips if V is missing)
 V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 ```
 
+The golden names encode the area they cover (`strs`, `defers`, `ptrmaps`, ...). Shim
+modules are exercised the same way as translated code: `go_sync` runs both directly
+(`audit_locknames`) and indirectly — the translated `go/types`, `go/constant` and
+`math/big` hold `sync.Mutex`/`sync.Once` fields and lock them. Other shims (`sync/atomic`
+function forms, `slices`, `cmp`, `io`, `bytes`, `path/filepath`, `container/heap`) have no
+dedicated golden yet; calling an API a shim does not provide fails at V compile time.
+
 ## What is covered
 
 | Area | Go | V output |
@@ -58,7 +65,8 @@ V=/path/to/v scripts/golden.sh calc    # quick loop on one or more programs
 | fmt | Println/Printf/Sprintf/Errorf with `%v %+v %d %s %q %x %f %t %c %T`, widths, precision | string expressions that reproduce Go's exact output (float `%v` rules, `[a b]`, `map[k:v]` with sorted keys, `{f1 f2}`, Stringer/Error methods) |
 | stdlib | strings, strconv, sort, math, unicode, os basics, strings.Builder | V builtins / modules, small generated helpers |
 | any / nil interfaces | `any`, nil interface values, `case nil`, interface-to-interface conversion, type switches on interface types | `go2v.Any`; each interface `I` gets a sentinel `Go2vNilI` so `x == nil` is `x is Go2vNilI`; conversions keep nil-ness; interface cases enumerate the program's implementers |
-| packages | multi-package programs, Go std packages translated from source | one V module per package (see above) |
+| generics | generic functions and types (used heavily by the translated `go/types`) | V generic `fn [T]` / `struct [T]` |
+| packages | multi-package programs, Go std packages translated from source (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/constant`, `go/types`, `math/big`, `math/bits`; exercised by the `goparse`, `goscan`, `typecheck`, `constval` goldens) | one V module per package (see above) |
 | type switches | concrete, pointer, interface and `nil` cases | if-chains on V type indexes (`x.type_idx() == typeof[T]().idx`) with generated extraction helpers |
 | pointer / interface map keys | `map[*T]V`, `map[I]V`, `map[struct]V`, nil maps, maps stored in maps | `go2v.PMap[K, V]` keyed by pointer identity or field values, used by reference like a Go map |
 | package variables | initialization order across files, `init()` | typed `__global`s assigned in one module `init()` in Go's InitOrder |
@@ -83,5 +91,8 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 
 1. **Core transpiler** with golden tests (this milestone).
 2. **Self-hosting**: go2v translates itself and the V build passes the same tests.
-3. **Concurrency, generics, stdlib**: goroutines, channels, select, sync, generics, fmt/strings/os/io/json/net/http.
+3. **Concurrency, stdlib**: goroutines, channels, select (first-pass mapping exists),
+   plus widening the shim/mapped std surface — `sync`, `sync/atomic`, `slices`, `cmp`,
+   `io`, `bytes`, `path/filepath` and `container/heap` shims exist today but cover only
+   the subset their call sites use.
 4. **[picoclaw](https://github.com/sipeed/picoclaw)**: transpile it and run its main flows in V.
