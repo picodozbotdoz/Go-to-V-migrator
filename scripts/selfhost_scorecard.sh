@@ -48,7 +48,10 @@ if [ $vrc -eq 0 ]; then
 else
   echo "   V compile (.tmp/selfout): FAIL (exit $vrc)"
   lasterr=$(echo "$errlines" | grep ': error:' | tail -1)
-  [ -z "$lasterr" ] && lasterr=$(echo "$errlines" | tail -1)
+  # Normalize volatile temp paths in cc backend errors so the watcher compares
+  # substance, not the randomly-named build dir.
+  lasterr=$(echo "$lasterr" | sed 's#^\(cc\): .*/\(v_[0-9]*\)/#cc: <TMP>/\2/#')
+  [ -z "$lasterr" ] && lasterr=$(echo "$errlines" | grep ': error:' | tail -1)
   [ -z "$lasterr" ] && lasterr=$(tail -1 .tmp/self-vbuild.log)
   echo "   last error line: $lasterr"
   echo "$errlines" | grep -oE '^[^ :]+\.v:[0-9]+' | cut -d: -f1 | sort -u > .tmp/self-errfiles.txt
