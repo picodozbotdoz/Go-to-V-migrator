@@ -99,7 +99,7 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.GoStmt:
 		t.p("spawn %s", t.expr(s.Call))
 	case *ast.SendStmt:
-		t.p("%s <- %s", t.expr(s.Chan), t.expr(s.Value))
+		t.p("%s <- %s", t.expr(s.Chan), t.sendValue(s.Value))
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
@@ -120,6 +120,12 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		} else {
 			t.p("_ := %s or { %s }", t.rawExpr(e), zeros)
 		}
+		return
+	}
+	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+		// a bare channel receive used as a statement: V requires the value
+		// to be used, so bind it to a throwaway
+		t.p("_ := %s", t.expr(e))
 		return
 	}
 	t.p("%s", t.expr(e))
@@ -1699,7 +1705,7 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 		case nil:
 			t.p("else {")
 		case *ast.SendStmt:
-			t.p("%s <- %s {", t.expr(comm.Chan), t.expr(comm.Value))
+			t.p("%s <- %s {", t.expr(comm.Chan), t.sendValue(comm.Value))
 		case *ast.ExprStmt:
 			t.p("_ := %s {", t.expr(comm.X))
 		case *ast.AssignStmt:
