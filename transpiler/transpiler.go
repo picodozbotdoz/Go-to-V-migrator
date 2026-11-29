@@ -1364,10 +1364,27 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 // as "pkg.Iface.Method" in stdMutCalls, e.g. io.Reader.Read). V matches
 // interfaces structurally, so the implementer's param mut-ness must equal
 // the interface's.
+// markShimIfaceMutParams forces a V-mut first parameter on methods that
+// implement a shim interface whose V signature declares it mut.
 func (t *pkgT) markShimIfaceMutParams(obj *types.Func) {
-	sig := obj.Type().(*types.Signature)
-	if sig.Recv() == nil || sig.Params().Len() == 0 {
-		return
+	if t.shimIfaceMutParam(obj, 0) {
+		if t.shimMutParm == nil {
+			t.shimMutParm = map[types.Object]bool{}
+		}
+		t.shimMutParm[obj.Type().(*types.Signature).Params().At(0)] = true
+	}
+}
+
+// shimIfaceMutParam reports whether parameter idx of method m (which may be
+// a promoted method) must be V-mut because m implements a shim interface
+// whose V signature declares that param mut (stdMutCalls key
+// "pkg.Iface.Method" marks the first parameter). V matches interfaces
+// structurally, so the implementer's param mut-ness must equal the
+// interface's.
+func (t *pkgT) shimIfaceMutParam(m *types.Func, idx int) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil || sig.Recv() == nil || idx != 0 {
+		return false
 	}
 	// The receiver type as Go declares it already carries the right method
 	// set (*T includes value-receiver methods); also try the pointer for
@@ -1392,22 +1409,37 @@ func (t *pkgT) markShimIfaceMutParams(obj *types.Func) {
 				continue
 			}
 			for i := 0; i < iface.NumMethods(); i++ {
-				m := iface.Method(i)
-				if m.Name() != obj.Name() {
+				im := iface.Method(i)
+				if im.Name() != m.Name() {
 					continue
 				}
-				key := pk.Path + "." + tn.Name() + "." + m.Name()
-				if !stdMutCalls[key] {
-					continue
+				key := pk.Path + "." + tn.Name() + "." + im.Name()
+				if stdMutCalls[key] {
+					return true
 				}
-				if t.shimMutParm == nil {
-					t.shimMutParm = map[types.Object]bool{}
-				}
-				t.shimMutParm[sig.Params().At(0)] = true
-				return
 			}
 		}
 	}
+	return false
+}
+
+// skippedStdMethod reports whether m matches a skipFuncs entry
+// ("pkg.Func" or "pkg.Type.Method"), including promoted methods whose base
+// was skipped: their forwarders would call a function that was not emitted.
+func (t *pkgT) skippedStdMethod(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil {
+		return false
+	}
+	if sig.Recv() == nil {
+		return skipFuncs[m.Pkg().Path()+"."+m.Name()]
+	}
+	recv := derefType(sig.Recv().Type())
+	named, ok := recv.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	return skipFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()]
 }
 
 func (t *pkgT) aliasIfRef(v string, ty types.Type) string {

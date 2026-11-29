@@ -9,6 +9,15 @@ pub fn has_suffix(s []u8, suffix []u8) bool {
 	return s.len >= suffix.len && s[s.len - suffix.len..] == suffix
 }
 
+// clone mirrors bytes.Clone.
+pub fn clone(b []u8) []u8 {
+	mut out := []u8{len: b.len}
+	for i in 0 .. b.len {
+		out[i] = b[i]
+	}
+	return out
+}
+
 // BytesReader mirrors bytes.Reader (Read for the go_io.Reader shim
 // interface; Seek-adjacent methods are not modelled).
 pub struct BytesReader {

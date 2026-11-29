@@ -56,6 +56,7 @@ var translateStd = map[string]bool{
 	"path":                  true,
 	"container/ring":        true,
 	"encoding/hex":          true,
+	"bufio":                 true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -74,8 +75,10 @@ var skipFiles = map[string]bool{
 // OS facilities go2v does not map yet. Calling them from translated code
 // fails at V compile time.
 var skipFuncs = map[string]bool{
-	"go/parser.ParseDir": true,
-	"encoding/hex.Dump":  true, // bytes.Buffer lacks the Close a WriteCloser needs
+	"go/parser.ParseDir":       true,
+	"bufio.Writer.WriteString": true, // nil compare on the io.StringWriter shim interface (see nilface)
+	"bufio.Writer.WriteRune":   true, // calls WriteString
+	"encoding/hex.Dump":        true, // bytes.Buffer lacks the Close a WriteCloser needs
 	// fmt.Formatter / fmt.Scanner and math/rand support in math/big.
 	"math/big.Float.Format":          true,
 	"math/big.Float.Scan":            true,

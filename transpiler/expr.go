@@ -650,8 +650,13 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 			}
 			return s + " !is " + n
 		}
-		t.warn(e, "nil comparison of interface value approximated")
-		return "voidptr(&" + s + ") " + op + " unsafe { nil }"
+		// shim/mapped interfaces have no sentinel struct; V normalizes nil
+		// references to none when boxing, so isnil() is exact.
+		t.warn(e, "nil comparison of shim interface value via isnil")
+		if eq {
+			return "isnil(" + s + ")"
+		}
+		return "!isnil(" + s + ")"
 	}
 	return s + " " + op + " unsafe { nil }"
 }

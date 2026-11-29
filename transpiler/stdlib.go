@@ -382,6 +382,7 @@ var stdMethods = map[string]string{
 	"strings.Reader.UnreadRune":   "$r.unread_rune()",
 	"strings.Reader.Len":          "$r.len()",
 	"strings.Builder.WriteString": "$r.write_string($0)",
+	"strings.Builder.Grow":        "$r.ensure_cap($0)",
 	"strings.Builder.WriteByte":   "$r.write_u8($0)",
 	"strings.Builder.WriteRune":   "$r.write_rune($0)",
 	"strings.Builder.String":      "$r.bytestr()",

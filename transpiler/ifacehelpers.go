@@ -212,6 +212,9 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() {
 			continue // foreign unexported methods cannot be named
 		}
+		if t.skippedStdMethod(m) {
+			continue // the base was skipped; do not forward to a missing fn
+		}
 		// walk the embedding path; forward only when it crosses an
 		// embedded pointer field (plain and interface embeds keep V's
 		// native promotion, which is value-exact for them)
@@ -279,6 +282,10 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 		if nm == "" || nm == fwdRecv {
 			nm = fmt.Sprintf("p%d_", i)
 		}
+		pmut := t.mutParam[v] || t.shimIfaceMutParam(m, i)
+		if pmut {
+			nm = "mut " + nm
+		}
 		if sig.Variadic() && i == sig.Params().Len()-1 {
 			as = append(as, "..."+nm)
 		} else {
@@ -304,5 +311,9 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 		ret = "return "
 	}
 	body := "\t" + ret + call + "\n"
-	t.helpers[key] = fmt.Sprintf("fn %s %s %s {\n%s}\n", recv, t.objName(m), "("+strings.Join(ps, ", ")+")"+t.resultString(sig), body)
+	pub := ""
+	if m.Exported() {
+		pub = "pub "
+	}
+	t.helpers[key] = fmt.Sprintf("%sfn %s %s %s {\n%s}\n", pub, recv, t.objName(m), "("+strings.Join(ps, ", ")+")"+t.resultString(sig), body)
 }
