@@ -52,6 +52,7 @@ var translateStd = map[string]bool{
 	"internal/goversion":    true,
 	"container/list":        true,
 	"text/tabwriter":        true,
+	"text/scanner":          true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers

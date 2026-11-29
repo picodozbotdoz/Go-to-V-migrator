@@ -353,6 +353,13 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	}
 	sel := t.info.Selections[x]
 	if sel != nil && sel.Kind() == types.FieldVal {
+		if idx := sel.Index(); len(idx) > 1 && t.promotedPath(sel, idx) != "" {
+			// promoted through embedded fields that survive into the V
+			// struct: qualify every hop. V field names are case-folded, so
+			// a shallow field can shadow a promoted one that Go keeps
+			// distinct (Scanner.line vs embedded Position.Line).
+			return t.expr(x.X) + t.promotedPath(sel, idx) + "." + t.objName(sel.Obj())
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
@@ -376,6 +383,52 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		return recv + "." + t.objName(sel.Obj())
 	}
 	return t.expr(x.X) + "." + safeIdent(snake(x.Sel.Name))
+}
+
+// promotedPath renders the embedded-field qualification for a promoted field
+// selection ("." + hop + "." + ...). It returns "" when the chain must stay
+// unqualified: embedded structs of shim or mapped packages are flattened by
+// hand in the shim source, so their promoted fields are plain fields there.
+func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
+	st := sel.Recv()
+	path := ""
+	for _, d := range idx[:len(idx)-1] {
+		var sf *types.Struct
+		for {
+			if u, ok := st.Underlying().(*types.Struct); ok {
+				sf = u
+				break
+			}
+			if p, ok := st.(*types.Pointer); ok {
+				st = p.Elem()
+				continue
+			}
+			if n, ok := st.(*types.Named); ok {
+				st = n.Underlying()
+				continue
+			}
+			return ""
+		}
+		if sf == nil || d >= sf.NumFields() {
+			return ""
+		}
+		emb := sf.Field(d)
+		et := derefType(emb.Type())
+		named, ok := et.(*types.Named)
+		if !ok || named.Obj().Pkg() == nil {
+			return ""
+		}
+		if pk := t.prog.pkgOf(named.Obj().Pkg()); pk == nil || pk.Mode != modeTranslate {
+			return "" // flattened or renamed inside a shim / mapped package
+		}
+		vt := t.vType(et)
+		if i := strings.LastIndex(vt, "."); i >= 0 {
+			vt = vt[i+1:]
+		}
+		path += "." + vt
+		st = emb.Type()
+	}
+	return path
 }
 
 func (t *pkgT) needImportsFor(v string) {
@@ -1031,6 +1084,17 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		if len(cl.Elts) == 0 {
 			return t.vType(ty) + "{}"
 		}
+		if t.loweredArray(u) && !hasKeys(cl) {
+			var parts []string
+			for i, el := range cl.Elts {
+				v := t.elemValue(el, u.Elem())
+				if i == 0 {
+					v = t.typedFirst(v, el, u.Elem())
+				}
+				parts = append(parts, v)
+			}
+			return "[]" + t.elemType(u.Elem()) + "{" + strings.Join(parts, ", ") + "}"
+		}
 		if hasKeys(cl) {
 			return t.keyedArray(cl, u.Elem(), ty, int(u.Len()))
 		}
@@ -1230,7 +1294,15 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 		}
 	}
 	t.emitDeferSetup(fl.Body)
+	savedRedo := t.redoVLabel // labels do not reach into other function bodies
+	t.redoVLabel = ""
+	t.redoWrapped = false
 	t.stmtList(fl.Body.List)
+	t.redoVLabel = savedRedo
+	if t.redoWrapped {
+		t.p("panic('go2v: unreachable')")
+		t.redoWrapped = false
+	}
 	if len(t.fn.named) > 0 && !terminates(fl.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
 	}
@@ -1280,6 +1352,13 @@ func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
 	f, ok := t.info.Uses[sel.Sel].(*types.Func)
 	if !ok || f.Pkg() == nil || !t.isShim(f.Pkg().Path()) {
 		return false
+	}
+	if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {
+		// methods key on their receiver type (interface or named)
+		rt := derefType(sig.Recv().Type())
+		if named, ok := rt.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == f.Pkg().Path() {
+			return stdMutCalls[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+f.Name()]
+		}
 	}
 	return stdMutCalls[f.Pkg().Path()+"."+f.Name()]
 }
