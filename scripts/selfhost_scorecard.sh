@@ -14,6 +14,10 @@
 set -u
 cd "$(dirname "$0")/.."
 mkdir -p .tmp scripts/.tmp
+# Keep V's transient build temp off the shared tmpfs (same hardening as
+# gate.sh/golden.sh).
+export TMPDIR="${TMPDIR:-$PWD/scripts/.tmp/tmp}"
+mkdir -p "$TMPDIR"
 V=${V:-v}
 PREV=scripts/.tmp/selfhost-prev.txt
 
