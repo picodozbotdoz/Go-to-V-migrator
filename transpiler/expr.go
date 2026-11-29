@@ -675,6 +675,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				continue
 			}
 			if u, ok := inner.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if _, isLit := ast.Unparen(u.X).(*ast.CompositeLit); isLit {
+					// &T{...} escapes in Go; keep it as the heap reference
+					// itself (V accepts &T where a mut T is expected) —
+					// a plain local copy would live on the V stack.
+					tmp := t.tmp("marg")
+					t.pre = append(t.pre, "mut "+tmp+" := "+s)
+					out = append(out, "mut "+tmp)
+					continue
+				}
 				s = t.expr(u.X)
 				inner = ast.Unparen(u.X)
 			}

@@ -270,7 +270,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && t.anyDeref(s.Lhs) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s)) {
 			// V rejects derefs in parallel assignment: go through temps
 			var tmps []string
 			for i, r := range s.Rhs {
@@ -1730,6 +1730,48 @@ func isBasicU(tt types.Type) bool {
 func (t *pkgT) anyDeref(lhs []ast.Expr) bool {
 	for _, l := range lhs {
 		if _, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// tupleCallOnTarget reports whether a parallel assignment calls a method on
+// one of the variables it assigns (Go: i, e = i-1, e.Next()). V 0.5.2 passes
+// the address of the target variable instead of its value to such a call, so
+// the caller must lower the right-hand side through temps.
+func (t *pkgT) tupleCallOnTarget(s *ast.AssignStmt) bool {
+	if len(s.Lhs) < 2 || len(s.Rhs) != len(s.Lhs) {
+		return false
+	}
+	targets := map[string]bool{}
+	for _, l := range s.Lhs {
+		targets[t.lhsName(l, false)] = true
+	}
+	for _, r := range s.Rhs {
+		hit := false
+		ast.Inspect(r, func(n ast.Node) bool {
+			if hit {
+				return false
+			}
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			ast.Inspect(sel.X, func(m ast.Node) bool {
+				if id, ok := m.(*ast.Ident); ok && targets[t.expr(id)] {
+					hit = true
+					return false
+				}
+				return !hit
+			})
+			return !hit
+		})
+		if hit {
 			return true
 		}
 	}
