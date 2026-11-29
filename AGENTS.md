@@ -28,12 +28,17 @@ go test ./...                  # golden tests skip silently if V is missing
 scripts/golden.sh calc         # named program(s): transpile, run V, diff vs Go
 scripts/golden.sh --quick      # all golden programs: one build, PASS/FAIL table
 scripts/golden.sh              # no args: list the golden program names only
+scripts/status.sh              # fleet one-pager: single-run suite verdict + fail/skip summary + self-host scorecard trend (~2.5 min)
+scripts/gate.sh                # pre-merge gate: vet + two forced full-suite runs, fail-on-skip, per-golden attribution, flaky-vs-deterministic split
+scripts/gate.sh --race         # gate plus a third run under -race
+scripts/determinism.sh [--passes N]   # byte-determinism audit across N independent transpile passes
+scripts/selfhost_scorecard.sh  # milestone-2 frontier tracker (transpile/V-compile verdicts + regression watcher + trend)
 ./go2v -o out/ <pkgdir> && (cd out && v -enable-globals run .)
 ```
 
 V resolves module imports relative to the working directory — always run V **inside** the output dir. `-enable-globals` is needed only when package-level vars are mutated.
 
-The `go test` golden suite is **serial** (~2.5 min): `TranspileDir` resets package-global state per call, so concurrent subtests are unsafe until `refMaps`/`ifaceMethods` become per-Program state (queued). Each run gets a private `VCACHE` dir, so parallel `go test` processes are safe.
+The `go test` golden suite is **serial** (~1.5-2.5 min): `TranspileDir` resets package-global state per call, so concurrent subtests are unsafe until `refMaps`/`ifaceMethods` become per-Program state (queued). Each run gets a private `VCACHE` dir, so parallel `go test` processes are safe.
 
 ## Architecture rules
 
@@ -52,4 +57,4 @@ Every behavioral change needs a golden test: a Go program in `testdata/golden/<n
 - V `int` is 32-bit; Go `int` maps to V `int` (use `int64` in Go where 64-bit matters).
 - Partial results returned with a non-nil error are dropped; `recover` returns nil (warns); `goto` unsupported.
 - Inside interfaces V can't distinguish `T` from `*T`; type switches/`%T` assume `*T` for pointer-receiver structs.
-- Goroutines/channels/select have an untested first-pass mapping (milestone 3). Milestone 2 is self-hosting (go2v translates itself).
+- Goroutines/channels/select are golden-tested (`chan_*`: spawn, select, close, plus real-concurrency `chan_sync`); documented V divergences remain — send-on-closed drops silently where Go panics (runtime helper queued), and select send arms need bare-identifier values (hoisted). Milestone 2 is self-hosting (go2v translates itself).
