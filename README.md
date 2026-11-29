@@ -86,6 +86,9 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 ## Known gaps (tracked for later milestones)
 
 - V `int` is 32-bit; Go `int` maps to V `int`. Use `int64` in Go where 64-bit range matters.
+- Self-reslices (`x = x[:n]`) go through a `go2v_reslice_*` helper that extends with zero
+  elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
+  would panic (`hi > cap`) the helper extends silently.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
 - `recover` returns nil (a warning is printed); `goto` is not supported. Generics cover
   generic functions and types as far as go/types needs them.
