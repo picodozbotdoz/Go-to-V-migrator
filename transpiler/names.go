@@ -18,6 +18,7 @@ var vKeywords = map[string]bool{
 	"module": true, "mut": true, "none": true, "or": true, "pub": true, "return": true,
 	"rlock": true, "select": true, "shared": true, "sizeof": true, "spawn": true,
 	"static": true, "struct": true, "true": true, "type": true, "typeof": true,
+	"sql":   true,
 	"union": true, "unsafe": true, "volatile": true, "__global": true, "nil": true,
 	"implements": true, "dump": true, "likely": true, "unlikely": true, "chan": true,
 	"string": true, "it": true, "err": true, "main": false, "voidptr": true, "byte": true,
