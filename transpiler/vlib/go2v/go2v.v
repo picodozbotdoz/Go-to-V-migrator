@@ -533,7 +533,8 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 		return fmt_float_arg(unbox2[Any, f64](a), 'float64', verb, plus, prec, width, minus, zero)
 	}
 	if a.type_idx() == typeof[f32]().idx {
-		return fmt_float_arg(f64(unbox2[Any, f32](a)), 'float32', verb, plus, prec, width, minus, zero)
+		return fmt_float_arg(f64(unbox2[Any, f32](a)), 'float32', verb, plus, prec, width, minus,
+			zero)
 	}
 	if a.type_idx() == typeof[u64]().idx {
 		return fmt_uint_arg(unbox2[Any, u64](a), 'uint64', verb, plus, width, minus, zero)
@@ -697,6 +698,7 @@ fn fmt_int_arg(v i64, tname string, verb u8, plus bool, width int, minus bool, z
 			`b` { u64(2) }
 			else { u64(16) }
 		}
+
 		s = fmt_itoa_base(u64(v), base, verb == `X`)
 		if zero && !minus && width > s.len {
 			mut neg := ''
@@ -751,6 +753,7 @@ fn fmt_uint_arg(v u64, tname string, verb u8, plus bool, width int, minus bool, 
 			`b` { u64(2) }
 			else { u64(16) }
 		}
+
 		s = fmt_itoa_base(v, base, verb == `X`)
 		if zero && !minus && width > s.len {
 			s = '0'.repeat(width - s.len) + s
@@ -830,7 +833,8 @@ fn fmt_float_arg(f f64, tname string, verb u8, plus bool, prec int, width int, m
 		}
 		s = strconv_e(f, p)
 	} else {
-		inner := fmt_pad(fmt_float_arg(f, tname, `v`, plus, -1, 0, false, false), width, minus, zero)
+		inner :=
+			fmt_pad(fmt_float_arg(f, tname, `v`, plus, -1, 0, false, false), width, minus, zero)
 		return fmt_bad(verb, tname, inner)
 	}
 	return fmt_pad(s, width, minus, zero)
@@ -863,15 +867,33 @@ fn fmt_quote(s string) string {
 	b << u8(34)
 	for r in s.runes() {
 		match r {
-			`"` { b << '\\"'.bytes() }
-			`\\` { b << '\\\\'.bytes() }
-			`\n` { b << '\\n'.bytes() }
-			`\t` { b << '\\t'.bytes() }
-			`\r` { b << '\\r'.bytes() }
-			`\a` { b << '\\a'.bytes() }
-			`\b` { b << '\\b'.bytes() }
-			`\v` { b << '\\v'.bytes() }
-			`\f` { b << '\\f'.bytes() }
+			`"` {
+				b << '\\"'.bytes()
+			}
+			`\\` {
+				b << '\\\\'.bytes()
+			}
+			`\n` {
+				b << '\\n'.bytes()
+			}
+			`\t` {
+				b << '\\t'.bytes()
+			}
+			`\r` {
+				b << '\\r'.bytes()
+			}
+			`\a` {
+				b << '\\a'.bytes()
+			}
+			`\b` {
+				b << '\\b'.bytes()
+			}
+			`\v` {
+				b << '\\v'.bytes()
+			}
+			`\f` {
+				b << '\\f'.bytes()
+			}
 			else {
 				if r < 32 || r == 127 {
 					b << '\\x'.bytes()
@@ -889,7 +911,7 @@ fn fmt_quote(s string) string {
 // fmt_quote_rune renders a Go quoted rune literal.
 fn fmt_quote_rune(r rune) string {
 	if r == `'` {
-		return "'" + "\\" + "''" 
+		return "'" + '\\' + "''"
 	}
 	q := fmt_quote(r.str())
 	return "'" + q[1..q.len - 1] + "'"
@@ -1045,7 +1067,6 @@ fn strconv_f(f f64, prec int) string {
 	return s
 }
 
-
 // caller mirrors runtime.Caller (no stack information in V).
 pub fn caller(skip int) (u64, string, int, bool) {
 	return 0, '', 0, false
@@ -1149,71 +1170,6 @@ pub fn same[T](pa voidptr, pb voidptr) bool {
 	}
 }
 
-// ---- Go embed.FS / io/fs runtime support ----
-
-// GoEmbedFS is Go's embed.FS: each embedded file's slash path mapped to its
-// content. (The embed.FS type maps to this; //go:embed directives are
-// expected to populate the map.)
-pub struct GoEmbedFS {
-pub mut:
-	files map[string]string
-}
-
-// embed_read_dir is io/fs.ReadDir on an embed.FS: the sorted child names of
-// a directory (files and subdirectories, one level), an error when the
-// directory does not exist.
-pub fn embed_read_dir(f GoEmbedFS, dir string) ![]string {
-	d := dir.trim_string_right('/')
-	mut children := map[string]bool{}
-	mut found := false
-	for key in f.files.keys() {
-		if d != '' && key != d && !key.starts_with(d + '/') {
-			continue
-		}
-		found = true
-		rest := if d == '' { key } else { key[(d.len + 1)..] }
-		if rest == '' {
-			continue
-		}
-		children[rest.split('/')[0]] = true
-	}
-	if !found {
-		return error('open ' + dir + ': no such file or directory')
-	}
-	mut names := []string{}
-	for c in children.keys() {
-		names << c
-	}
-	names.sort()
-	return names
-}
-
-// embed_read_file is io/fs.ReadFile on an embed.FS.
-pub fn embed_read_file(f GoEmbedFS, name string) ![]u8 {
-	v := f.files[name] or { return error('open ' + name + ': no such file or directory') }
-	return v.bytes()
-}
-
-// embed_stat is io/fs.Stat on an embed.FS, reduced to existence (Go's
-// FileInfo has no V representation yet).
-pub fn embed_stat(f GoEmbedFS, name string) !bool {
-	d := name.trim_string_right('/')
-	if d == '' {
-		if f.files.len > 0 {
-			return true
-		}
-	} else if d in f.files {
-		return true
-	} else {
-		for key in f.files.keys() {
-			if key.starts_with(d + '/') {
-				return true
-			}
-		}
-	}
-	return error('stat ' + name + ': no such file or directory')
-}
-
 // GoReplacer is Go's strings.Replacer: pairs is the flat old/new sequence
 // NewReplacer was called with. replace applies the pairs sequentially, which
 // matches Go's single pass as long as an earlier replacement does not
@@ -1234,4 +1190,3 @@ pub fn new_replacer(pairs ...string) &GoReplacer {
 pub fn (r &GoReplacer) replace(s string) string {
 	return s.replace_each(r.pairs)
 }
-
