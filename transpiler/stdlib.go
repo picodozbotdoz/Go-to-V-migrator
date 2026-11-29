@@ -569,7 +569,11 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 	case "errors.Join":
 		var args []string
 		for i := range c.Args {
-			args = append(args, errArg(i))
+			s := errArg(i)
+			if c.Ellipsis.IsValid() && i == len(c.Args)-1 {
+				s = "..." + t.expr(c.Args[i])
+			}
+			args = append(args, s)
 		}
 		return "go_errors.join(" + strings.Join(args, ", ") + ")", true
 	case "errors.As":
