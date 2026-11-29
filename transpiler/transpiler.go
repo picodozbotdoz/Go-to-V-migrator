@@ -61,6 +61,7 @@ type pkgT struct {
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
 	swBreak        string
+	swCont         string // flag set by an unlabeled continue inside a break wrapper
 	argOverride    []string
 	raw            ast.Expr
 	boxed          map[types.Object]bool

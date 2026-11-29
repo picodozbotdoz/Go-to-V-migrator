@@ -2,6 +2,7 @@
 module go2v
 
 import math
+import time
 import strings
 
 // Any is Go's empty interface (`any` / `interface{}`).
@@ -1889,4 +1890,26 @@ pub fn parse_int(s0 string, base int, bits int) !i64 {
 		return go2v_num_err('ParseInt', s0, 'value out of range')
 	}
 	return if neg { i64(u64(0) - un) } else { i64(un) }
+}
+
+// sel_wait backs off between polling rounds of a select that has no ready
+// arm: it yields briefly at first, then sleeps up to 1ms, and returns the
+// next round number.
+pub fn sel_wait(n int) int {
+	if n < 50 {
+		time.sleep(20 * time.microsecond)
+	} else if n < 500 {
+		time.sleep(200 * time.microsecond)
+	} else {
+		time.sleep(time.millisecond)
+	}
+	return n + 1
+}
+
+// Empty is Go's struct{}: one shared type so chan struct{} and
+// map[K]struct{} values cross module boundaries.
+pub struct Empty {}
+
+pub fn (e Empty) str() string {
+	return '{}'
 }

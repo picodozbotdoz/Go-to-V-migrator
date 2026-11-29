@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 )
 
@@ -119,4 +120,228 @@ func (t *pkgT) emitGo(s *ast.GoStmt) {
 	}
 	t.ind--
 	t.p("}()")
+}
+
+// selectNeedsPoll reports whether a select must be lowered through
+// try_pop/try_push instead of V's native select: V's select skips closed
+// receive arms when it has an `else` (Go fires them) and cannot express
+// comma-ok receives at all.
+func selectNeedsPoll(s *ast.SelectStmt) bool {
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CommClause)
+		switch comm := cc.Comm.(type) {
+		case nil:
+			return true
+		case *ast.AssignStmt:
+			if len(comm.Lhs) == 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// selRecv returns the channel operand of a select receive comm.
+func selRecv(comm ast.Stmt) (ch ast.Expr, lhs []ast.Expr, tok token.Token) {
+	switch c := comm.(type) {
+	case *ast.ExprStmt:
+		return ast.Unparen(c.X).(*ast.UnaryExpr).X, nil, token.ILLEGAL
+	case *ast.AssignStmt:
+		return ast.Unparen(c.Rhs[0]).(*ast.UnaryExpr).X, c.Lhs, c.Tok
+	}
+	return nil, nil, token.ILLEGAL
+}
+
+// emitPollSelect lowers a select through non-blocking channel operations,
+// which reproduce Go's semantics exactly: every channel and send operand is
+// evaluated once up front, arms are tried in source order (one valid Go
+// schedule), a closed channel makes its receive arm ready with the zero
+// value and ok=false, a send to a closed channel panics, and `default`
+// runs only when no arm is ready. Without a default the attempts repeat
+// with a short back-off sleep (go2v.sel_wait) until an arm fires. Arm
+// bodies run after the choice, in a dispatch chain whose `break` leaves
+// the select like Go's.
+func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
+	sel := t.tmp("sel")
+	t.p("mut %s := -1", sel)
+	type arm struct {
+		cc        *ast.CommClause
+		ch, rv    string
+		ok, sv    string
+		send      bool
+		lhs       []ast.Expr
+		tok       token.Token
+		isDefault bool
+	}
+	var arms []arm
+	hasDefault := false
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CommClause)
+		a := arm{cc: cc}
+		switch comm := cc.Comm.(type) {
+		case nil:
+			a.isDefault = true
+			hasDefault = true
+		case *ast.SendStmt:
+			a.send = true
+			a.ch = t.tmp("sc")
+			t.p("%s := %s", a.ch, t.expr(comm.Chan))
+			a.sv = t.tmp("sv")
+			t.p("%s := %s", a.sv, t.expr(comm.Value))
+		default:
+			ch, lhs, tok := selRecv(comm)
+			a.ch, a.lhs, a.tok = t.tmp("sc"), lhs, tok
+			t.p("%s := %s", a.ch, t.expr(ch))
+			elem := t.typeOf(ch).Underlying().(*types.Chan).Elem()
+			a.rv = t.tmp("rv")
+			t.p("mut %s := %s", a.rv, t.zeroValue(elem))
+			if len(lhs) == 2 {
+				a.ok = t.tmp("rok")
+				t.p("mut %s := false", a.ok)
+			}
+		}
+		arms = append(arms, a)
+	}
+	t.imports["go2v"] = true
+	blocking := !hasDefault
+	if blocking {
+		t.p("mut %s_n := 0", sel)
+		t.p("for {")
+		t.ind++
+	}
+	for i, a := range arms {
+		switch {
+		case a.isDefault:
+		case a.send:
+			t.p("if %s < 0 {", sel)
+			t.ind++
+			t.p("st := %s.try_push(%s)", a.ch, a.sv)
+			t.p("if st == .success { %s = %d } else if st == .closed { panic('send on closed channel') }", sel, i)
+			t.ind--
+			t.p("}")
+		default:
+			t.p("if %s < 0 {", sel)
+			t.ind++
+			t.p("st := %s.try_pop(mut %s)", a.ch, a.rv)
+			if a.ok != "" {
+				t.p("if st != .not_ready { %s = %d; %s = st == .success }", sel, i, a.ok)
+			} else {
+				t.p("if st != .not_ready { %s = %d }", sel, i)
+			}
+			t.ind--
+			t.p("}")
+		}
+	}
+	if blocking {
+		t.p("if %s >= 0 { break }", sel)
+		t.p("%s_n = go2v.sel_wait(%s_n)", sel, sel)
+		t.ind--
+		t.p("}")
+	} else {
+		for i, a := range arms {
+			if a.isDefault {
+				t.p("if %s < 0 { %s = %d }", sel, sel, i)
+			}
+		}
+	}
+	t.withBreakWrapper(s.Body, func() {
+		for i, a := range arms {
+			kw := "} else if"
+			if i == 0 {
+				kw = "if"
+			}
+			if i == 0 {
+				t.p("if %s == %d {", sel, i)
+			} else {
+				t.p("%s %s == %d {", kw, sel, i)
+			}
+			t.ind++
+			if len(a.lhs) > 0 {
+				vals := []string{a.rv, a.ok}
+				if a.tok == token.DEFINE {
+					t.predeclareBoxed(a.lhs)
+				}
+				for j, l := range a.lhs {
+					if id, ok := l.(*ast.Ident); ok && id.Name == "_" {
+						continue
+					}
+					if id, ok := l.(*ast.Ident); ok && a.tok == token.DEFINE && t.isNewDef(l) && !t.boxed[t.info.Defs[id]] {
+						t.p("%s := %s", t.lhsName(l, true), vals[j])
+					} else {
+						t.p("%s = %s", t.lhsName(l, false), vals[j])
+					}
+				}
+			}
+			t.stmtList(a.cc.Body)
+			t.ind--
+		}
+		if len(arms) > 0 {
+			t.p("}")
+		}
+	})
+}
+
+// openBreakWrapper opens `lbl: for {` around a switch or select whose body
+// breaks out of it (V's `break` would leave the enclosing loop instead) and
+// returns the function that closes it. Unlabeled continues inside the
+// wrapper set a flag and break out; after the wrapper the flag continues
+// the real loop, so the wrapper never swallows a Go `continue`.
+func (t *pkgT) openBreakWrapper(body *ast.BlockStmt) func() {
+	savedSw, savedCont := t.swBreak, t.swCont
+	lbl := t.tmp("sw")
+	cont := ""
+	if hasLoopContinue(body) {
+		cont = lbl + "_cont"
+		t.p("mut %s := false", cont)
+	}
+	t.p("%s: for {", lbl)
+	t.ind++
+	t.swBreak, t.swCont = lbl, cont
+	return func() {
+		t.p("break")
+		t.ind--
+		t.p("}")
+		t.swBreak, t.swCont = savedSw, savedCont
+		if cont != "" {
+			t.p("if %s {", cont)
+			t.ind++
+			if t.swCont != "" {
+				t.p("%s = true", t.swCont)
+				t.p("break %s", t.swBreak)
+			} else {
+				t.p("continue")
+			}
+			t.ind--
+			t.p("}")
+		}
+	}
+}
+
+// withBreakWrapper runs emit inside a break wrapper when body needs one.
+func (t *pkgT) withBreakWrapper(body *ast.BlockStmt, emit func()) {
+	if switchHasBreak(body) {
+		closeWrap := t.openBreakWrapper(body)
+		emit()
+		closeWrap()
+		return
+	}
+	emit()
+}
+
+// hasLoopContinue reports whether body holds an unlabeled continue that
+// targets a loop enclosing it.
+func hasLoopContinue(b *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(b, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit, *ast.ForStmt, *ast.RangeStmt:
+			return false
+		case *ast.BranchStmt:
+			if x.Tok == token.CONTINUE && x.Label == nil {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
 }

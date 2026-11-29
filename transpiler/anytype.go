@@ -298,13 +298,9 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 	st := t.typeOf(x)
 	subj := t.tmp("ts")
 	t.p("%s := %s", subj, t.expr(x))
-	hasBrk := switchHasBreak(s.Body)
-	savedSw := t.swBreak
-	if hasBrk {
-		lbl := t.tmp("sw")
-		t.p("%s: for {", lbl)
-		t.ind++
-		t.swBreak = lbl
+	var closeWrap func()
+	if switchHasBreak(s.Body) {
+		closeWrap = t.openBreakWrapper(s.Body)
 	}
 	var def *ast.CaseClause
 	first := true
@@ -366,12 +362,9 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 	} else if !first {
 		t.p("}")
 	}
-	if hasBrk {
-		t.p("break")
-		t.ind--
-		t.p("}")
+	if closeWrap != nil {
+		closeWrap()
 	}
-	t.swBreak = savedSw
 }
 
 // visiblePkgs is the current package and everything it imports: types from

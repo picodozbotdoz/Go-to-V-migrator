@@ -12,7 +12,6 @@ import (
 // stdTypes maps qualified Go stdlib type names to V types.
 var stdTypes = map[string]string{
 	"strings.Builder": "strings.Builder",
-	"time.Duration":   "i64",
 	"bytes.Buffer":    "strings.Builder",
 	"strings.Reader":  "go2v.StrReader",
 	// go:embed: valid in packages that declare an embed.FS variable, whose
@@ -144,6 +143,12 @@ func mangleUpper(s string) string {
 func (t *pkgT) anonType(tt types.Type) string {
 	if t.anon == nil {
 		t.anon = map[string]string{}
+	}
+	if st, ok := tt.(*types.Struct); ok && st.NumFields() == 0 {
+		// struct{} is one shared type so channels and sets of it cross
+		// module boundaries (context.Done in the go_context shim)
+		t.imports["go2v"] = true
+		return "go2v.Empty"
 	}
 	key := tt.String()
 	if n, ok := t.anon[key]; ok {
