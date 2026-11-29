@@ -483,7 +483,14 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 		if i >= sig.Params().Len() {
 			break
 		}
-		if t.mutParam[sig.Params().At(i)] {
+		p := sig.Params().At(i)
+		// calls to generic functions record the instantiated signature:
+		// its parameter objects differ from the declaration's, which mut
+		// inference is keyed on. Origin bridges back.
+		if o := p.Origin(); o != nil {
+			p = o
+		}
+		if t.mutParam[p] {
 			markContent(a)
 		}
 	}
