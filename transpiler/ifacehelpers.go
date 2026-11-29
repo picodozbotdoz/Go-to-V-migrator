@@ -18,6 +18,118 @@ import (
 
 const fwdRecv = "r0_" // forwarder receiver name; params shadowed to p<i>_
 
+// ifaceTemplate is a hoisted generic anonymous interface (the anonymous
+// constraint of a generic function). Later anonymous interfaces that match
+// its shape with the type parameters substituted become instantiations of
+// it instead of fresh declarations V cannot convert to.
+type ifaceTemplate struct {
+	name string             // V name, e.g. Anon1
+	tt   *types.Interface   // the generic constraint interface
+	tps  []*types.TypeParam // parameters in interfaceTParams order
+}
+
+// matchIfaceTemplate finds a hoisted generic anonymous interface whose
+// shape matches u with its type parameters substituted, returning the V
+// type name of the instantiation (Anon1[int]) when one matches.
+func (t *pkgT) matchIfaceTemplate(u *types.Interface) string {
+	for _, tpl := range t.anonTpl {
+		binds := map[*types.TypeParam]types.Type{}
+		if !unifyIface(tpl.tt, u, binds) {
+			continue
+		}
+		var args []string
+		okSoFar := true
+		for _, tp := range tpl.tps {
+			b, ok := binds[tp]
+			if !ok {
+				okSoFar = false
+				break
+			}
+			args = append(args, t.vType(b))
+		}
+		if okSoFar {
+			return tpl.name + "[" + strings.Join(args, ", ") + "]"
+		}
+	}
+	return ""
+}
+
+// unifyIface reports whether candidate u has the same method set shape as
+// the template interface, binding the template's type parameters to the
+// candidate's concrete types.
+func unifyIface(tpl, u *types.Interface, binds map[*types.TypeParam]types.Type) bool {
+	if tpl.NumMethods() != u.NumMethods() {
+		return false
+	}
+	byName := map[string]*types.Func{}
+	for i := 0; i < u.NumMethods(); i++ {
+		m := u.Method(i)
+		byName[m.Name()] = m
+	}
+	for i := 0; i < tpl.NumMethods(); i++ {
+		mt := tpl.Method(i)
+		mu, ok := byName[mt.Name()]
+		if !ok {
+			return false
+		}
+		if !unifySig(mt.Type().(*types.Signature), mu.Type().(*types.Signature), binds) {
+			return false
+		}
+	}
+	return true
+}
+
+func unifySig(a, b *types.Signature, binds map[*types.TypeParam]types.Type) bool {
+	if a.Params().Len() != b.Params().Len() || a.Results().Len() != b.Results().Len() || a.Variadic() != b.Variadic() {
+		return false
+	}
+	for i := 0; i < a.Params().Len(); i++ {
+		if !unifyType(a.Params().At(i).Type(), b.Params().At(i).Type(), binds) {
+			return false
+		}
+	}
+	for i := 0; i < a.Results().Len(); i++ {
+		if !unifyType(a.Results().At(i).Type(), b.Results().At(i).Type(), binds) {
+			return false
+		}
+	}
+	return true
+}
+
+func unifyType(a, b types.Type, binds map[*types.TypeParam]types.Type) bool {
+	if ap, ok := a.(*types.TypeParam); ok {
+		if bound, done := binds[ap]; done {
+			return types.Identical(bound, b)
+		}
+		binds[ap] = b
+		return true
+	}
+	if types.Identical(a, b) {
+		return true
+	}
+	switch av := a.(type) {
+	case *types.Pointer:
+		bv, ok := b.(*types.Pointer)
+		return ok && unifyType(av.Elem(), bv.Elem(), binds)
+	case *types.Slice:
+		bv, ok := b.(*types.Slice)
+		return ok && unifyType(av.Elem(), bv.Elem(), binds)
+	case *types.Array:
+		bv, ok := b.(*types.Array)
+		return ok && av.Len() == bv.Len() && unifyType(av.Elem(), bv.Elem(), binds)
+	case *types.Map:
+		bv, ok := b.(*types.Map)
+		return ok && unifyType(av.Key(), bv.Key(), binds) && unifyType(av.Elem(), bv.Elem(), binds)
+	case *types.Chan:
+		bv, ok := b.(*types.Chan)
+		return ok && av.Dir() == bv.Dir() && unifyType(av.Elem(), bv.Elem(), binds)
+	case *types.Signature:
+		bv, ok := b.(*types.Signature)
+		return ok && unifySig(av, bv, binds)
+	}
+	return false
+}
+
 // embeddedPath returns the V field path of a promoted field selection, or
 // nil when the single-level rendering applies. Embeddings in packages
 // without translated sources (shims and mapped std packages) flatten their

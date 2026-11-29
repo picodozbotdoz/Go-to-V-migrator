@@ -54,9 +54,11 @@ func (t *pkgT) nilIfaceValue(tt types.Type) string {
 	return ""
 }
 
-// emitNilStruct declares the sentinel for interface `name` with method set u.
+// emitNilStruct declares the sentinel for interface `name` with method set
+// u. Generic interfaces (those mentioning type parameters) get a generic
+// sentinel: struct and methods carry the same parameter list.
 func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
-	nm := "Go2vNil" + name
+	nm := "Go2vNil" + name + interfaceTParams(u)
 	t.p("%sstruct %s {}", pub, nm)
 	t.p("")
 	for i := 0; i < u.NumMethods(); i++ {

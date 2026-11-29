@@ -51,6 +51,7 @@ type pkgT struct {
 	warns []string
 
 	anon           map[string]string
+	anonTpl        []*ifaceTemplate // hoisted generic anon interfaces (ifacehelpers.go)
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
 	swBreak        string
