@@ -29,6 +29,17 @@ var goldenSem = make(chan struct{}, 1)
 // V build prints exactly what the Go program prints.
 func TestGolden(t *testing.T) {
 	v := vBinary(t)
+	// VCACHE is private to this test run. A fixed path shared across `go
+	// test` processes is not safe: concurrent runs from different checkouts
+	// compile different generated sources under the same V module names and
+	// the cache hands one build another run's stale entries. t.Cleanup (not
+	// defer) so the cache outlives the parallel subtests, which resume only
+	// after this function returns.
+	vcache, err := os.MkdirTemp("", "go2v-golden-vcache-")
+	if err != nil {
+		t.Fatalf("vcache: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(vcache) })
 	dirs, _ := filepath.Glob("../testdata/golden/*")
 	for _, dir := range dirs {
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
@@ -37,7 +48,9 @@ func TestGolden(t *testing.T) {
 		dir := dir
 		t.Run(filepath.Base(dir), func(t *testing.T) {
 			// Serial on purpose: TranspileDir mutates package-level state
-			// (refMaps, ifaceMethods, initCounter), so concurrent calls race.
+			// (refMaps/ifaceMethods are reset per call in transpiler.go and
+			// pmap.go), so concurrent subtests corrupt each other's output.
+			// Stopgap until those become per-Program fields.
 			want, err := exec.Command("go", "run", "./"+dir).CombinedOutput()
 			if err != nil {
 				t.Fatalf("go run: %v\n%s", err, want)
@@ -55,11 +68,7 @@ func TestGolden(t *testing.T) {
 			// V resolves module imports relative to the working directory.
 			cmd := exec.Command(v, "-enable-globals", "-w", "run", ".")
 			cmd.Dir = out
-			// Cache per worktree and per program: sibling checkouts running
-			// the same tests must not share (and corrupt) one cache.
-			wd, _ := os.Getwd()
-			tree := filepath.Base(filepath.Dir(wd))
-			cmd.Env = append(os.Environ(), "VCACHE="+filepath.Join(os.TempDir(), "go2v-vcache", tree, filepath.Base(dir)))
+			cmd.Env = append(os.Environ(), "VCACHE="+vcache)
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr
