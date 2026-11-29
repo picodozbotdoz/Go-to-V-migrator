@@ -116,7 +116,11 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 		}
 		return t.ifaceHelper(st, ct, it) + "_is(" + subj + ")"
 	}
-	return subj + ".type_idx() == typeof[" + t.vType(ct) + "]().idx"
+	vt := t.vType(ct)
+	if vt == "rune" {
+		vt = "i32" // rune values box as i32
+	}
+	return subj + ".type_idx() == typeof[" + vt + "]().idx"
 }
 
 // ifaceExtract renders subj converted to ct (after ifaceTest succeeded).
@@ -148,6 +152,9 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		if _, named := ct.(*types.Named); named {
 			return "go2v.unbox_str[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
 		}
+	}
+	if t.vType(ct) == "rune" {
+		return "rune(go2v.unbox2[" + sv + ", i32](" + subj + "))"
 	}
 	return "go2v.unbox2[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
 }
@@ -188,8 +195,101 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 		conv.WriteString("\tif go2v.is_error(x) {\n\t\treturn go2v.to_error(x)\n\t}\n")
 	}
 	zero := t.zeroValue(ct)
-	t.helpers[name] = fmt.Sprintf("fn %s_is(x %s) bool {\n%s\treturn false\n}\n\nfn %s_to(x %s) %s {\n%s\treturn %s\n}\n", name, sv, isBody.String(), name, sv, iv, conv.String(), zero)
+	hooks := ""
+	if t.registerIfaceHooks(name, st, ct, it) {
+		// implementers in packages this module cannot import register
+		// converters from their own module init
+		hooks = fmt.Sprintf("__global %s_hooks []fn (%s) ?%s\n\npub fn %s_register(f fn (%s) ?%s) {\n\t%s_hooks << f\n}\n\n", name, sv, iv, name, sv, iv, name)
+		isBody.WriteString(fmt.Sprintf("\tfor f in %s_hooks {\n\t\tif r := f(x) {\n\t\t\t_ = r\n\t\t\treturn true\n\t\t}\n\t}\n", name))
+		conv.WriteString(fmt.Sprintf("\tfor f in %s_hooks {\n\t\tif r := f(x) {\n\t\t\treturn r\n\t\t}\n\t}\n", name))
+	}
+	t.helpers[name] = hooks + fmt.Sprintf("fn %s_is(x %s) bool {\n%s\treturn false\n}\n\nfn %s_to(x %s) %s {\n%s\treturn %s\n}\n", name, sv, isBody.String(), name, sv, iv, conv.String(), zero)
 	return name
+}
+
+// ifaceHook asks a downstream package to register, with the upstream
+// interface-assertion helper name, a converter for its own implementers.
+type ifaceHook struct {
+	owner  *pkgT
+	helper string
+	st, ct types.Type
+	it     *types.Interface
+}
+
+// registerIfaceHooks queues hooks in translated packages that import this
+// one (so it cannot name their types) and implement it. Reports whether
+// any were queued.
+func (t *pkgT) registerIfaceHooks(name string, st, ct types.Type, it *types.Interface) bool {
+	if _, named := ct.(*types.Named); !named {
+		return false // anonymous interfaces render per module
+	}
+	if _, named := st.(*types.Named); !named && !isEmptyIface(st) {
+		return false
+	}
+	vis := t.visiblePkgs()
+	any := false
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeTranslate || vis[pk.Types] {
+			continue
+		}
+		dt := t.prog.tOf[pk.Types]
+		if dt == nil || !dt.visiblePkgs()[t.pkg] || len(dt.implementersIn(pk, it)) == 0 {
+			continue
+		}
+		dt.ifaceHooks = append(dt.ifaceHooks, ifaceHook{owner: t, helper: name, st: st, ct: ct, it: it})
+		any = true
+	}
+	return any
+}
+
+// implementersIn lists the named types of pk (including unexported ones)
+// whose value or pointer implements it; pointer forms are *types.Pointer.
+func (t *pkgT) implementersIn(pk *Package, it *types.Interface) []types.Type {
+	var out []types.Type
+	sc := pk.Types.Scope()
+	for _, n := range sc.Names() {
+		tn, ok := sc.Lookup(n).(*types.TypeName)
+		if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) {
+			continue
+		}
+		named, ok := tn.Type().(*types.Named)
+		if !ok || named.TypeParams().Len() > 0 {
+			continue
+		}
+		if _, isFn := named.Underlying().(*types.Signature); isFn {
+			continue
+		}
+		if types.Implements(named, it) {
+			out = append(out, named)
+		}
+		if types.Implements(types.NewPointer(named), it) {
+			out = append(out, types.NewPointer(named))
+		}
+	}
+	return out
+}
+
+// ifaceHookInits renders the module-init registrations queued by
+// registerIfaceHooks, adding one converter helper per hook.
+func (t *pkgT) ifaceHookInits() []string {
+	var lines []string
+	for i, h := range t.ifaceHooks {
+		sv, iv := t.vType(h.st), t.vType(h.ct)
+		fn := fmt.Sprintf("go2v_iface_hook_%d", i+1)
+		var body strings.Builder
+		for _, c := range t.implementersIn(t.vpkg, h.it) {
+			extract := t.ifaceExtract("x", h.st, c)
+			if p, ok := c.(*types.Pointer); ok {
+				if bn := t.ptrBoxName(p); bn != "" {
+					extract = "unsafe { " + bn + "{p: " + extract + "} }"
+				}
+			}
+			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
+		}
+		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) ?%s {\n%s\treturn none\n}\n", fn, sv, iv, body.String()))
+		lines = append(lines, h.owner.vpkg.VMod+"."+h.helper+"_register("+fn+")")
+	}
+	return lines
 }
 
 // emitIfaceSwitch translates a type switch as an if-chain of type-index

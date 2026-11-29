@@ -71,6 +71,7 @@ type pkgT struct {
 	pre            []string
 	lvalue         bool // rendering an assignment target
 	visible        map[*types.Package]bool
+	ifaceHooks     []ifaceHook // interface-assertion implementers registered with upstream helpers
 	derefd         map[types.Object]bool // pointer params/receivers declared as V `mut x T`
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
@@ -168,6 +169,11 @@ func TranspileDir(dir string) (*Result, error) {
 	for _, pk := range prog.Pkgs {
 		if pk.Mode == modeTranslate {
 			ts[pk].analyzeMut()
+		}
+	}
+	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeTranslate {
+			ts[pk].globalizeDependents()
 		}
 	}
 	// Exported package variables become V `__global`s, which V cannot make
@@ -484,6 +490,9 @@ func (t *pkgT) emitFile(f *ast.File) {
 // Go initialization order, then Go init functions.
 func (t *pkgT) packageInit() string {
 	var b strings.Builder
+	for _, l := range t.ifaceHookInits() {
+		b.WriteString("\t" + l + "\n")
+	}
 	done := map[types.Object]bool{}
 	emit := func(o types.Object) {
 		if lines, ok := t.globalInit[o]; ok && !done[o] {
@@ -1664,4 +1673,39 @@ func looksLiteral(v string) bool {
 		return !strings.ContainsAny(v[1:], "(")
 	}
 	return v == "true" || v == "false"
+}
+
+// globalizeDependents makes a package var a __global when its initializer
+// reads a __global: V initializes consts before the module init that sets
+// the __globals, so such a const would see the zero value.
+func (t *pkgT) globalizeDependents() {
+	for changed := true; changed; {
+		changed = false
+		for _, f := range t.files {
+			for _, d := range f.Decls {
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.VAR {
+					continue
+				}
+				for _, sp := range gd.Specs {
+					vs := sp.(*ast.ValueSpec)
+					for i, id := range vs.Names {
+						obj := t.info.Defs[id]
+						if obj == nil || t.globals[obj] || i >= len(vs.Values) {
+							continue
+						}
+						ast.Inspect(vs.Values[i], func(n ast.Node) bool {
+							if r, ok := n.(*ast.Ident); ok {
+								if u, ok := t.info.Uses[r].(*types.Var); ok && t.globals[u] && !t.globals[obj] {
+									t.globals[obj] = true
+									changed = true
+								}
+							}
+							return true
+						})
+					}
+				}
+			}
+		}
+	}
 }

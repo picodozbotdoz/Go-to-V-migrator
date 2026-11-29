@@ -56,6 +56,8 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 					lit := t.constLit(tv.Value, tt)
 					if vt := t.vType(tt); (vt == "int" || vt == "f64") && !strings.HasPrefix(lit, vt+"(") {
 						lit = vt + "(" + lit + ")" // not V's int_literal / float_literal
+					} else if vt == "rune" || vt == "i32" {
+						lit = "i32(" + lit + ")" // int32 and rune box as i32
 					}
 					return t.vType(target) + "(" + lit + ")"
 				}
@@ -89,6 +91,10 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			return t.vType(target) + "(" + cvt + ")"
 		}
 		if vt := t.vType(target); !strings.HasPrefix(s, vt+"(") {
+			if t.vType(st) == "rune" {
+				// Go's rune is int32: one dynamic type for both
+				return vt + "(i32(" + s + "))"
+			}
 			if _, isID := e.(*ast.Ident); isID {
 				if _, ptr := st.Underlying().(*types.Pointer); !ptr {
 					// boxing a mut local makes V heap-allocate it and
@@ -283,6 +289,14 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if _, deref := ast.Unparen(x.X).(*ast.StarExpr); deref {
 			// Go (*p)[lo:hi]: V needs unsafe to slice through a pointer
 			return "unsafe { " + base + "[" + lo + ".." + hi + "] }"
+		}
+		if x.High != nil && t.mayPassLen(x) {
+			// Go may reslice up to cap; V slices stop at len
+			t.imports["go2v"] = true
+			if lo == "" {
+				lo = "0"
+			}
+			return "go2v.reslice(" + base + ", " + lo + ", " + hi + ")"
 		}
 		return base + "[" + lo + ".." + hi + "]"
 	case *ast.CompositeLit:
@@ -597,7 +611,23 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		}
 	}
 	l := t.operand(x.X, rt, x.Op)
+	npre := len(t.pre)
 	r := t.operand(x.Y, lt, x.Op)
+	if (x.Op == token.LAND || x.Op == token.LOR) && len(t.pre) > npre {
+		// the right operand's pre-statements must only run when Go would
+		// evaluate it (short-circuit)
+		ypre := append([]string(nil), t.pre[npre:]...)
+		t.pre = t.pre[:npre]
+		sc := t.tmp("sc")
+		cond := sc
+		if x.Op == token.LOR {
+			cond = "!" + sc
+		}
+		t.pre = append(t.pre, "mut "+sc+" := "+l, "if "+cond+" {")
+		t.pre = append(t.pre, ypre...)
+		t.pre = append(t.pre, sc+" = "+r, "}")
+		return sc
+	}
 	// V rejects mixed && / || without parens; parenthesise lower-precedence children
 	if b, ok := x.X.(*ast.BinaryExpr); ok && b.Op.Precedence() != x.Op.Precedence() && t.info.Types[b].Value == nil {
 		l = "(" + l + ")"
@@ -616,6 +646,10 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 			r = tv.Value.ExactString()
 		} else if _, named := t.typeOf(x.Y).(*types.Named); named {
 			r = "u64(" + r + ")" // V shifts need a plain integer count
+		}
+		if x.Op == token.SHR && t.vType(lt) == "rune" {
+			// V's rune is unsigned: Go's arithmetic shift needs the signed type
+			return "rune(i32(" + l + ") >> " + r + ")"
 		}
 	case token.LSS, token.GTR, token.LEQ, token.GEQ:
 		// V's rune is u32 while Go's rune is i32: order comparisons on a
@@ -687,6 +721,14 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 				return "false"
 			}
 			return "true"
+		}
+		if _, isSl := tt.Underlying().(*types.Slice); isSl {
+			// a nil slice has no backing array; make([]T, 0) and []T{}
+			// get one (go2v.empty) so the distinction survives
+			if eq {
+				return "isnil(" + s + ".data)"
+			}
+			return "!isnil(" + s + ".data)"
 		}
 		return s + ".len " + op + " 0"
 	case *types.Interface:
@@ -844,16 +886,29 @@ func (t *pkgT) inferredTypeArgs(fun ast.Expr) string {
 		return ""
 	}
 	fo, ok := t.info.Uses[id].(*types.Func)
-	if !ok || fo.Pkg() == nil || !t.isTranslated(fo.Pkg().Path()) {
+	if !ok || fo.Pkg() == nil {
+		return ""
+	}
+	// the slices shim takes only the element types: Go's S ~[]E params
+	// are dropped (V infers E from a []&T argument as T)
+	shim := fo.Pkg().Path() == "slices"
+	if !shim && !t.isTranslated(fo.Pkg().Path()) {
 		return ""
 	}
 	inst, ok2 := t.info.Instances[id]
 	if !ok2 || inst.TypeArgs.Len() == 0 {
 		return ""
 	}
+	tps := fo.Type().(*types.Signature).TypeParams()
 	var as []string
 	for i := 0; i < inst.TypeArgs.Len(); i++ {
+		if shim && i < tps.Len() && isSliceConstraint(tps.At(i)) {
+			continue
+		}
 		as = append(as, t.vType(inst.TypeArgs.At(i)))
+	}
+	if len(as) == 0 {
+		return ""
 	}
 	return "[" + strings.Join(as, ", ") + "]"
 }
@@ -1069,6 +1124,14 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) == 1 {
 				return vt + "{}"
 			}
+			if isConstZero(t.info.Types[c.Args[1]]) && (len(c.Args) == 2 || isConstZero(t.info.Types[c.Args[2]])) {
+				t.imports["go2v"] = true
+				e := "go2v.empty[" + t.elemType(u.Elem()) + "]()"
+				if _, named := ty.(*types.Named); named {
+					return vt + "(" + e + ")"
+				}
+				return e
+			}
 			base := vt
 			if _, named := ty.(*types.Named); named {
 				base = "[]" + t.vType(u.Elem()) // V miscompiles Named{len: n}
@@ -1117,12 +1180,18 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		if hasTypeParam(dt.Elem()) {
 			tps = "[" + strings.Join(typeParamNames(dt.Elem()), ", ") + "]"
 		}
-		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), tps, elem, elem))
+		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tif n > 0 && u64(dst.data) > u64(src.data) {\n\t\t// overlapping move to higher addresses (Go copy is memmove)\n\t\tfor i := n - 1; i >= 0; i-- {\n\t\t\tdst[i] = src[i]\n\t\t}\n\t\treturn n\n\t}\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), tps, elem, elem))
 		src := t.expr(c.Args[1])
 		if b, ok := t.typeOf(c.Args[1]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
 			src += ".bytes()"
 		}
-		return "go2v_copy_" + mangle(elem) + "(mut " + t.expr(c.Args[0]) + ", " + src + ")"
+		dst := t.expr(c.Args[0])
+		if strings.HasPrefix(dst, "go2v.reslice(") {
+			tmp := t.tmp("marg")
+			t.pre = append(t.pre, "mut "+tmp+" := "+dst)
+			dst = tmp
+		}
+		return "go2v_copy_" + mangle(elem) + "(mut " + dst + ", " + src + ")"
 	case "panic":
 		a := c.Args[0]
 		at := t.typeOf(a)
@@ -1239,7 +1308,12 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		return t.vType(ty) + "{" + strings.Join(parts, ", ") + "}"
 	case *types.Slice:
 		if len(cl.Elts) == 0 {
-			return t.vType(ty) + "{}"
+			t.imports["go2v"] = true
+			e := "go2v.empty[" + t.elemType(u.Elem()) + "]()" // non-nil, like Go
+			if _, named := ty.(*types.Named); named {
+				return t.vType(ty) + "(" + e + ")"
+			}
+			return e
 		}
 		if hasKeys(cl) {
 			return t.keyedArray(cl, u.Elem(), ty, -1)
@@ -1623,4 +1697,58 @@ func (t *pkgT) namedSlice(c *ast.CallExpr, v string) string {
 		return t.vType(named) + "(" + v + ")"
 	}
 	return v
+}
+
+// isSliceConstraint reports whether tp is constrained to ~[]E.
+func isSliceConstraint(tp *types.TypeParam) bool {
+	it, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		u, ok := it.EmbeddedType(i).(*types.Union)
+		if !ok {
+			continue
+		}
+		for j := 0; j < u.Len(); j++ {
+			if _, isSl := u.Term(j).Type().Underlying().(*types.Slice); isSl {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// mayPassLen reports whether the high bound of slice expression x might
+// exceed len(x.X) (Go allows up to cap): x.X is a slice, and the bound is
+// neither a constant, len(x.X), nor something minus a non-negative amount
+// of len(x.X).
+func (t *pkgT) mayPassLen(x *ast.SliceExpr) bool {
+	st := t.typeOf(x.X)
+	if st == nil {
+		return false
+	}
+	if _, isSl := st.Underlying().(*types.Slice); !isSl {
+		return false
+	}
+	hi := ast.Unparen(x.High)
+	if cl, ok := hi.(*ast.CallExpr); ok {
+		if t.isLenOf(cl, x.X) {
+			return false
+		}
+		if id, ok := ast.Unparen(cl.Fun).(*ast.Ident); ok && id.Name == "cap" {
+			return true
+		}
+	}
+	// only the explicit cap idiom and bounds named n/cap-ish are rewritten;
+	// most code slices within len
+	switch h := hi.(type) {
+	case *ast.Ident:
+		return h.Name == "n" || strings.Contains(strings.ToLower(h.Name), "cap")
+	}
+	return false
+}
+
+func isConstZero(tv types.TypeAndValue) bool {
+	return tv.Value != nil && tv.Value.ExactString() == "0"
 }
