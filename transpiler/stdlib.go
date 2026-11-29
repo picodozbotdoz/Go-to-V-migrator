@@ -101,6 +101,8 @@ var stdFuncs = map[string]string{
 	"os.Remove":                      "os.rm($0)",
 	"os.TempDir":                     "os.temp_dir()",
 	"os.ReadDir":                     "go2v_read_dir_os($0)",
+	"path.Base":                      "go2v_path_base($0)",
+	"strings.NewReplacer":            "go2v.new_replacer($*)",
 	"errors.New":                     "error($0)",
 	"sort.Ints":                      "$0.sort()",
 	"sort.Strings":                   "$0.sort()",
@@ -130,6 +132,8 @@ var stdHelpers = map[string]string{
 	"go2v_to_lower_rune": "fn go2v_to_lower_rune(r rune) rune {\n\treturn r.str().to_lower().runes()[0]\n}\n",
 	// go2v_read_dir_os is os.ReadDir reduced to entry names, sorted like Go.
 	"go2v_read_dir_os": "fn go2v_read_dir_os(dir string) ![]string {\n\tmut names := os.ls(dir)!\n\tnames.sort()\n\treturn names\n}\n",
+	// go2v_path_base is path.Base on slash paths.
+	"go2v_path_base": "fn go2v_path_base(p string) string {\n\tif p == '' {\n\t\treturn '.'\n\t}\n\tmut s := p\n\tfor s.len > 0 && s[s.len - 1] == `/` {\n\t\ts = s[..s.len - 1]\n\t}\n\tif s == '' {\n\t\treturn '/'\n\t}\n\tif x := s.last_index('/') {\n\t\treturn s[x + 1..]\n\t}\n\treturn s\n}\n",
 }
 
 // stdCall translates calls into stdlib packages.
@@ -307,15 +311,32 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 }
 
 func (t *pkgT) applyTemplate(tmpl string, args []string) string {
-	out := tmpl
-	for i := len(args) - 1; i >= 0; i-- {
-		a := args[i]
-		if atom(a) != a && !(strings.HasPrefix(a, "'") && strings.HasSuffix(a, "'") && !strings.Contains(a[1:len(a)-1], "'")) {
-			a = "(" + a + ")"
+	// Replace placeholders in a single scan so placeholder-looking text
+	// inside rendered arguments (a Go string literal "$*" in the translated
+	// program, say) is never substituted again.
+	var b strings.Builder
+	for i := 0; i < len(tmpl); i++ {
+		c := tmpl[i]
+		if c == '$' && i+1 < len(tmpl) {
+			d := tmpl[i+1]
+			switch {
+			case d == '*':
+				b.WriteString(strings.Join(args, ", "))
+				i++
+				continue
+			case d >= '0' && d <= '9' && int(d-'0') < len(args):
+				a := args[int(d-'0')]
+				if atom(a) != a && !(strings.HasPrefix(a, "'") && strings.HasSuffix(a, "'") && !strings.Contains(a[1:len(a)-1], "'")) {
+					a = "(" + a + ")"
+				}
+				b.WriteString(a)
+				i++
+				continue
+			}
 		}
-		out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), a)
+		b.WriteByte(c)
 	}
-	out = strings.ReplaceAll(out, "$*", strings.Join(args, ", "))
+	out := b.String()
 	t.needImportsFor(out)
 	for name, h := range stdHelpers {
 		if strings.Contains(out, name+"(") {
@@ -353,7 +374,8 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Reset":          "$r.clear()",
 	// os.ReadDir/fs.ReadDir are mapped to name slices; DirEntry methods
 	// therefore render on plain strings.
-	"io/fs.DirEntry.Name": "$v",
+	"io/fs.DirEntry.Name":      "$v",
+	"strings.Replacer.Replace": "$r.replace($0)",
 }
 
 func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {

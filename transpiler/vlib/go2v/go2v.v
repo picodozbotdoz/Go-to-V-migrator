@@ -734,3 +734,24 @@ pub fn embed_stat(f GoEmbedFS, name string) !bool {
 	}
 	return error('stat ' + name + ': no such file or directory')
 }
+
+// GoReplacer is Go's strings.Replacer: pairs is the flat old/new sequence
+// NewReplacer was called with. replace applies the pairs sequentially, which
+// matches Go's single pass as long as an earlier replacement does not
+// contain a later pattern (true for go2v's own uses).
+pub struct GoReplacer {
+pub mut:
+	pairs []string
+}
+
+// new_replacer is strings.NewReplacer(old1, new1, ...).
+pub fn new_replacer(pairs ...string) &GoReplacer {
+	return &GoReplacer{
+		pairs: pairs.clone()
+	}
+}
+
+// replace is strings.Replacer.Replace.
+pub fn (r &GoReplacer) replace(s string) string {
+	return s.replace_each(r.pairs)
+}
