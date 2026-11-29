@@ -17,6 +17,17 @@ func (t *pkgT) sendValue(e ast.Expr) string {
 	return s
 }
 
+// emitSend lowers a Go send statement to the go2v.chsend runtime helper,
+// which restores Go's send-on-closed-channel panic (V's send operator
+// silently drops sends on closed channels). Spawned-function bodies emit
+// their sends through this same statement path, so `go`-routed channels
+// are covered too. Select send arms cannot call helpers and stay inline;
+// they remain divergent on closed channels.
+func (t *pkgT) emitSend(s *ast.SendStmt) {
+	t.imports["go2v"] = true
+	t.p("go2v.chsend(%s, %s)", t.expr(s.Chan), t.expr(s.Value))
+}
+
 // isPlainIdent reports whether s is a bare V identifier (no dots, no digits
 // first), the only send value V select arms pass through unchanged.
 func isPlainIdent(s string) bool {

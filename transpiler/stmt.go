@@ -100,7 +100,7 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.GoStmt:
 		t.emitGo(s)
 	case *ast.SendStmt:
-		t.p("%s <- %s", t.expr(s.Chan), t.sendValue(s.Value))
+		t.emitSend(s)
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
