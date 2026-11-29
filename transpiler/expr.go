@@ -1143,6 +1143,9 @@ func (t *pkgT) elemValue(e ast.Expr, et types.Type) string {
 // typedFirst makes V infer the element type from the first element.
 func (t *pkgT) typedFirst(v string, e ast.Expr, et types.Type) string {
 	if types.IsInterface(et) {
+		if strings.HasPrefix(v, t.vType(et)+"(") {
+			return v // already an explicit constructor of et: don't double-wrap
+		}
 		return t.vType(et) + "(" + v + ")"
 	}
 	if tv := t.info.Types[e]; tv.Type != nil && !isUntyped(tv.Type) && types.Identical(tv.Type, et) {
@@ -1158,6 +1161,9 @@ func (t *pkgT) typedFirst(v string, e ast.Expr, et types.Type) string {
 
 func (t *pkgT) typedFirstStr(v string, et types.Type) string {
 	if types.IsInterface(et) {
+		if strings.HasPrefix(v, t.vType(et)+"(") {
+			return v // already an explicit constructor of et: don't double-wrap
+		}
 		return t.vType(et) + "(" + v + ")"
 	}
 	vt := t.vType(et)
