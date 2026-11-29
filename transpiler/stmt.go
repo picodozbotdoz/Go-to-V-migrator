@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"bytes"
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
@@ -208,6 +209,14 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if !define && t.emitAppendAssign(s.Lhs[0], s.Rhs[0]) {
 				return
 			}
+			// x = x[:n] — Go may extend the slice within its cap; V cannot
+			// slice beyond len, so grow explicitly first
+			if !define {
+				if sl, ok := ast.Unparen(s.Rhs[0]).(*ast.SliceExpr); ok && sl.High != nil && t.isSelfReslice(s.Lhs[0], sl.X) {
+					t.emitSelfReslice(s.Lhs[0], sl)
+					return
+				}
+			}
 			lt := t.typeOf(s.Lhs[0])
 			if define {
 				obj := t.info.Defs[s.Lhs[0].(*ast.Ident)]
@@ -313,6 +322,45 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 		t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
 	}
+}
+
+// isSelfReslice reports whether l is a slice resliced from itself (Go:
+// x = x[:n]). Go may extend within the slice's cap; V rejects slicing
+// beyond len, so the caller routes these through a grow-then-slice helper.
+func (t *pkgT) isSelfReslice(l, base ast.Expr) bool {
+	if _, ok := t.typeOf(l).Underlying().(*types.Slice); !ok {
+		return false
+	}
+	ls := t.lhsName(l, false)
+	return ls != "_" && ls == t.expr(base)
+}
+
+// emitSelfReslice lowers Go's x = x[lo:hi] for slices, extending with zero
+// elements first when hi runs past the current length (Go caps this at cap;
+// silently extending matches the common reuse idiom).
+func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
+	st := t.typeOf(l).Underlying().(*types.Slice)
+	elem := t.vType(st.Elem())
+	tps := ""
+	if hasTypeParam(st.Elem()) {
+		tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+	}
+	fn := "go2v_reslice_" + mangle(elem)
+	if _, done := t.helpers[fn]; !done {
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(a []%s%s, lo int, hi int) []%s {\n\tmut r := unsafe { a }\n\tif hi > r.len {\n\t\tr << []%s{len: hi - r.len}\n\t}\n\treturn r[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+	}
+	intOf := func(e ast.Expr) string {
+		s := t.expr(e)
+		if b, ok := t.typeOf(e).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 && b.Kind() == types.Int {
+			return s
+		}
+		return "int(" + s + ")"
+	}
+	lo := "0"
+	if sl.Low != nil {
+		lo = intOf(sl.Low)
+	}
+	t.emitStore(l, fn+"("+t.expr(sl.X)+", "+lo+", "+intOf(sl.High)+")")
 }
 
 // emitStore assigns val to an lvalue.

@@ -3,6 +3,8 @@ module go_io
 
 pub const eof = error('EOF')
 
+pub const err_short_write = error('short write')
+
 pub interface Writer {
 mut:
 	write(p []u8) !int
