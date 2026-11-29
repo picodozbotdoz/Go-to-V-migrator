@@ -3,6 +3,7 @@ package transpiler
 import (
 	"go/ast"
 	"go/types"
+	"sort"
 	"strings"
 )
 
@@ -19,6 +20,12 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	}
 	m, ok := tt.Underlying().(*types.Map)
 	if !ok {
+		return nil, false
+	}
+	if _, tp := m.Key().(*types.TypeParam); tp {
+		// generic map[K]V: K is a type parameter (its underlying constraint
+		// interface fools the interface-key check). V keeps these abstract,
+		// so no PMap specialization happens inside generic declarations.
 		return nil, false
 	}
 	switch m.Key().Underlying().(type) {
@@ -76,6 +83,7 @@ func (p *Program) markRefMaps() {
 		}
 	}
 	p.ifaceMethods = map[string]bool{}
+	p.collectAnyKeyTypes()
 	for _, pk := range p.Pkgs {
 		if (pk.Mode != modeTranslate && pk.Mode != modeShim) || pk.Info == nil {
 			continue
@@ -99,6 +107,94 @@ func (p *Program) markRefMaps() {
 			if o != nil {
 				walk(o.Type())
 			}
+		}
+	}
+}
+
+// anyKeyStructs and anyKeyIfaces hold the value types seen as map[any]V key
+// expressions across all translated packages (struct types directly; other
+// interface types for one-level implementer expansion), keyed by their
+// types.TypeString form for dedup. The any-key helper enumerates only these
+// instead of every exported named struct type of the visible packages, so
+// generated output stays lean on large programs.
+var (
+	anyKeyStructs = map[string]*types.Named{}
+	anyKeyIfaces  = map[string]types.Type{}
+)
+
+func (p *Program) collectAnyKeyTypes() {
+	anyKeyStructs = map[string]*types.Named{}
+	anyKeyIfaces = map[string]types.Type{}
+	for _, pk := range p.Pkgs {
+		if (pk.Mode != modeTranslate && pk.Mode != modeShim) || pk.Info == nil {
+			continue
+		}
+		info := pk.Info
+		for _, f := range pk.Files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				var key ast.Expr
+				var mapType types.Type
+				switch x := n.(type) {
+				case *ast.IndexExpr:
+					key = x.Index
+					if tv, ok := info.Types[x.X]; ok {
+						mapType = tv.Type
+					}
+				case *ast.CallExpr:
+					if id, ok := ast.Unparen(x.Fun).(*ast.Ident); ok {
+						if b, ok := info.Uses[id].(*types.Builtin); ok && b.Name() == "delete" && len(x.Args) == 2 {
+							key = x.Args[1]
+							if tv, ok := info.Types[x.Args[0]]; ok {
+								mapType = tv.Type
+							}
+						}
+					}
+				case *ast.CompositeLit:
+					if tv, ok := info.Types[x]; ok {
+						mapType = tv.Type
+						if m, ok := mapType.Underlying().(*types.Map); ok && types.IsInterface(m.Key()) {
+							for _, el := range x.Elts {
+								if kv, ok := el.(*ast.KeyValueExpr); ok {
+									recordAnyKey(info, kv.Key, m)
+								}
+							}
+						}
+					}
+					return true
+				}
+				if key == nil || mapType == nil {
+					return true
+				}
+				if m, ok := mapType.Underlying().(*types.Map); ok && types.IsInterface(m.Key()) {
+					recordAnyKey(info, key, m)
+				}
+				return true
+			})
+		}
+	}
+}
+
+// recordAnyKey notes the static type of one map-key expression. Pointer
+// types are exact under identity keying; struct types become content cases;
+// non-empty interfaces are remembered so their implementers can be expanded
+// when the helper is generated (pkgT-scoped visibility applies there).
+func recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
+	tv, ok := info.Types[key]
+	if !ok || tv.Type == nil {
+		return
+	}
+	t := tv.Type
+	if _, isPtr := t.(*types.Pointer); isPtr {
+		return
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		if nt, ok := t.(*types.Named); ok {
+			anyKeyStructs[types.TypeString(t, nil)] = nt
+		}
+	case *types.Interface:
+		if !u.Empty() {
+			anyKeyIfaces[types.TypeString(t, nil)] = t
 		}
 	}
 }
@@ -311,45 +407,82 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 	}
 	t.imports["go2v"] = true
 	t.addHelper(name, "")
-	implementers, ptrs := t.implementerTypes(iface)
 	var cases []string
-	for i, nt := range implementers {
-		if ptrs[i] {
-			continue // pointer keys are identities: go2v.mkey is exact
+	seen := map[string]bool{}
+	addStructCase := func(nt *types.Named) {
+		if seen[t.vType(nt)] {
+			return
 		}
-		prefix := mangleUpper(t.vType(nt))
-		switch u := nt.Underlying().(type) {
-		case *types.Struct:
-			var parts []string
-			ok := true
-			for j := 0; j < u.NumFields(); j++ {
-				f := u.Field(j)
-				if !f.Exported() && f.Pkg() != nil && f.Pkg() != t.pkg {
-					ok = false // V cannot read another package's unexported fields
-					break
-				}
-				parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
-			}
-			if !ok {
-				continue
-			}
-			expr := "'" + prefix + "\\x1e'"
-			if len(parts) > 0 {
-				expr += " + " + strings.Join(parts, "+")
-			}
-			cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn "+expr+"\n\t}\n")
-		case *types.Basic:
-			// named string/int implementers are left to the identity
-			// fallback: V 0.5.2 miscompiles `is` smart casts of named basic
-			// types inside interfaces (invalid deref in C).
+		seen[t.vType(nt)] = true
+		u, ok := nt.Underlying().(*types.Struct)
+		if !ok {
+			return
 		}
+		var parts []string
+		for j := 0; j < u.NumFields(); j++ {
+			f := u.Field(j)
+			if !f.Exported() && f.Pkg() != nil && f.Pkg() != t.pkg {
+				return // V cannot read another package's unexported fields
+			}
+			parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
+		}
+		expr := "'" + mangleUpper(t.vType(nt)) + "\\x1e'"
+		if len(parts) > 0 {
+			expr += " + " + strings.Join(parts, "+")
+		}
+		cases = append(cases, "\tif k is "+t.vType(nt)+" {\n\t\treturn "+expr+"\n\t}\n")
 	}
 	if iface.Empty() {
-		// builtin dynamic types under any: lowercase prefixes cannot collide
-		// with named implementers (pascal-cased in V).
+		// Named struct types are limited to those actually used as map keys
+		// in the program (collected at index, delete and composite sites),
+		// so the helper does not grow with unrelated exported types.
+		var ss []string
+		for s := range anyKeyStructs {
+			ss = append(ss, s)
+		}
+		sort.Strings(ss)
+		for _, s := range ss {
+			nt := anyKeyStructs[s]
+			if obj := nt.Obj(); obj.Pkg() != nil && obj.Pkg() != t.pkg && !obj.Exported() {
+				continue // V cannot name another package's private type
+			}
+			addStructCase(nt)
+		}
+		// key expressions statically typed as other interfaces expand one
+		// level to their value-implemented struct types
+		var iss []string
+		for s := range anyKeyIfaces {
+			iss = append(iss, s)
+		}
+		sort.Strings(iss)
+		for _, s := range iss {
+			implementers, ptrs := t.implementerTypes(anyKeyIfaces[s].Underlying().(*types.Interface))
+			for i, nt := range implementers {
+				if !ptrs[i] {
+					addStructCase(nt)
+				}
+			}
+		}
+		// builtin dynamic types stay complete: lowercase prefixes cannot
+		// collide with named implementers (pascal-cased in V).
 		for _, k := range keyBasicKinds {
 			vt := t.vType(types.Typ[k])
 			cases = append(cases, "\tif k is "+vt+" {\n\t\treturn '"+strings.ToLower(vt)+"\\x1e${k}'\n\t}\n")
+		}
+	} else {
+		implementers, ptrs := t.implementerTypes(iface)
+		for i, nt := range implementers {
+			if ptrs[i] {
+				continue // pointer keys are identities: go2v.mkey is exact
+			}
+			switch nt.Underlying().(type) {
+			case *types.Struct:
+				addStructCase(nt)
+			case *types.Basic:
+				// named string/int implementers are left to the identity
+				// fallback: V 0.5.2 miscompiles `is` smart casts of named
+				// basic types inside interfaces (invalid deref in C).
+			}
 		}
 	}
 	if len(cases) == 0 {
