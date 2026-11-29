@@ -22,7 +22,7 @@ var stdTypes = map[string]string{
 	"embed.FS":       "Go2vEmbedFS",
 	"io/fs.FS":       "Go2vEmbedFS",
 	"io/fs.DirEntry": "string",
-	"io/fs.FileInfo": "bool",
+	"io/fs.FileInfo": "os.Stat",
 	"io/fs.FileMode": "u32",
 }
 
