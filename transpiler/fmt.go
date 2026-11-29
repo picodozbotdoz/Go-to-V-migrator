@@ -230,6 +230,12 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 	if tt == nil {
 		return x + ".str()"
 	}
+	if _, isTP := tt.(*types.TypeParam); isTP {
+		// a type parameter's value formats by its instantiated dynamic type
+		t.imports["go2v"] = true
+		x = "go2v.Any(" + x + ")"
+		tt = types.Universe.Lookup("any").Type()
+	}
 	if t.foreignPrivate(tt) {
 		t.warn(nil, "formatting %s (private to another package) approximated", tt)
 		return "'{...}'"
@@ -756,7 +762,7 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 		if _, pm := t.isPMap(tt); pm {
 			continue
 		}
-		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) {
+		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) || hasTypeParam(tt) {
 			continue
 		}
 		if !types.AssignableTo(tt, iface) || !t.visibleType(tt) {

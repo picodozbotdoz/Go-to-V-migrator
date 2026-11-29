@@ -633,6 +633,11 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.emitEmbedForwarders(named)
 		}
 	case *types.Interface:
+		if !u.IsMethodSet() {
+			// a constraint with a type set (~int | ~float64): V generics
+			// are unconstrained, so it has no V counterpart
+			return
+		}
 		t.p("%sinterface %s%s {", pub, name, tparams)
 		t.ind++
 		for i := 0; i < u.NumEmbeddeds(); i++ {
@@ -815,6 +820,9 @@ func derefType(tt types.Type) types.Type {
 
 // fieldDefault gives a default for field types V cannot zero-initialise.
 func (t *pkgT) fieldDefault(tt types.Type) string {
+	if _, isTP := tt.(*types.TypeParam); isTP {
+		return "" // V zero-initialises generic fields itself
+	}
 	if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
 		return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
 	}

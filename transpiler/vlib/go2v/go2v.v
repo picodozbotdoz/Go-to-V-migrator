@@ -4,6 +4,7 @@ module go2v
 import math
 import time
 import strings
+import os
 
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
@@ -1946,4 +1947,208 @@ pub fn fmt_any_fallback(a Any, verb u8, plus bool) string {
 		return '?'
 	}
 	return s
+}
+
+// ---- strings / os / strconv helpers for mapped std calls ----
+
+pub fn str_map(f fn (rune) rune, s string) string {
+	mut out := []rune{}
+	for r in s.runes() {
+		m := f(r)
+		if m >= 0 && i32(m) >= 0 {
+			out << m
+		}
+	}
+	return out.string()
+}
+
+pub fn str_trim_left_func(s string, f fn (rune) bool) string {
+	rs := s.runes()
+	mut i := 0
+	for i < rs.len && f(rs[i]) {
+		i++
+	}
+	return rs[i..].string()
+}
+
+pub fn str_trim_right_func(s string, f fn (rune) bool) string {
+	rs := s.runes()
+	mut j := rs.len
+	for j > 0 && f(rs[j - 1]) {
+		j--
+	}
+	return rs[..j].string()
+}
+
+pub fn str_trim_func(s string, f fn (rune) bool) string {
+	return str_trim_right_func(str_trim_left_func(s, f), f)
+}
+
+pub fn str_fields_func(s string, f fn (rune) bool) []string {
+	mut out := []string{}
+	mut cur := []rune{}
+	for r in s.runes() {
+		if f(r) {
+			if cur.len > 0 {
+				out << cur.string()
+				cur.clear()
+			}
+		} else {
+			cur << r
+		}
+	}
+	if cur.len > 0 {
+		out << cur.string()
+	}
+	return out
+}
+
+// str_index_func returns the byte index of the first rune satisfying f.
+pub fn str_index_func(s string, f fn (rune) bool) int {
+	mut i := 0
+	for r in s.runes() {
+		if f(r) {
+			return i
+		}
+		i += r.length_in_bytes()
+	}
+	return -1
+}
+
+pub fn str_last_index_func(s string, f fn (rune) bool) int {
+	mut last := -1
+	mut i := 0
+	for r in s.runes() {
+		if f(r) {
+			last = i
+		}
+		i += r.length_in_bytes()
+	}
+	return last
+}
+
+pub fn str_index_any(s string, chars string) int {
+	if chars == '' {
+		return -1
+	}
+	set := chars.runes()
+	mut i := 0
+	for r in s.runes() {
+		if r in set {
+			return i
+		}
+		i += r.length_in_bytes()
+	}
+	return -1
+}
+
+pub fn str_split_after(s string, sep string) []string {
+	if sep == '' {
+		return s.split('').map(it)
+	}
+	mut out := []string{}
+	mut rest := s
+	for {
+		i := rest.index(sep) or { break }
+		out << rest[..i + sep.len]
+		rest = rest[i + sep.len..]
+	}
+	out << rest
+	return out
+}
+
+// str_replace_n is strings.Replace with a run-time count (n < 0: all).
+pub fn str_replace_n(s string, old string, new string, n int) string {
+	if n < 0 {
+		return s.replace(old, new)
+	}
+	mut out := s
+	mut res := ''
+	mut k := 0
+	for k < n {
+		if old == '' {
+			break
+		}
+		i := out.index(old) or { break }
+		res += out[..i] + new
+		out = out[i + old.len..]
+		k++
+	}
+	return res + out
+}
+
+pub fn lookup_env(key string) (string, bool) {
+	env := os.environ()
+	if v := env[key] {
+		return v, true
+	}
+	return '', false
+}
+
+pub fn mkdir_temp(dir string, pattern string) !string {
+	base := if dir == '' { os.temp_dir() } else { dir }
+	for i in 0 .. 10000 {
+		name := pattern.replace('*', '') + (u64(time.now().unix_nano()) + u64(i)).str()
+		p := os.join_path(base, name)
+		if !os.exists(p) {
+			os.mkdir(p)!
+			return p
+		}
+	}
+	return error('mkdirtemp: cannot create directory')
+}
+
+pub fn is_not_exist(e IError) bool {
+	if e is none {
+		return false
+	}
+	m := e.msg()
+	return m.contains('no such file') || m.contains('does not exist') || m.contains('not exist')
+		|| m.contains('No such file')
+}
+
+pub fn is_exist(e IError) bool {
+	if e is none {
+		return false
+	}
+	m := e.msg()
+	return m.contains('file exists') || m.contains('already exists')
+}
+
+pub fn parse_bool(s string) !bool {
+	match s {
+		'1', 't', 'T', 'true', 'TRUE', 'True' { return true }
+		'0', 'f', 'F', 'false', 'FALSE', 'False' { return false }
+		else { return error('strconv.ParseBool: parsing ' + str_quote_go(s) + ': invalid syntax') }
+	}
+}
+
+fn str_quote_go(s string) string {
+	return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
+}
+
+pub fn setenv(key string, val string) ! {
+	if os.setenv(key, val, true) != 0 {
+		return error('setenv: invalid argument')
+	}
+}
+
+pub fn unsetenv(key string) ! {
+	if os.unsetenv(key) != 0 {
+		return error('unsetenv: invalid argument')
+	}
+}
+
+// atoi is strconv.Atoi with Go's error text.
+pub fn atoi(s string) !int {
+	v := parse_int(s, 10, 64) or { return error(err.msg().replace('strconv.ParseInt', 'strconv.Atoi')) }
+	return int(v)
+}
+
+// non_nil gives an empty slice a backing array so it is not Go-nil.
+pub fn non_nil[T](a []T) []T {
+	if isnil(a.data) {
+		return empty[T]()
+	}
+	return a
 }

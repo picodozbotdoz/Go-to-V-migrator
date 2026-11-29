@@ -3,7 +3,6 @@ module go_path_filepath
 
 import os
 
-pub const separator = `/`
 
 pub fn is_abs(path string) bool {
 	return path.starts_with('/')
@@ -365,4 +364,18 @@ pub fn rel(base string, targ string) !string {
 		return '.'
 	}
 	return parts.join('/')
+}
+
+pub const separator = `/`
+pub const list_separator = `:`
+
+pub fn split_list(path string) []string {
+	if path == '' {
+		return []string{}
+	}
+	return path.split(':')
+}
+
+pub fn volume_name(path string) string {
+	return ''
 }
