@@ -3,6 +3,7 @@
 module go_sync
 
 import sync
+import go2v
 
 pub struct Mutex {
 mut:
@@ -75,4 +76,28 @@ pub fn (mut w WaitGroup) done() {
 
 pub fn (mut w WaitGroup) wait() {
 	w.wg.wait()
+}
+
+// Pool is a simple free list (not per-thread). New is not supported.
+pub struct Pool {
+mut:
+	items []go2v.Any
+	mu    sync.Mutex
+}
+
+pub fn (mut p Pool) get() go2v.Any {
+	p.mu.lock()
+	defer {
+		p.mu.unlock()
+	}
+	if p.items.len == 0 {
+		return go2v.Any(go2v.Nil{})
+	}
+	return p.items.pop()
+}
+
+pub fn (mut p Pool) put(x go2v.Any) {
+	p.mu.lock()
+	p.items << x
+	p.mu.unlock()
 }

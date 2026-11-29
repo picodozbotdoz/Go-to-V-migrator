@@ -184,7 +184,7 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 						val = t.ifaceExtract(subj, st, obj.Type())
 					}
 				}
-				t.p("%s", t.defineLine(obj, val))
+				t.p("%s", t.ifaceBindLine(obj, val, val == subj))
 			}
 		}
 		t.stmtList(cc.Body)
@@ -199,7 +199,7 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 		t.ind++
 		if bind != nil {
 			if obj := t.info.Implicits[def]; obj != nil && t.usedIn(obj, def.Body) {
-				t.p("%s", t.defineLine(obj, subj))
+				t.p("%s", t.ifaceBindLine(obj, subj, true))
 			}
 		}
 		t.stmtList(def.Body)
@@ -235,4 +235,21 @@ func (t *pkgT) visiblePkgs() map[*types.Package]bool {
 	}
 	walk(t.pkg)
 	return t.visible
+}
+
+// ifaceBindLine declares a type-switch binding. Bindings that keep the
+// interface type are mut when the interface has mut methods, since fmt
+// verbs call String/Error implicitly.
+func (t *pkgT) ifaceBindLine(obj types.Object, val string, iface bool) string {
+	line := t.defineLine(obj, val)
+	if iface && !strings.HasPrefix(line, "mut ") {
+		if it, ok := obj.Type().Underlying().(*types.Interface); ok {
+			for i := 0; i < it.NumMethods(); i++ {
+				if t.ifaceMethodMut(it.Method(i)) {
+					return "mut " + line
+				}
+			}
+		}
+	}
+	return line
 }

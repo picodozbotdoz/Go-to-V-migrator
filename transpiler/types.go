@@ -13,6 +13,7 @@ var stdTypes = map[string]string{
 	"strings.Builder": "strings.Builder",
 	"time.Duration":   "i64",
 	"bytes.Buffer":    "strings.Builder",
+	"strings.Reader":  "go2v.StrReader",
 }
 
 func (t *pkgT) vType(tt types.Type) string {
@@ -259,6 +260,18 @@ func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 			return vt + "(" + s + ")"
 		}
 		if vt == "int" {
+			if b, ok := tt.(*types.Basic); ok && b.Info()&types.IsUntyped != 0 {
+				// V int is 32-bit: widen untyped constants that do not fit.
+				if i, ok := constant.Int64Val(v); ok && (i > 1<<31-1 || i < -1<<31) {
+					return "i64(" + s + ")"
+				} else if !ok {
+					if _, ok := constant.Uint64Val(v); ok {
+						return "u64(" + s + ")"
+					}
+					f, _ := constant.Float64Val(v)
+					return "f64(" + strconv.FormatFloat(f, 'g', -1, 64) + ")"
+				}
+			}
 			return s
 		}
 		if vt == "rune" {

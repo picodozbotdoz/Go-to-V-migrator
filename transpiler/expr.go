@@ -308,7 +308,12 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
 		recv := t.expr(x.X)
 		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal {
-			if _, isCall := ast.Unparen(x.X).(*ast.CallExpr); isCall && (t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m)) {
+			rx := ast.Unparen(x.X)
+			if u, ok := rx.(*ast.UnaryExpr); ok && u.Op == token.AND {
+				rx = ast.Unparen(u.X)
+			}
+			mutM := t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m) || (types.IsInterface(sel.Recv()) && t.ifaceMethodMut(m))
+			if _, isConv := t.info.Types[rx]; mutM && isConv && !t.addressable(rx) && !t.info.Types[rx].IsType() {
 				tmp := t.tmp("recv")
 				t.pre = append(t.pre, "mut "+tmp+" := "+recv)
 				recv = tmp
@@ -320,7 +325,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 }
 
 func (t *pkgT) needImportsFor(v string) {
-	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync."} {
+	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v."} {
 		if strings.Contains(v, m) && !strings.Contains(v, "."+m) {
 			t.imports[strings.TrimSuffix(m, ".")] = true
 		}
@@ -532,11 +537,12 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			if vt := t.vType(pt) + "("; types.IsInterface(pt) && strings.HasPrefix(s, vt) && strings.HasSuffix(s, ")") {
 				s = s[len(vt) : len(s)-1] // V cannot pass a conversion as mut
 			}
-			if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
+			inner := ast.Unparen(a)
+			if u, ok := inner.(*ast.UnaryExpr); ok && u.Op == token.AND {
 				s = t.expr(u.X)
+				inner = ast.Unparen(u.X)
 			}
-			switch ast.Unparen(a).(type) {
-			case *ast.CallExpr, *ast.CompositeLit:
+			if !t.addressable(inner) {
 				// V can only pass variables as mut
 				tmp := t.tmp("marg")
 				t.pre = append(t.pre, "mut "+tmp+" := "+s)
@@ -557,6 +563,9 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	from := t.typeOf(arg)
 	if tv := t.info.Types[c]; tv.Value != nil {
 		return t.constLit(tv.Value, tv.Type)
+	}
+	if t.info.Types[arg].IsNil() {
+		return t.zeroValue(to)
 	}
 	a := t.expr(arg)
 	tu := to.Underlying()
@@ -650,9 +659,16 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) == 1 {
 				return vt + "{}"
 			}
-			s := vt + "{len: " + t.expr(c.Args[1])
+			base := vt
+			if _, named := ty.(*types.Named); named {
+				base = "[]" + t.vType(u.Elem()) // V miscompiles Named{len: n}
+			}
+			s := base + "{len: " + t.expr(c.Args[1])
 			if len(c.Args) > 2 {
 				s += ", cap: " + t.expr(c.Args[2])
+			}
+			if base != vt {
+				return vt + "(" + s + "})"
 			}
 			return s + "}"
 		case *types.Map:
@@ -671,6 +687,9 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		switch ty.Underlying().(type) {
 		case *types.Struct:
 			return "&" + t.vType(ty) + "{}"
+		case *types.Slice, *types.Map, *types.Array:
+			t.imports["go2v"] = true
+			return "go2v.new_val[" + t.vType(ty) + "](" + t.zeroValue(ty) + ")"
 		}
 		return "&" + t.vType(ty) + "(" + t.zeroValue(ty) + ")"
 	case "delete":
@@ -731,7 +750,13 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		if _, ok := at.Underlying().(*types.Map); ok { // V maps and PMap both have clear()
 			return t.expr(c.Args[0]) + ".clear()"
 		}
-		return "for i_ in 0 .. " + t.expr(c.Args[0]) + ".len { " + t.expr(c.Args[0]) + "[i_] = " + t.zeroValue(at.Underlying().(*types.Slice).Elem()) + " }"
+		x := t.expr(c.Args[0])
+		if _, isSl := ast.Unparen(c.Args[0]).(*ast.SliceExpr); isSl {
+			tmp := t.tmp("cl")
+			t.pre = append(t.pre, "mut "+tmp+" := "+x)
+			x = tmp
+		}
+		return "for i_ in 0 .. " + x + ".len { " + x + "[i_] = " + t.zeroValue(at.Underlying().(*types.Slice).Elem()) + " }"
 	case "recover":
 		t.warn(c, "recover() is not supported; returns nil")
 		t.imports["go2v"] = true
@@ -1040,4 +1065,24 @@ func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
 		return false
 	}
 	return stdMutCalls[f.Pkg().Path()+"."+f.Name()]
+}
+
+// addressable reports whether e can be passed to a V mut parameter as is.
+func (t *pkgT) addressable(e ast.Expr) bool {
+	switch x := e.(type) {
+	case *ast.Ident:
+		_, isVar := t.info.Uses[x].(*types.Var)
+		return isVar
+	case *ast.SelectorExpr:
+		_, isPkg := t.info.Uses[identOf(x.X)].(*types.PkgName)
+		return !isPkg || t.info.Uses[x.Sel] != nil
+	case *ast.IndexExpr, *ast.StarExpr:
+		return true
+	}
+	return false
+}
+
+func identOf(e ast.Expr) *ast.Ident {
+	id, _ := e.(*ast.Ident)
+	return id
 }

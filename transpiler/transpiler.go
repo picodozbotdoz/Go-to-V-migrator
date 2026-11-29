@@ -326,7 +326,7 @@ func (t *pkgT) emitFile(f *ast.File) {
 		case *ast.GenDecl:
 			t.emitGenDecl(d, true)
 		case *ast.FuncDecl:
-			if d.Recv == nil && skipFuncs[t.pkg.Path()+"."+d.Name.Name] {
+			if t.skippedFunc(d) || d.Name.Name == "_" {
 				continue
 			}
 			if d.Recv == nil && d.Name.Name == "init" {
@@ -415,6 +415,9 @@ func pubIf(name string) string {
 
 func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	obj := t.info.Defs[ts.Name].(*types.TypeName)
+	if t.fn == nil && skipFuncs[t.pkg.Path()+"."+ts.Name.Name] {
+		return
+	}
 	name := t.objName(obj)
 	pub := "pub " // all types are pub: generic go2v helpers must be able to name them
 	if t.fn != nil {
@@ -774,7 +777,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		if t.copyParm[rv] && isPtr {
 			cp := rname + "_"
 			recv = strings.Replace(recv, rname+" ", cp+" ", 1)
-			copies = append(copies, fmt.Sprintf("mut %s := %s", rname, cp))
+			copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", rname, cp))
 		}
 	}
 	tparams := ""
@@ -890,7 +893,7 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 
 func (t *pkgT) aliasIfRef(v string, ty types.Type) string {
 	switch ty.Underlying().(type) {
-	case *types.Slice, *types.Map:
+	case *types.Slice, *types.Map, *types.Pointer:
 		return "unsafe { " + v + " }"
 	}
 	return v
@@ -1006,4 +1009,22 @@ func endsInfiniteFor(list []ast.Stmt) bool {
 	}
 	f, ok := last.(*ast.ForStmt)
 	return ok && f.Cond == nil
+}
+
+// skippedFunc reports whether d is listed in skipFuncs ("pkg.Func" or
+// "pkg.Type.Method").
+func (t *pkgT) skippedFunc(d *ast.FuncDecl) bool {
+	key := t.pkg.Path() + "."
+	if d.Recv != nil && len(d.Recv.List) == 1 {
+		rt := d.Recv.List[0].Type
+		if st, ok := rt.(*ast.StarExpr); ok {
+			rt = st.X
+		}
+		id, ok := rt.(*ast.Ident)
+		if !ok {
+			return false
+		}
+		key += id.Name + "."
+	}
+	return skipFuncs[key+d.Name.Name]
 }

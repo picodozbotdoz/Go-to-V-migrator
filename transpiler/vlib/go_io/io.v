@@ -30,3 +30,25 @@ pub fn read_all(mut r Reader) ![]u8 {
 	}
 	return out
 }
+
+pub interface ByteReader {
+mut:
+	read_byte() !u8
+}
+
+pub interface ByteScanner {
+mut:
+	read_byte() !u8
+	unread_byte() !
+}
+
+pub interface RuneReader {
+mut:
+	read_rune() !(rune, int)
+}
+
+pub interface RuneScanner {
+mut:
+	read_rune() !(rune, int)
+	unread_rune() !
+}

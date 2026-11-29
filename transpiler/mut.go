@@ -227,7 +227,7 @@ func (t *pkgT) analyzeMut() {
 // closures capture by reference, V by value, so these live in a heap box.
 func (t *pkgT) analyzeBoxes() {
 	// method values bound to a receiver require the type to live on the heap in V
-	t.heapTypes = map[types.Object]bool{}
+	t.heapTypes = t.prog.heapTypes
 	called := map[ast.Expr]bool{}
 	for _, f := range t.files {
 		ast.Inspect(f, func(n ast.Node) bool {
@@ -249,7 +249,7 @@ func (t *pkgT) analyzeBoxes() {
 	// escape checks reject storing such pointers unless the type is @[heap]
 	markStored := func(tt types.Type) {
 		if p, ok := tt.(*types.Pointer); ok {
-			if named, ok := p.Elem().(*types.Named); ok && named.Obj().Pkg() == t.pkg {
+			if named, ok := p.Elem().(*types.Named); ok && named.Obj().Pkg() != nil {
 				if _, isStruct := named.Underlying().(*types.Struct); isStruct {
 					t.heapTypes[named.Obj()] = true
 				}
@@ -353,6 +353,14 @@ func (t *pkgT) analyzeBoxes() {
 
 func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params map[types.Object]paramInfo) {
 	fun := ast.Unparen(c.Fun)
+	if t.isPrintCall(fun) {
+		// fmt calls String/Error implicitly
+		for _, a := range c.Args {
+			if t.fmtMethodMut(t.typeOf(a)) {
+				markContent(a)
+			}
+		}
+	}
 	// builtins
 	if id, ok := fun.(*ast.Ident); ok {
 		if b, ok := t.info.Uses[id].(*types.Builtin); ok {
@@ -404,6 +412,11 @@ func (t *pkgT) stdMethodMut(m *types.Func) bool {
 	if !ok || named.Obj().Pkg() == nil {
 		return false
 	}
+	if types.IsInterface(named) {
+		// shim interfaces declare their methods mut
+		pk := t.prog.pkgOf(named.Obj().Pkg())
+		return pk != nil && pk.Mode == modeShim
+	}
 	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
 		_, isPtr := sig.Recv().Type().(*types.Pointer)
 		return isPtr
@@ -451,4 +464,48 @@ func (t *pkgT) rootIdent(e ast.Expr) (*ast.Ident, bool) {
 			return nil, false
 		}
 	}
+}
+
+// isPrintCall reports whether fun is a fmt print function or the panic,
+// print or println builtin.
+func (t *pkgT) isPrintCall(fun ast.Expr) bool {
+	switch f := fun.(type) {
+	case *ast.Ident:
+		if b, ok := t.info.Uses[f].(*types.Builtin); ok {
+			switch b.Name() {
+			case "panic", "print", "println":
+				return true
+			}
+		}
+	case *ast.SelectorExpr:
+		if id, ok := f.X.(*ast.Ident); ok {
+			if pn, ok := t.info.Uses[id].(*types.PkgName); ok && pn.Imported().Path() == "fmt" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fmtMethodMut reports whether formatting a value of type tt calls a
+// mutating String or Error method.
+func (t *pkgT) fmtMethodMut(tt types.Type) bool {
+	if tt == nil {
+		return false
+	}
+	for _, name := range []string{"String", "Error"} {
+		obj, _, _ := types.LookupFieldOrMethod(tt, true, nil, name)
+		m, ok := obj.(*types.Func)
+		if !ok {
+			continue
+		}
+		if types.IsInterface(tt) {
+			if t.ifaceMethodMut(m) {
+				return true
+			}
+		} else if t.mutRecvMethods[m.Origin()] {
+			return true
+		}
+	}
+	return false
 }

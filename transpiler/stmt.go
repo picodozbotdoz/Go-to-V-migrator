@@ -264,6 +264,22 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
+		if !define && len(s.Rhs) == len(s.Lhs) && t.anyDeref(s.Lhs) {
+			// V rejects derefs in parallel assignment: go through temps
+			var tmps []string
+			for i, r := range s.Rhs {
+				tmp := t.tmp("pa")
+				tmps = append(tmps, tmp)
+				t.p("%s := %s", tmp, t.valueExpr(r, t.typeOf(s.Lhs[i]), true))
+			}
+			for i, l := range s.Lhs {
+				if id, ok := l.(*ast.Ident); ok && id.Name == "_" {
+					continue
+				}
+				t.emitStore(l, tmps[i])
+			}
+			return
+		}
 		for _, l := range s.Lhs {
 			lhs = append(lhs, t.lhsName(l, define))
 		}
@@ -659,7 +675,7 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 		}
 		var vs []string
 		for i, r := range results {
-			vs = append(vs, t.valueExpr(r, sig.Results().At(i).Type(), false))
+			vs = append(vs, t.retValue(r, sig.Results().At(i).Type(), len(results) > 1))
 		}
 		t.p("return %s", strings.Join(vs, ", "))
 		return
@@ -677,7 +693,7 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	errE := results[len(results)-1]
 	var vs []string
 	for i, r := range results[:len(results)-1] {
-		vs = append(vs, t.valueExpr(r, sig.Results().At(i).Type(), false))
+		vs = append(vs, t.retValue(r, sig.Results().At(i).Type(), len(results) > 2))
 	}
 	retVals := "return"
 	if len(vs) > 0 {
@@ -1624,4 +1640,22 @@ func (t *pkgT) condOperand(e ast.Expr) string {
 func isBasicU(tt types.Type) bool {
 	_, ok := tt.Underlying().(*types.Basic)
 	return ok
+}
+
+func (t *pkgT) anyDeref(lhs []ast.Expr) bool {
+	for _, l := range lhs {
+		if _, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// retValue renders a returned value. In V multi-returns, a pointer param
+// declared `mut x T` must be turned back into a reference explicitly.
+func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
+	if _, isPtr := rt.(*types.Pointer); isPtr && multi && t.derefdIdent(r) {
+		return "unsafe { " + t.vType(rt) + "(voidptr(&" + t.expr(r) + ")) }"
+	}
+	return t.valueExpr(r, rt, false)
 }

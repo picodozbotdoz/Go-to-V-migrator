@@ -75,6 +75,17 @@ var stdFuncs = map[string]string{
 	"math.IsNaN":                     "math.is_nan($0)",
 	"math.IsInf":                     "math.is_inf($0, $1)",
 	"math.Hypot":                     "math.hypot($0, $1)",
+	"math.Ldexp":                     "math.ldexp($0, $1)",
+	"math.Frexp":                     "math.frexp($0)",
+	"math.Float64bits":               "math.f64_bits($0)",
+	"math.Float64frombits":           "math.f64_from_bits($0)",
+	"math.Float32bits":               "math.f32_bits($0)",
+	"math.Float32frombits":           "math.f32_from_bits($0)",
+	"math.Signbit":                   "math.signbit($0)",
+	"math.Log2":                      "math.log2($0)",
+	"strconv.AppendInt":              "go2v.append_int($0, $1, $2)",
+	"strconv.UnquoteChar":            "go2v.unquote_char($0, $1)",
+	"strings.NewReader":              "go2v.new_str_reader($0)",
 	"os.Exit":                        "exit($0)",
 	"os.Getenv":                      "os.getenv($0)",
 	"os.ReadFile":                    "os.read_bytes($0)",
@@ -254,6 +265,11 @@ func (t *pkgT) applyTemplate(tmpl string, args []string) string {
 // stdMethods maps methods on stdlib types: "pkg.Type.Method" -> template,
 // $r is the receiver.
 var stdMethods = map[string]string{
+	"strings.Reader.ReadByte":     "$r.read_byte()",
+	"strings.Reader.UnreadByte":   "$r.unread_byte()",
+	"strings.Reader.ReadRune":     "$r.read_rune()",
+	"strings.Reader.UnreadRune":   "$r.unread_rune()",
+	"strings.Reader.Len":          "$r.len()",
 	"strings.Builder.WriteString": "$r.write_string($0)",
 	"strings.Builder.WriteByte":   "$r.write_u8($0)",
 	"strings.Builder.WriteRune":   "$r.write_rune($0)",
@@ -310,6 +326,8 @@ var stdResultFuncs = map[string]bool{
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
+	"strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
+	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 }
 

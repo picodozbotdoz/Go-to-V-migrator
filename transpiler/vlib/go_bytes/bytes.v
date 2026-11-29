@@ -63,3 +63,19 @@ pub fn contains(b []u8, subslice []u8) bool {
 pub fn trim_space(s []u8) []u8 {
 	return s.bytestr().trim_space().bytes()
 }
+
+pub fn trim_right(s []u8, cutset string) []u8 {
+	mut n := s.len
+	for n > 0 && cutset.contains_u8(s[n - 1]) {
+		n--
+	}
+	return s[..n]
+}
+
+pub fn trim_left(s []u8, cutset string) []u8 {
+	mut i := 0
+	for i < s.len && cutset.contains_u8(s[i]) {
+		i++
+	}
+	return s[i..]
+}

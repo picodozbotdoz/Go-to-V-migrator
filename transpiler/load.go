@@ -41,19 +41,40 @@ var translateStd = map[string]bool{
 	"go/ast":              true,
 	"go/parser":           true,
 	"go/build/constraint": true,
+	"go/constant":         true,
+	"math/bits":           true,
+	"internal/byteorder":  true,
+	"math/big":            true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
 // built on reflect). Nothing else in their packages depends on them.
 var skipFiles = map[string]bool{
 	"go/ast/print.go": true,
+	// math/rand and encoding support in math/big.
+	"math/big/prime.go":      true,
+	"math/big/floatmarsh.go": true,
+	"math/big/intmarsh.go":   true,
+	"math/big/ratmarsh.go":   true,
 }
 
-// skipFuncs lists std functions left out of translation because they need
+// skipFuncs lists std functions, methods (pkg.Type.Method) and types left out of translation because they need
 // OS facilities go2v does not map yet. Calling them from translated code
 // fails at V compile time.
 var skipFuncs = map[string]bool{
 	"go/parser.ParseDir": true,
+	// fmt.Formatter / fmt.Scanner and math/rand support in math/big.
+	"math/big.Float.Format":          true,
+	"math/big.Float.Scan":            true,
+	"math/big.Int.Format":            true,
+	"math/big.Int.Scan":              true,
+	"math/big.Rat.Scan":              true,
+	"math/big.Int.Rand":              true,
+	"math/big.nat.random":            true,
+	"math/big.writeMultiple":         true,
+	"math/big.byteReader":            true,
+	"math/big.byteReader.ReadByte":   true,
+	"math/big.byteReader.UnreadByte": true,
 }
 
 // Package is one Go package of a program.
@@ -96,6 +117,8 @@ func Load(dir string) (*Program, error) {
 		heapTypes: map[types.Object]bool{}}
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
+	// Pure-Go variants of std packages that otherwise use assembly.
+	p.ctxt.BuildTags = append(p.ctxt.BuildTags, "purego", "math_big_pure_go")
 	bp, err := p.ctxt.ImportDir(abs, 0)
 	if err != nil {
 		return nil, err
