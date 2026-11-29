@@ -65,6 +65,50 @@ func main() {
 	})
 	fmt.Println("once calls", calls)
 
+	// sync.OnceFunc: the returned wrapper runs the body once no matter how
+	// many times or from how many goroutines it is called
+	increment := sync.OnceFunc(func() {
+		mu2.Lock()
+		calls++
+		mu2.Unlock()
+	})
+	increment()
+	increment()
+	var wg4 sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg4.Add(1)
+		go func() {
+			defer wg4.Done()
+			increment()
+		}()
+	}
+	wg4.Wait()
+	fmt.Println("oncefunc calls", calls)
+
+	// sync.Mutex.TryLock: succeeds when free, fails while held, succeeds
+	// again after release; every step is sequenced by channel handoffs
+	var mu3 sync.Mutex
+	if mu3.TryLock() {
+		fmt.Println("trylock free: true")
+		mu3.Unlock()
+	}
+	held := make(chan bool)
+	release := make(chan bool)
+	unlocked := make(chan bool)
+	go func() {
+		mu3.Lock()
+		held <- true
+		<-release
+		mu3.Unlock()
+		unlocked <- true
+	}()
+	<-held
+	fmt.Println("trylock held:", !mu3.TryLock())
+	release <- true
+	<-unlocked
+	fmt.Println("trylock after unlock:", mu3.TryLock())
+	mu3.Unlock()
+
 	// sync.WaitGroup as the finish barrier; workers signal on a buffered
 	// channel whose len is read after Wait
 	var wg3 sync.WaitGroup
