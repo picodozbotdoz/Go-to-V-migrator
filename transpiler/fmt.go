@@ -1522,7 +1522,26 @@ func (t *pkgT) ensureQuoteHelper() {
 	t.addHelper("quote", `fn go2v_quote(s string) string {
 	mut b := []u8{}
 	b << u8(34)
-	for r in s.runes() {
+	mut i := 0
+	for i < s.len {
+		c0 := s[i]
+		if c0 >= 0x80 {
+			n := utf8_char_len(c0)
+			mut ok := n > 1 && i + n <= s.len
+			for j := 1; ok && j < n; j++ {
+				ok = s[i + j] & 0xc0 == 0x80
+			}
+			if !ok {
+				b << '\\x${c0:02x}'.bytes()
+				i++
+				continue
+			}
+			b << s[i..i + n].bytes()
+			i += n
+			continue
+		}
+		r := rune(c0)
+		i++
 		match r {
 			`+"`\"`"+` { b << '\\"'.bytes() }
 			`+"`\\\\`"+` { b << '\\\\'.bytes() }

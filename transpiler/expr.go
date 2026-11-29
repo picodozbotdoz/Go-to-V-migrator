@@ -647,6 +647,10 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		} else if _, named := t.typeOf(x.Y).(*types.Named); named {
 			r = "u64(" + r + ")" // V shifts need a plain integer count
 		}
+		if x.Op == token.SHR && t.vType(lt) == "rune" {
+			// V's rune is unsigned: Go's arithmetic shift needs the signed type
+			return "rune(i32(" + l + ") >> " + r + ")"
+		}
 	case token.LSS, token.GTR, token.LEQ, token.GEQ:
 		// V's rune is u32 while Go's rune is i32: order comparisons on a
 		// rune against a constant (e.g. NoPadding == -1 vs 0xff) must go
