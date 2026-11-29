@@ -1602,6 +1602,12 @@ func (t *pkgT) sigString(sig *types.Signature, withFn bool) string {
 // requires on functions with bodies.
 func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 	var ps []string
+	for i := 0; i < sig.Params().Len() && !named; i++ {
+		// V cannot parse an unnamed `&T` parameter after the first one
+		if i > 0 && strings.HasPrefix(t.vType(sig.Params().At(i).Type()), "&") {
+			named = true
+		}
+	}
 	for i := 0; i < sig.Params().Len(); i++ {
 		v := sig.Params().At(i)
 		ty := t.vType(v.Type())

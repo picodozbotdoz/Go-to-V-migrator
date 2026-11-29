@@ -105,6 +105,9 @@ var stdFuncs = map[string]string{
 	"os.UserHomeDir":                       "go2v.user_home_dir()",
 	"maps.Keys":                            "$0.keys()", // iter.Seq lowered to an array
 	"maps.Values":                          "$0.values()",
+	"crypto/subtle.ConstantTimeCompare":    "go2v.constant_time_compare($0, $1)",
+	"maps.Copy":                            "go2v.maps_copy(mut $0, $1)",
+	"maps.Clone":                           "$0.clone()",
 	"os.Exit":                              "exit($0)",
 	"os.Getenv":                            "os.getenv($0)",
 	"os.ReadFile":                          "os.read_bytes($0)",

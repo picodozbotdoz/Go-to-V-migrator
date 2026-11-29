@@ -2602,3 +2602,22 @@ pub fn parse_hex(s string) i64 {
 	}
 	return n
 }
+
+// constant_time_compare is crypto/subtle.ConstantTimeCompare.
+pub fn constant_time_compare(x []u8, y []u8) int {
+	if x.len != y.len {
+		return 0
+	}
+	mut v := u8(0)
+	for i in 0 .. x.len {
+		v |= x[i] ^ y[i]
+	}
+	return if v == 0 { 1 } else { 0 }
+}
+
+// maps_copy is maps.Copy.
+pub fn maps_copy[K, V](mut dst map[K]V, src map[K]V) {
+	for k, v in src {
+		dst[k] = v
+	}
+}

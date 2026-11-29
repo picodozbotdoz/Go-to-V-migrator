@@ -8,7 +8,7 @@ import (
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
 var stdMutCalls = map[string]bool{
-	"sort.Ints": true, "sort.Strings": true, "sort.Float64s": true, "sort.Slice": true,
+	"sort.Ints": true, "sort.Strings": true, "maps.Copy": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
@@ -56,6 +56,26 @@ func (t *pkgT) analyzeMut() {
 	t.mutRecvMethods = t.prog.mutRecv
 	t.funcValues = map[*types.Func]bool{}
 	t.mutParam = t.prog.mutParam
+	// V consts cannot hold fn literals: such package vars (often hooks other
+	// packages reassign, like zerolog.LevelFieldMarshalFunc) stay globals
+	for _, f := range t.files {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				vs := sp.(*ast.ValueSpec)
+				for i, v := range vs.Values {
+					if _, isLit := ast.Unparen(v).(*ast.FuncLit); isLit && i < len(vs.Names) {
+						if obj := t.info.Defs[vs.Names[i]]; obj != nil {
+							t.globals[obj] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	params := map[types.Object]paramInfo{}
 	var bodies []ast.Node
 	for _, f := range t.files {
@@ -98,9 +118,9 @@ func (t *pkgT) analyzeMut() {
 				return true
 			}
 			if fo, ok := t.info.Uses[id].(*types.Func); ok && fo.Pkg() == t.pkg {
-				if s := fo.Type().(*types.Signature); s.Recv() == nil {
-					t.funcValues[fo] = true
-				}
+				// functions and method values (mux.HandleFunc("/", s.handler))
+				// keep their V type: no mut params
+				t.funcValues[fo] = true
 			}
 			return true
 		})
