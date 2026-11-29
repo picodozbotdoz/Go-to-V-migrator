@@ -14,6 +14,12 @@ var stdTypes = map[string]string{
 	"time.Duration":   "i64",
 	"bytes.Buffer":    "strings.Builder",
 	"strings.Reader":  "go2v.StrReader",
+	"embed.FS":        "go2v.GoEmbedFS",
+	// io/fs is reduced to existence checks and name slices on embed.FS:
+	// fs.Stat yields a bool, fs.ReadDir yields []string of names, so
+	// FileInfo/DirEntry have no richer V representation.
+	"io/fs.FileInfo": "bool",
+	"io/fs.DirEntry": "string",
 }
 
 func (t *pkgT) vType(tt types.Type) string {
