@@ -50,6 +50,7 @@ func main() {
 	fT := "%T"
 	fUu := "%U"
 	fE := "%e"
+	fG := "%g"
 	fP2 := "%.2s"
 	fW5 := "%5s"
 	fPV := "%+v"
@@ -90,7 +91,7 @@ func main() {
 		},
 		{
 			fmt.Sprintf("%v|%f|%g|%T|%s|%+v|%y", fl, fl, fl, fl, fl, fl, fl),
-			fmt.Sprintf(fV, fl) + "|" + fmt.Sprintf("%f", fl) + "|" + fmt.Sprintf(fE, fl) + "|" + fmt.Sprintf(fT, fl) + "|" + fmt.Sprintf(fS, fl) + "|" + fmt.Sprintf(fPV, fl) + "|" + fmt.Sprintf(fY, fl),
+			fmt.Sprintf(fV, fl) + "|" + fmt.Sprintf("%f", fl) + "|" + fmt.Sprintf(fG, fl) + "|" + fmt.Sprintf(fT, fl) + "|" + fmt.Sprintf(fS, fl) + "|" + fmt.Sprintf(fPV, fl) + "|" + fmt.Sprintf(fY, fl),
 		},
 		{
 			fmt.Sprintf("%v|%T|%d|%c|%y", g, g, g, g, g),
