@@ -117,7 +117,14 @@ pub fn (mut m PMap[K, V]) clear() {
 pub fn pmap_of[K, V](keys []K, vals []V) &PMap[K, V] {
 	mut m := &PMap[K, V]{}
 	for i, k in keys {
-		m.set(k, vals[i])
+		// inline set: V 0.5.2 miscompiles the generic method call
+		// m.set(k, vals[i]) when pmap_of has several instantiations in one
+		// program (the key reaches set as (voidptr)&k).
+		p := mkey(k)
+		unsafe {
+			m.keys[p] = k
+			m.vals[p] = vals[i]
+		}
 	}
 	return m
 }
