@@ -152,6 +152,8 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 
 1. **Core transpiler** with golden tests (this milestone).
 2. **Self-hosting**: go2v translates itself and the V build passes the same tests.
+   Status: the self-transpile compiles under V (`scripts/selfhost_scorecard.sh`), but
+   the resulting binary still crashes at run time (`scripts/selfhost_loop.sh`: 0/100 goldens).
 3. **Concurrency, stdlib**: goroutines, channels, select (first-pass mapping exists),
    plus widening the shim/mapped std surface — `sync`, `sync/atomic`, `slices`, `cmp`,
    `io`, `bytes`, `path/filepath` and `container/heap` shims exist today but cover only

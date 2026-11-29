@@ -29,7 +29,7 @@ go test ./...                  # golden tests skip silently if V is missing
 scripts/golden.sh calc         # named program(s): transpile, run V, diff vs Go
 scripts/golden.sh --quick      # all golden programs: one build, PASS/FAIL table
 scripts/golden.sh              # no args: list the golden program names only
-scripts/status.sh              # fleet one-pager: single-run suite verdict + fail/skip summary + self-host scorecard trend (~2.5 min)
+scripts/status.sh              # one-pager: single-run suite verdict + fail/skip summary + self-host scorecard trend (~2.5 min)
 scripts/gate.sh                # pre-merge gate: vet + two forced full-suite runs, fail-on-skip, per-golden attribution, flaky-vs-deterministic split
 scripts/gate.sh --race         # gate plus a third run under -race
 scripts/determinism.sh [--passes N]   # byte-determinism audit across N independent transpile passes

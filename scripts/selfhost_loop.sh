@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# DRAFT (work/agent-05, for W1 to adopt/adapt at bring-up) — not wired into
-# any gate. Self-hosting golden loop: byte-diff the V output of the
-# self-hosted go2v against the reference (Go-built) go2v for golden programs.
+# Self-hosting golden loop (not wired into any gate yet): byte-diff the V
+# output of the self-hosted go2v against the reference (Go-built)
+# go2v for golden programs.
 #
 # Usage:
 #   scripts/selfhost_loop.sh SELFHOST_BIN                # all goldens
@@ -10,9 +10,9 @@
 #   V         path to the V compiler (default: `v` on PATH)
 #   LINES_MAX diff/error lines shown per failure (default: 12)
 #
-# Scratch state lives in scripts/.tmp/selfhost/ of THIS worktree (fleet
-# convention); TMPDIR follows the root-disk default so V's transient build
-# files stay off the shared tmpfs. Exits non-zero on any diff.
+# Scratch state lives in scripts/.tmp/selfhost/ of this worktree; TMPDIR
+# follows the root-disk default so V's transient build files stay off the shared
+# tmpfs. Exits non-zero on any diff.
 #
 # The self-hosted binary resolves its go:embed tree from
 # .go2v_data/transpiler/vlib relative to the CURRENT WORKING DIRECTORY

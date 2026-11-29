@@ -10,7 +10,7 @@ import (
 
 // TestMain keeps this package's scratch (per-run V caches, tcc objects) off
 // the shared /tmp tmpfs: bare `go test ./...` inherits the environment's
-// TMPDIR, and the default 2GB tmpfs has cramped under fleet-wide parallel
+// TMPDIR, and the default 2GB tmpfs has cramped under many parallel
 // runs (V-compiler SIGSEGVs were one symptom). scripts/golden.sh and
 // gate.sh already export their own TMPDIR; this covers direct go test.
 func TestMain(m *testing.M) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fleet status one-pager — the orchestrator's standing per-merge-wave command.
+# Status one-pager: quick suite verdict plus self-host scorecard trend.
 #
 # Fast suite signal: ONE forced `go test -count=1 -v ./transpiler/` run (unit
 # tests + every golden subtest on the serial harness) with fail/skip summary.
@@ -17,7 +17,7 @@ cd "$(dirname "$0")/.."
 TMPBASE="$PWD/scripts/.tmp"
 mkdir -p "$TMPBASE"
 
-echo "== fleet status =="
+echo "== status =="
 echo "   commit:     $(git rev-parse --short HEAD) $(git log -1 --format=%s | cut -c1-70)"
 echo "   last merge: $(git log -1 --format='%h %s' --merges | cut -c1-70)"
 echo "   go: $(go version 2>/dev/null | awk '{print $3}')   V: $("$V" version 2>/dev/null || echo 'MISSING')"

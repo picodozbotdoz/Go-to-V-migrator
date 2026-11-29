@@ -66,7 +66,7 @@ fi
 runs=()
 transients=""
 # segv_names <log>: golden subtests whose V run died with SIGSEGV (exit 139) —
-# the known V-compiler transient under fleet load; solo reruns pass.
+# the known V-compiler transient under heavy parallel load; solo reruns pass.
 segv_names() {
   local log=$1 cur=""
   while IFS= read -r line; do
@@ -220,7 +220,7 @@ for r in "${runs[@]}"; do
     echo "   note: $label — typecheck + 'cannot copy map' matches the known"
     echo "         refMaps-reset flake signature (TranspileDir resets the"
     echo "         package-global refMaps while parallel goldens translate;"
-    echo "         fixed by per-Program state, W1 queue)."
+    echo "         since fixed by per-Program state)."
   fi
 done
 

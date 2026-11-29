@@ -3,7 +3,7 @@
 # private temp dirs and diff the generated .v trees byte-for-byte.
 #
 # A diff means go2v output depends on process state (Go map iteration order or
-# worse) — a fleet-level bug even when all tests pass, because the failing
+# worse) — a real bug even when all tests pass, because the failing
 # generation only appears under some schedulers. Keep or restore byte
 # stability before adding more language features.
 #
