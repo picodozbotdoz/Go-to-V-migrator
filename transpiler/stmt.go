@@ -10,8 +10,6 @@ import (
 	"unicode/utf8"
 )
 
-func newBuf() *bytes.Buffer { return &bytes.Buffer{} }
-
 func decodeRune(s string) (rune, int) { return utf8.DecodeRuneInString(s) }
 
 func (t *pkgT) stmtList(list []ast.Stmt) {
@@ -37,7 +35,7 @@ func (t *pkgT) stmt(s ast.Stmt) {
 		t.emitAssign(s)
 	case *ast.IncDecStmt:
 		if ix, ok := ast.Unparen(s.X).(*ast.IndexExpr); ok {
-			if _, pm := isPMap(t.typeOf(ix.X)); pm {
+			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 				op := "+"
 				if s.Tok.String() == "--" {
 					op = "-"
@@ -330,7 +328,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		t.p("%s &= ~(%s)", t.expr(s.Lhs[0]), t.expr(s.Rhs[0]))
 	default:
 		if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
-			if _, pm := isPMap(t.typeOf(ix.X)); pm {
+			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 				op := strings.TrimSuffix(s.Tok.String(), "=")
 				t.pmapStore(ix, t.expr(ix)+" "+op+" ("+t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)+")")
 				return
@@ -445,7 +443,7 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 		return false
 	}
 	if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
-		if _, pm := isPMap(t.typeOf(ix.X)); pm {
+		if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 			return false // PMap reads return copies
 		}
 	}
@@ -496,7 +494,7 @@ func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) 
 	m := t.expr(r.X)
 	k := t.valueExpr(r.Index, mt.Key(), false)
 	vl, okl := s.Lhs[0], s.Lhs[1]
-	if _, pm := isPMap(mt); pm {
+	if _, pm := t.isPMap(mt); pm {
 		lv, lo := t.lhsName(vl, define), t.lhsName(okl, define)
 		op := "="
 		if define && (t.isNewDef(vl) || t.isNewDef(okl)) {
@@ -704,7 +702,7 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 	} else {
 		saved := t.out
 		savedInd := t.ind
-		t.out = newBuf()
+		t.out = &bytes.Buffer{}
 		t.ind = savedInd + 1
 		if t.fn.errRename == nil {
 			t.fn.errRename = map[types.Object]string{}
@@ -1025,7 +1023,7 @@ func (t *pkgT) simpleStmt(s ast.Stmt) (string, bool) {
 	}
 	saved := t.out
 	savedInd := t.ind
-	t.out = newBuf()
+	t.out = &bytes.Buffer{}
 	t.ind = 0
 	t.stmt(s)
 	out := strings.TrimSpace(t.out.String())
@@ -1124,7 +1122,7 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			t.p("%sfor %s, %s in %s {", lbl, k, v, x)
 		}
 	case *types.Map:
-		if _, pm := isPMap(xt); pm {
+		if _, pm := t.isPMap(xt); pm {
 			pk := t.tmp("pk")
 			vv := v
 			if vv == "_" && k == "_" {
@@ -1641,7 +1639,7 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 			at = pt
 		}
 		mutArg := sig != nil && i < sig.Params().Len() && t.mutParam[sig.Params().At(i)] && !t.copyParm[sig.Params().At(i)]
-		if _, pm := isPMap(t.typeOf(a)); pm {
+		if _, pm := t.isPMap(t.typeOf(a)); pm {
 			mutArg = true // PMap operations take a mut receiver
 		}
 		if mutArg {
