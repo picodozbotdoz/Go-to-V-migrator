@@ -100,6 +100,7 @@ var stdFuncs = map[string]string{
 	"os.MkdirAll":                          "os.mkdir_all($0)",
 	"os.Mkdir":                             "os.mkdir($0)",
 	"os.Remove":                            "os.rm($0)",
+	"os.Stat":                              "os.stat($0)",
 	"os.TempDir":                           "os.temp_dir()",
 	"os.ReadDir":                           "go2v_read_dir_os($0)",
 	"path.Base":                            "go2v_path_base($0)",
@@ -390,7 +391,10 @@ var stdMethods = map[string]string{
 	// os.ReadDir/fs.ReadDir map to name slices (os.ReadDir reduces to
 	// go2v_read_dir_os, io/fs.ReadDir to Go2vEmbedFS.read_dir); DirEntry
 	// methods therefore render on plain strings.
-	"io/fs.DirEntry.Name":      "$v",
+	"io/fs.DirEntry.Name": "$v",
+	// os.Stat maps to V's single-result os.stat; FileInfo.IsDir reads the
+	// V Stat file type (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo).
+	"io/fs.FileInfo.IsDir":     "($r.get_filetype() == .directory)",
 	"strings.Replacer.Replace": "$r.replace($0)",
 	"embed.FS.ReadFile":        "$r.read_file($0)",
 }
@@ -439,12 +443,14 @@ var stdResultFuncs = map[string]bool{
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
+	"os.Stat": true,
 }
 
 // stdZero gives zero values for stdlib types.
 var stdZero = map[string]string{
 	"strings.Builder": "strings.new_builder(0)",
 	"bytes.Buffer":    "strings.new_builder(0)",
+	"io/fs.FileInfo":  "false",
 }
 
 func hasTemplate(key string) bool {
