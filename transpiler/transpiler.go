@@ -935,16 +935,11 @@ func sortedNames(m map[string]bool) []string {
 
 // go2vEmbedFSHelper is the inline V type backing embed.FS variables. It
 // covers the io/fs surface go2v-mapped code uses: ReadFile (method form),
-// fs.Stat, fs.ReadDir and fs.DirEntry.Name (mapped to stat/read_dir/name).
+// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir; fs.ReadDir
+// returns sorted names so fs.DirEntry.Name renders as the string itself).
 const go2vEmbedFSHelper = `pub struct Go2vEmbedFS {
 pub:
 	root string
-}
-
-pub struct Go2vEmbedEntry {
-pub:
-	name   string
-	is_dir bool
 }
 
 pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
@@ -960,19 +955,12 @@ pub fn (efs Go2vEmbedFS) stat(name string) !bool {
 	return error('stat ' + name + ': file does not exist')
 }
 
-pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]Go2vEmbedEntry {
+pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]string {
 	mut ns := os.ls(os.join_path(efs.root, dir)) or {
 		return error('open ' + dir + ': file does not exist')
 	}
 	ns.sort()
-	mut out := []Go2vEmbedEntry{}
-	for n in ns {
-		out << Go2vEmbedEntry{
-			name: n
-			is_dir: os.is_dir(os.join_path(efs.root, dir, n))
-		}
-	}
-	return out
+	return ns
 }
 
 `

@@ -16,10 +16,11 @@ var stdTypes = map[string]string{
 	"strings.Reader":  "go2v.StrReader",
 	// go:embed: valid in packages that declare an embed.FS variable, whose
 	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
-	// FileInfo maps to bool because Go2vEmbedFS.stat reports existence.
+	// FileInfo maps to bool because Go2vEmbedFS.stat reports existence;
+	// DirEntry reduces to its name (read_dir returns sorted names).
 	"embed.FS":       "Go2vEmbedFS",
 	"io/fs.FS":       "Go2vEmbedFS",
-	"io/fs.DirEntry": "Go2vEmbedEntry",
+	"io/fs.DirEntry": "string",
 	"io/fs.FileInfo": "bool",
 	"io/fs.FileMode": "u32",
 }

@@ -381,9 +381,10 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Truncate":       "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":          "$v[0..$v.len]",
 	"bytes.Buffer.Reset":          "$r.clear()",
-	// go:embed: DirEntry values are Go2vEmbedEntry structs (see
-	// go2vEmbedFSHelper in transpiler.go).
-	"io/fs.DirEntry.Name":      "$r.name",
+	// os.ReadDir/fs.ReadDir map to name slices (os.ReadDir reduces to
+	// go2v_read_dir_os, io/fs.ReadDir to Go2vEmbedFS.read_dir); DirEntry
+	// methods therefore render on plain strings.
+	"io/fs.DirEntry.Name":      "$v",
 	"strings.Replacer.Replace": "$r.replace($0)",
 	"embed.FS.ReadFile":        "$r.read_file($0)",
 }

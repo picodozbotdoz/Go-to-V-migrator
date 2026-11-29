@@ -68,7 +68,20 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 				if t.isShim(pn.Imported().Path()) && !hasTemplate(key) {
 					return true
 				}
-				return stdResultFuncs[key]
+				if stdResultFuncs[key] {
+					return true
+				}
+				// A mapped call without a rewrite template falls through to
+				// the plain mod.fn(...) form; the V counterpart of a
+				// Go error return is a result (an unwritten go/build shim,
+				// a V builtin), so two-value assignments must lower to
+				// or-blocks. Calls WITH a template keep the explicit
+				// stdResultFuncs decision (fmt and errors.New discard
+				// errors on purpose).
+				if t.isMapped(pn.Imported().Path()) && !hasTemplate(key) {
+					return true
+				}
+				return false
 			}
 		}
 		if s := t.info.Selections[sel]; s != nil {
@@ -77,7 +90,16 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 				if t.isShim(named.Obj().Pkg().Path()) && stdMethods[key] == "" {
 					return true
 				}
-				return stdResultFuncs[key]
+				if stdResultFuncs[key] {
+					return true
+				}
+				// mapped method without a rewrite template: same rule as
+				// mapped functions above (go/build.Context.ImportDir and
+				// friends lower to or-blocks, not V tuple assignments)
+				if t.isMapped(named.Obj().Pkg().Path()) && stdMethods[key] == "" && !hasTemplate(key) {
+					return true
+				}
+				return false
 			}
 		}
 	}
