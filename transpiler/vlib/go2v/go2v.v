@@ -162,6 +162,15 @@ pub fn unref2[I, T](x I) &T {
 }
 
 
+// err_is mirrors errors.Is for the mapped error world: identity falls back
+// to message equality (V error values are created fresh per call site).
+pub fn go2v_err_is(e IError, target IError) bool {
+	if e is none || target is none {
+		return e is none && target is none
+	}
+	return e.msg() == target.msg()
+}
+
 // is_error reports whether x holds a V builtin error value.
 pub fn is_error(x Any) bool {
 	return x is IError

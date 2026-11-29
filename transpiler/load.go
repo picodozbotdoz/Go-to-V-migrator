@@ -53,6 +53,7 @@ var translateStd = map[string]bool{
 	"container/list":        true,
 	"text/tabwriter":        true,
 	"text/scanner":          true,
+	"path":                  true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
