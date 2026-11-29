@@ -173,7 +173,16 @@ func (p *Program) pkgTOf(tp *types.Package) *pkgT {
 	return p.tOf[tp]
 }
 
+// extShims maps non-std import paths that have a hand-written V module in
+// vlib/ to that module's name (translating them needs OS facilities).
+var extShims = map[string]string{
+	"golang.org/x/sys/unix": "x_sys_unix",
+}
+
 func (p *Program) modeOf(bp *build.Package) pkgMode {
+	if extShims[bp.ImportPath] != "" {
+		return modeShim
+	}
 	if !bp.Goroot || translateStd[bp.ImportPath] {
 		return modeTranslate
 	}
@@ -203,7 +212,9 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 		return "main"
 	}
 	var base string
-	if bp.Goroot {
+	if m := extShims[bp.ImportPath]; m != "" {
+		base = m
+	} else if bp.Goroot {
 		base = stdVMod(bp.ImportPath)
 	} else {
 		name := path.Base(bp.ImportPath)
@@ -212,7 +223,7 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 			// module after its directory instead.
 			name = path.Base(bp.Dir)
 		}
-		base = safeIdent(snake(strings.ReplaceAll(name, "-", "_")))
+		base = safeIdent(snake(strings.NewReplacer("-", "_", ".", "_").Replace(name))) // gopkg.in/yaml.v3
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
 		}

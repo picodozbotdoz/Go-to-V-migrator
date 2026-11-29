@@ -2575,3 +2575,9 @@ pub fn mkdir_all(path string, perm u32) ! {
 		return err
 	}
 }
+
+// Stringer is fmt.Stringer (Go String methods translate to str).
+pub interface Stringer {
+	str() string
+	go2v_stringer() // see stringerOnly in transpiler.go
+}

@@ -23,6 +23,7 @@ var stdTypes = map[string]string{
 	"io/fs.FileInfo": "go2v.FileInfo",
 	"io/fs.FileMode": "u32",
 	"os.File":        "go2v.File",
+	"fmt.Stringer":   "go2v.Stringer",
 }
 
 func (t *pkgT) vType(tt types.Type) string {

@@ -656,6 +656,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		for _, l := range plain {
 			t.p("%s", l)
 		}
+		if stringerOnly(u) {
+			t.p("go2v_stringer()")
+		}
 		if len(mutMs) > 0 {
 			t.ind--
 			t.p("mut:")
@@ -1240,6 +1243,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		name = overrideName
 	}
 	recv := ""
+	recvBase := ""
 	var copies []string
 	if sig.Recv() != nil {
 		rv := sig.Recv()
@@ -1258,6 +1262,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			}
 			base = t.objName(named.Obj()) + "[" + strings.Join(ps, ", ") + "]"
 		}
+		recvBase = base
 		primRecv := false
 		if named0, ok := derefType(rt).(*types.Named); ok {
 			_, isBasic := named0.Underlying().(*types.Basic)
@@ -1385,6 +1390,15 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.ind--
 	t.p("}")
 	t.p("")
+	if sig.Recv() != nil && name == "str" && isStringMethod(obj) {
+		// marks implementers of String-only interfaces (see stringerOnly)
+		mrecv := "_ " + recvBase
+		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+			mrecv = "_ &" + recvBase
+		}
+		t.p("pub fn (%s) go2v_stringer() {}", mrecv)
+		t.p("")
+	}
 	t.fn = nil
 }
 
@@ -1732,4 +1746,19 @@ func endsSelect(list []ast.Stmt) bool {
 	}
 	_, ok := st.(*ast.SelectStmt)
 	return ok
+}
+
+// isStringMethod reports a `String() string` method.
+func isStringMethod(f *types.Func) bool {
+	sig, ok := f.Type().(*types.Signature)
+	return ok && f.Name() == "String" && sig.Params().Len() == 0 && sig.Results().Len() == 1 &&
+		types.Identical(sig.Results().At(0).Type(), types.Typ[types.String])
+}
+
+// stringerOnly reports an interface whose method set is just String() string.
+// V counts builtin types (with their builtin str()) as implementers of such an
+// interface and miscompiles their string conversions, so the V interface gets
+// a marker method that only translated String methods provide.
+func stringerOnly(u *types.Interface) bool {
+	return u.NumMethods() == 1 && isStringMethod(u.Method(0))
 }

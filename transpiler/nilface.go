@@ -72,6 +72,10 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 		t.p("}")
 		t.p("")
 	}
+	if stringerOnly(u) {
+		t.p("%sfn (_ %s) go2v_stringer() {}", pub, nm)
+		t.p("")
+	}
 }
 
 // ifaceConv converts V expression v of interface type from to interface
