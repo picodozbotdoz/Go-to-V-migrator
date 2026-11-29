@@ -26,6 +26,14 @@ pub interface Go2vErrIs {
 	is_(err IError) bool
 }
 
+// Go2vUnwrap1 matches single-child wrappers: go2v renders fmt.Errorf with
+// exactly one %w verb as Go2vWrapErr1, whose Go counterpart implements
+// Unwrap() error. Multi-%w wrappers and Unwrap() []error types do NOT
+// implement it - Go's errors.Unwrap returns nil for those.
+pub interface Go2vUnwrap1 {
+	unwrap1() IError
+}
+
 // is_checker_of reports target's Is method, if it has one.
 fn is_checker_of(target IError) ?Go2vErrIs {
 	t := target
@@ -161,4 +169,19 @@ pub fn as_[T](e IError) ?T {
 		}
 	}
 	return none
+}
+
+// unwrap mirrors errors.Unwrap: the single wrapped error of e, or nil.
+// Only single-unwrap nodes qualify (fmt.Errorf with exactly one %w);
+// slice-form wrappers and joined errors yield nil, matching Go (which
+// consults Unwrap() error only).
+pub fn unwrap(e IError) IError {
+	if e is none {
+		return IError(none)
+	}
+	c := e
+	if c is Go2vUnwrap1 {
+		return c.unwrap1()
+	}
+	return IError(none)
 }
