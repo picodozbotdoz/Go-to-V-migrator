@@ -14,6 +14,10 @@
 set -u
 cd "$(dirname "$0")/.."
 mkdir -p .tmp scripts/.tmp
+# Keep V's transient build temp off the shared tmpfs (same hardening as
+# gate.sh/golden.sh).
+export TMPDIR="${TMPDIR:-$PWD/scripts/.tmp/tmp}"
+mkdir -p "$TMPDIR"
 V=${V:-v}
 PREV=scripts/.tmp/selfhost-prev.txt
 
@@ -44,7 +48,10 @@ if [ $vrc -eq 0 ]; then
 else
   echo "   V compile (.tmp/selfout): FAIL (exit $vrc)"
   lasterr=$(echo "$errlines" | grep ': error:' | tail -1)
-  [ -z "$lasterr" ] && lasterr=$(echo "$errlines" | tail -1)
+  # Normalize volatile temp paths in cc backend errors so the watcher compares
+  # substance, not the randomly-named build dir.
+  lasterr=$(echo "$lasterr" | sed 's#^\(cc\): .*/\(v_[0-9]*\)/#cc: <TMP>/\2/#; s#selfout\.[A-Z0-9]*\.tmp\.c#selfout.<HASH>.tmp.c#')
+  [ -z "$lasterr" ] && lasterr=$(echo "$errlines" | grep ': error:' | tail -1)
   [ -z "$lasterr" ] && lasterr=$(tail -1 .tmp/self-vbuild.log)
   echo "   last error line: $lasterr"
   echo "$errlines" | grep -oE '^[^ :]+\.v:[0-9]+' | cut -d: -f1 | sort -u > .tmp/self-errfiles.txt
