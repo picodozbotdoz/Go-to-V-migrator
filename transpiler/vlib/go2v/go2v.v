@@ -1770,3 +1770,14 @@ pub fn reslice[T](a []T, lo int, hi int) []T {
 	b := unsafe { *(&[]T(&arr)) }
 	return b[lo..hi]
 }
+
+// empty returns a non-nil empty slice (Go's make([]T, 0) or []T{}): V's
+// empty arrays have no backing store, which go2v reads as a nil slice.
+pub fn empty[T]() []T {
+	mut a := []T{}
+	unsafe {
+		mut arr := &array(&a)
+		arr.data = malloc(1)
+	}
+	return a
+}

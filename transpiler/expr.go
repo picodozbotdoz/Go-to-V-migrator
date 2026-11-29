@@ -702,6 +702,14 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 			}
 			return "true"
 		}
+		if _, isSl := tt.Underlying().(*types.Slice); isSl {
+			// a nil slice has no backing array; make([]T, 0) and []T{}
+			// get one (go2v.empty) so the distinction survives
+			if eq {
+				return "isnil(" + s + ".data)"
+			}
+			return "!isnil(" + s + ".data)"
+		}
 		return s + ".len " + op + " 0"
 	case *types.Interface:
 		if n := t.nilIface(tt); n != "" {
@@ -1096,6 +1104,14 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) == 1 {
 				return vt + "{}"
 			}
+			if isConstZero(t.info.Types[c.Args[1]]) && (len(c.Args) == 2 || isConstZero(t.info.Types[c.Args[2]])) {
+				t.imports["go2v"] = true
+				e := "go2v.empty[" + t.elemType(u.Elem()) + "]()"
+				if _, named := ty.(*types.Named); named {
+					return vt + "(" + e + ")"
+				}
+				return e
+			}
 			base := vt
 			if _, named := ty.(*types.Named); named {
 				base = "[]" + t.vType(u.Elem()) // V miscompiles Named{len: n}
@@ -1144,7 +1160,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		if hasTypeParam(dt.Elem()) {
 			tps = "[" + strings.Join(typeParamNames(dt.Elem()), ", ") + "]"
 		}
-		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), tps, elem, elem))
+		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tif n > 0 && u64(dst.data) > u64(src.data) {\n\t\t// overlapping move to higher addresses (Go copy is memmove)\n\t\tfor i := n - 1; i >= 0; i-- {\n\t\t\tdst[i] = src[i]\n\t\t}\n\t\treturn n\n\t}\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), tps, elem, elem))
 		src := t.expr(c.Args[1])
 		if b, ok := t.typeOf(c.Args[1]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
 			src += ".bytes()"
@@ -1272,7 +1288,12 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		return t.vType(ty) + "{" + strings.Join(parts, ", ") + "}"
 	case *types.Slice:
 		if len(cl.Elts) == 0 {
-			return t.vType(ty) + "{}"
+			t.imports["go2v"] = true
+			e := "go2v.empty[" + t.elemType(u.Elem()) + "]()" // non-nil, like Go
+			if _, named := ty.(*types.Named); named {
+				return t.vType(ty) + "(" + e + ")"
+			}
+			return e
 		}
 		if hasKeys(cl) {
 			return t.keyedArray(cl, u.Elem(), ty, -1)
@@ -1706,4 +1727,8 @@ func (t *pkgT) mayPassLen(x *ast.SliceExpr) bool {
 		return h.Name == "n" || strings.Contains(strings.ToLower(h.Name), "cap")
 	}
 	return false
+}
+
+func isConstZero(tv types.TypeAndValue) bool {
+	return tv.Value != nil && tv.Value.ExactString() == "0"
 }
