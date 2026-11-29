@@ -97,7 +97,9 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 }
 
 // implementerNames lists the V match names of all translated named types
-// implementing interface iface. V cannot match an interface value against
+// implementing interface iface. Both the value and the pointer form of an
+// implementer are listed (pointer holders carry their wrapper's type index,
+// so its name is the wrapper). V cannot match an interface value against
 // another interface type, so such cases enumerate concrete types instead.
 func (t *pkgT) implementerNames(iface types.Type) []string {
 	it := iface.Underlying().(*types.Interface)
@@ -117,8 +119,37 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
 				continue
 			}
+			if it.Empty() {
+				for _, ptr := range []bool{false, true} {
+					var name string
+					if ptr {
+						if box := t.ptrBoxName(types.NewPointer(tn.Type())); box != "" {
+							name = box
+						} else {
+							continue
+						}
+					} else {
+						name = t.matchTypeName(tn.Type())
+					}
+					if !seen[name] {
+						seen[name] = true
+						out = append(out, name)
+					}
+				}
+				continue
+			}
 			if !types.Implements(tn.Type(), it) && !types.Implements(types.NewPointer(tn.Type()), it) {
 				continue
+			}
+			if !types.Implements(tn.Type(), it) {
+				// pointer-only implementer: the wrapper carries the index
+				if box := t.ptrBoxName(types.NewPointer(tn.Type())); box != "" {
+					if !seen[box] {
+						seen[box] = true
+						out = append(out, box)
+					}
+					continue
+				}
 			}
 			name := t.matchTypeName(tn.Type())
 			if !seen[name] {

@@ -18,6 +18,335 @@ import (
 
 const fwdRecv = "r0_" // forwarder receiver name; params shadowed to p<i>_
 
+// Pointer wrappers ("boxes").
+//
+// V reports the value type index for interface values holding either a T
+// value or a &T pointer, so the two forms were indistinguishable: type
+// switches dropped `case T` next to `case *T`, %T guessed *T, and mixed
+// == compared field-wise. Converting pointers now boxes them in a
+// generated wrapper (Go2vPtrBox_W{p: &w}) with forwarding methods for the
+// full method set of *W, giving each form its own type index while
+// preserving dispatch and mutation. Fixed arrays cannot be boxed by V at
+// all ("cannot cast a fixed array"), so they convert through Go2vArrBox.
+// Wrapper declarations live in the pointee's OWNING package so the type
+// index is program-wide (see emitAll/assemble in transpiler.go).
+
+// ptrBoxName returns the qualified V name of the generated pointer wrapper
+// for p (*T), emitting the declaration into T's owning package. It returns
+// "" when pointers of this type keep the legacy representation: shim or
+// mapped pointees, interfaces, errors, type parameters, and basic types
+// (no owning package: their boxes are per converting package).
+func (t *pkgT) ptrBoxName(p *types.Pointer) string {
+	el := types.Unalias(p.Elem())
+	if b, ok := el.(*types.Basic); ok && b.Kind() != types.UnsafePointer {
+		// basic pointees have no owning package: the box is declared in
+		// the converting package (cross-package *basic switches in other
+		// packages keep the legacy representation)
+		vn := basicV(b)
+		name := "Go2vPtrBox" + vn
+		key := "pbox_" + name + "|" + t.pkg.Path()
+		if _, done := t.helpers[key]; done {
+			return name
+		}
+		t.addHelper(key, "")
+		t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
+		return name
+	}
+	nt, ok := el.(*types.Named)
+	if !ok || isErrorType(el) || types.IsInterface(el) {
+		return ""
+	}
+	if nt.TypeArgs().Len() == 0 && nt.TypeParams().Len() > 0 {
+		// uninstantiated generic origin: no concrete wrapper
+		return ""
+	}
+	if opk := nt.Obj().Pkg(); opk == nil || nt.Obj().Parent() == nil || nt.Obj().Parent() != opk.Scope() {
+		// hoisted anonymous types (AnonN, generated PMaps) are named per
+		// package context, so a wrapper name cannot be canonical; they keep
+		// the legacy representation
+		return ""
+	}
+	if _, prenamed := t.nm.names[nt.Obj()]; !prenamed {
+		// not named by assignPackage (created lazily during emission, e.g.
+		// PMap instantiations): names would differ per computing package
+		return ""
+	}
+	opk := nt.Obj().Pkg()
+	if opk == nil || !t.translatedPkg(opk) {
+		return ""
+	}
+	// t.objName resolves through the shared program namer (types are
+	// prenamed by assignPackage), so local is identical in every computing
+	// package and unique per owner module (Error_ vs Error__ stay distinct
+	// under mangleUpper, unlike under snake-cased mangle)
+	// t.objName resolves through the shared program namer (types are
+	// prenamed by assignPackage), so local is identical in every computing
+	// package and unique per owner module (Error_ vs Error__ stay distinct,
+	// unlike under snake-cased mangle). The box name keeps only letters,
+	// digits and underscores of local: type arguments render as [int] etc.
+	local := t.objName(nt.Obj()) + t.typeArgs(nt)
+	var sb strings.Builder
+	for _, r := range local {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+			sb.WriteRune(r)
+		}
+	}
+	name := "Go2vPtrBox" + sb.String()
+	key := "pbox_" + name + "|" + opk.Path()
+	owner := t
+	if opk != t.pkg {
+		name = t.modRef(opk) + "." + name
+		if ot := t.prog.pkgTOf(opk); ot != nil {
+			owner = ot
+		}
+	}
+	if _, done := owner.helpers[key]; done {
+		return name
+	}
+	owner.addHelper(key, "")
+	var b strings.Builder
+	b.WriteString("pub struct " + stripMod(name) + " {\npub mut:\n\tp &" + local + " = unsafe { nil }\n}\n")
+	// forward the full method set of *W, including methods promoted
+	// through embedded fields, so the wrapper satisfies every interface
+	// *W satisfies
+	ms := types.NewMethodSet(types.NewPointer(nt))
+	for i := 0; i < ms.Len(); i++ {
+		sel := ms.At(i)
+		m, ok := sel.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() {
+			continue // unexported foreign methods cannot be named
+		}
+		sig := m.Type().(*types.Signature)
+		params, args, fok := t.forwardParams(sig, "b")
+		if !fok {
+			continue // method signatures referencing unmapped types
+		}
+		mut := t.mutRecvMethods[m.Origin()]
+		recv := "(b " + stripMod(name) + ")"
+		if mut {
+			recv = "(mut b " + stripMod(name) + ")"
+		}
+		// embedding path from W to the method's receiver
+		path := []string{"b.p"}
+		var cur types.Type = nt
+		broken := false
+		for _, d := range sel.Index()[:len(sel.Index())-1] {
+			st2, sok := cur.Underlying().(*types.Struct)
+			if !sok || d >= st2.NumFields() {
+				broken = true
+				break
+			}
+			f := st2.Field(d)
+			path = append(path, t.objName(f))
+			cur = f.Type()
+			if p2, pok := cur.(*types.Pointer); pok {
+				cur = p2.Elem()
+			}
+		}
+		if broken {
+			continue
+		}
+		ret := ""
+		if sig.Results().Len() > 0 {
+			ret = "return "
+		}
+		b.WriteString("fn " + recv + " " + t.objName(m) + "(" + params + ")" + t.resultString(sig) + " {\n\t" + ret + strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")\n}\n")
+	}
+	owner.hoisted = append(owner.hoisted, b.String())
+	return name
+}
+
+// stripMod drops a module qualifier from a generated box name for use
+// inside its owning module.
+func stripMod(name string) string {
+	if i := strings.LastIndex(name, "."); i >= 0 {
+		return name[i+1:]
+	}
+	return name
+}
+
+// qualifiedBox qualifies a generated declaration name for use from the
+// current package when the declaration was emitted into another package.
+func (t *pkgT) qualifiedBox(name string, owner *pkgT) string {
+	if owner == nil || owner.pkg == t.pkg {
+		return name
+	}
+	return t.modRef(owner.pkg) + "." + name
+}
+
+// pptrHelper returns the name of a generated %p helper for interface type
+// tt: pointer holders unwrap their wrapper (the wrapped pointer is the
+// printed address), everything else keeps go2v.ikey identity.
+func (t *pkgT) pptrHelper(tt types.Type) string {
+	tt = types.Unalias(tt)
+	iface, ok := tt.Underlying().(*types.Interface)
+	if !ok || iface.Empty() {
+		// the empty interface has every type as implementer; %p on such
+		// holders keeps go2v.ikey identity (documented limitation)
+		return ""
+	}
+	name := "go2v_pptr_" + mangle(t.vType(tt))
+	if _, done := t.helpers[name]; done {
+		return name
+	}
+	t.imports["go2v"] = true
+	t.addHelper(name, "")
+	iv := t.vType(tt)
+	var b strings.Builder
+	implementers, ptrs := t.implementerTypes(iface)
+	for i, nt := range implementers {
+		if !ptrs[i] {
+			continue
+		}
+		box := t.ptrBoxName(types.NewPointer(nt))
+		if box == "" {
+			continue
+		}
+		b.WriteString("\tif x.type_idx() == typeof[" + box + "]().idx {\n\t\treturn unsafe { voidptr(go2v.unbox2[" + iv + ", " + box + "](x).p) }\n\t}\n")
+	}
+	b.WriteString("\treturn go2v.ikey(x)\n")
+	t.helpers[name] = "fn " + name + "(x " + iv + ") voidptr {\n" + b.String() + "}\n"
+	return name
+}
+
+// forwardParams renders the parameter list of sig (mirroring paramList's
+// copy/mut forms) and the matching argument list, renaming any parameter
+// that collides with recvName. ok is false when a parameter or result type
+// is not nameable in V (e.g. types of mapped-only packages), which callers
+// treat as "skip this method".
+func (t *pkgT) forwardParams(sig *types.Signature, recvName string) (string, string, bool) {
+	var ps, as []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		v := sig.Params().At(i)
+		if !t.typeNameable(v.Type()) {
+			return "", "", false
+		}
+		variadic := sig.Variadic() && i == sig.Params().Len()-1
+		ty := t.vType(v.Type())
+		if variadic {
+			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
+		}
+		nm := ""
+		if v.Name() != "" && v.Name() != "_" {
+			nm = safeIdent(snake(v.Name()))
+		}
+		if nm == "" || nm == recvName {
+			nm = fmt.Sprintf("p%d_", i)
+		}
+		switch {
+		case t.copyParm[v]:
+			// the method reassigns a copy; forwarding by value preserves
+			// its V contract, so no mut anywhere
+		case t.mutParam[v]:
+			// the method takes the pointee by mutable value: deref
+			// pointer parameter types and mark both form and argument
+			if p, pok := v.Type().(*types.Pointer); pok && !variadic {
+				ty = t.vType(p.Elem())
+			}
+			nm = "mut " + nm
+		}
+		if variadic {
+			as = append(as, "..."+nm)
+		} else {
+			as = append(as, nm)
+		}
+		ps = append(ps, nm+" "+ty)
+	}
+	for i := 0; i < sig.Results().Len(); i++ {
+		if !t.typeNameable(sig.Results().At(i).Type()) {
+			return "", "", false
+		}
+	}
+	return strings.Join(ps, ", "), strings.Join(as, ", "), true
+}
+
+// typeNameable reports whether every named type inside tt can be rendered
+// in V: translated and shim packages are fine, mapped packages only when
+// they have a hand-written V mapping for the type (e.g. strings.Builder).
+func (t *pkgT) typeNameable(tt types.Type) bool {
+	switch x := tt.(type) {
+	case *types.Named:
+		if x.Obj().Pkg() == nil {
+			return true
+		}
+		pp := t.prog.pkgOf(x.Obj().Pkg())
+		if pp == nil {
+			return false
+		}
+		if pp.Mode == modeTranslate {
+			return true
+		}
+		if _, mapped := stdTypes[x.Obj().Pkg().Path()+"."+x.Obj().Name()]; mapped {
+			return true
+		}
+		return false
+	case *types.Pointer:
+		return t.typeNameable(x.Elem())
+	case *types.Slice:
+		return t.typeNameable(x.Elem())
+	case *types.Array:
+		return t.typeNameable(x.Elem())
+	case *types.Map:
+		return t.typeNameable(x.Key()) && t.typeNameable(x.Elem())
+	case *types.Chan:
+		return t.typeNameable(x.Elem())
+	case *types.Signature:
+		for i := 0; i < x.Params().Len(); i++ {
+			if !t.typeNameable(x.Params().At(i).Type()) {
+				return false
+			}
+		}
+		for i := 0; i < x.Results().Len(); i++ {
+			if !t.typeNameable(x.Results().At(i).Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return true
+}
+
+// arrBoxName returns the qualified V name of the generated fixed-array box
+// for tt, declaring it in the current package, or "" for slices.
+func (t *pkgT) arrBoxName(tt *types.Array) string {
+	name := "Go2vArrBox" + mangle(t.vType(tt))
+	key := "arrbox_" + name
+	if _, done := t.helpers[key]; done {
+		return name
+	}
+	t.addHelper(key, "")
+	t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tv "+t.vType(tt)+"\n}\n")
+	return name
+}
+
+// boxWrap renders the boxed conversion of expression s of pointer or fixed
+// array type st, or "" when st converts directly. The literal is wrapped in
+// unsafe{} when s itself contains none: V refuses storing references to
+// possibly-stack objects in heap structs outside unsafe blocks, but rejects
+// nested unsafe blocks, and go2v already places unsafe{} around exactly the
+// aliasing sub-expressions that need it.
+func (t *pkgT) boxWrap(st types.Type, s string) string {
+	var inner string
+	switch x := st.(type) {
+	case *types.Pointer:
+		if name := t.ptrBoxName(x); name != "" {
+			inner = name + "{p: " + s + "}"
+		}
+	case *types.Array:
+		inner = t.arrBoxName(x) + "{v: " + s + "}"
+	}
+	if inner == "" {
+		return ""
+	}
+	if strings.Contains(s, "unsafe {") {
+		return inner
+	}
+	return "unsafe { " + inner + " }"
+}
+
 // ifaceTemplate is a hoisted generic anonymous interface (the anonymous
 // constraint of a generic function). Later anonymous interfaces that match
 // its shape with the type parameters substituted become instantiations of
@@ -258,51 +587,36 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	}
 	t.addHelper(key, "")
 	sig := m.Type().(*types.Signature)
+	params, args, ok := t.forwardParams(sig, fwdRecv)
+	if !ok {
+		return // method signatures referencing unmapped types
+	}
 	mut := t.mutRecvMethods[m.Origin()]
 	// the receiver form follows the forwarded method's mutability
 	recv := fmt.Sprintf("(%s %s)", fwdRecv, t.vType(nt))
 	if mut {
 		recv = fmt.Sprintf("(mut %s %s)", fwdRecv, t.vType(nt))
 	}
-	// parameters, mirroring sigString2 naming; shadowed params renamed
-	var ps, as []string
-	for i := 0; i < sig.Params().Len(); i++ {
-		v := sig.Params().At(i)
-		ty := t.vType(v.Type())
-		if sig.Variadic() && i == sig.Params().Len()-1 {
-			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
-		}
-		nm := ""
-		if v.Name() != "" && v.Name() != "_" {
-			nm = safeIdent(snake(v.Name()))
-		}
-		if nm == "" || nm == fwdRecv {
-			nm = fmt.Sprintf("p%d_", i)
-		}
-		if sig.Variadic() && i == sig.Params().Len()-1 {
-			as = append(as, "..."+nm)
-		} else {
-			as = append(as, nm)
-		}
-		ps = append(ps, nm+" "+ty)
-	}
-	// the embedding path to the promoted method
+	// the embedding path to the promoted method, re-checked defensively
 	path := []string{fwdRecv}
 	var cur types.Type = nt
 	for _, d := range idx[:len(idx)-1] {
-		st2 := cur.Underlying().(*types.Struct)
+		st2, ok2 := cur.Underlying().(*types.Struct)
+		if !ok2 || d >= st2.NumFields() {
+			return
+		}
 		f := st2.Field(d)
 		path = append(path, t.objName(f))
 		cur = f.Type()
-		if p, ok := cur.(*types.Pointer); ok {
+		if p, okp := cur.(*types.Pointer); okp {
 			cur = p.Elem()
 		}
 	}
-	call := strings.Join(path, ".") + "." + t.objName(m) + "(" + strings.Join(as, ", ") + ")"
+	call := strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
 	ret := ""
 	if sig.Results().Len() > 0 {
 		ret = "return "
 	}
 	body := "\t" + ret + call + "\n"
-	t.helpers[key] = fmt.Sprintf("fn %s %s %s {\n%s}\n", recv, t.objName(m), "("+strings.Join(ps, ", ")+")"+t.resultString(sig), body)
+	t.helpers[key] = fmt.Sprintf("fn %s %s %s {\n%s}\n", recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
 }
