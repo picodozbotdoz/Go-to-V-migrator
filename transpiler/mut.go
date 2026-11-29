@@ -13,14 +13,20 @@ var stdMutCalls = map[string]bool{
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
-	"io.Reader.Read":         true, // shim interface: read(mut p []u8)
-	"os.File.Read":           true,
-	"fmt.Fprintf":            true, // the writer's Write
-	"fmt.Fprintln":           true,
-	"fmt.Fprint":             true,
-	"slices.Grow":            true, // shim: extends the slice with zero elements
-	"io.WriterTo.WriteTo":    true, // shim interface: write_to(mut w Writer) !i64
-	"io.ReaderFrom.ReadFrom": true, // shim interface: read_from(mut r Reader) !i64
+	"io.Reader.Read":             true, // shim interface: read(mut p []u8)
+	"os.File.Read":               true,
+	"net.Conn.Read":              true,
+	"net/http.Handler.ServeHTTP": true, // shim interface: serve_http(mut w ResponseWriter, r &Request)
+	"net.TCPConn.Read":           true,
+	"io.ReadCloser.Read":         true,
+	"io.ReadWriter.Read":         true,
+	"io.ReadWriteCloser.Read":    true,
+	"fmt.Fprintf":                true, // the writer's Write
+	"fmt.Fprintln":               true,
+	"fmt.Fprint":                 true,
+	"slices.Grow":                true, // shim: extends the slice with zero elements
+	"io.WriterTo.WriteTo":        true, // shim interface: write_to(mut w Writer) !i64
+	"io.ReaderFrom.ReadFrom":     true, // shim interface: read_from(mut r Reader) !i64
 }
 
 // stdMutMethods lists stdlib methods with mutable receivers.
@@ -493,6 +499,9 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 				}
 			}
 		}
+	}
+	if len(c.Args) > 0 && t.shimMutCall(c) {
+		markContent(c.Args[0]) // e.g. conn.Read(buf) on a shim interface
 	}
 	// arguments passed to mut params
 	sig, ok := t.info.Types[c.Fun].Type.(*types.Signature)

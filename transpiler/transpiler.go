@@ -181,6 +181,16 @@ func TranspileDir(dir string) (*Result, error) {
 	// Exported package variables become V `__global`s, which V cannot make
 	// pub: cross-module reads go through pub accessor functions.
 	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeShim {
+			// shims opt in by defining the getter (e.g. http.DefaultClient)
+			scope := pk.Types.Scope()
+			for _, nm := range scope.Names() {
+				if v, ok := scope.Lookup(nm).(*types.Var); ok && ast.IsExported(nm) && shimHasFn(pk.VMod, "go2v_g_"+safeIdent(snake(nm))) {
+					prog.globalFns[v] = true
+				}
+			}
+			continue
+		}
 		if pk.Mode != modeTranslate {
 			continue
 		}
@@ -779,7 +789,8 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		if f.Embedded() {
-			if _, ok := f.Type().(*types.Pointer); ok {
+			if _, ok := f.Type().(*types.Pointer); ok || types.IsInterface(f.Type()) {
+				// (V cannot embed interfaces either)
 				ptrEmbeds = append(ptrEmbeds, f)
 			} else {
 				embeds = append(embeds, f)

@@ -193,6 +193,21 @@ func (p *Program) modeOf(bp *build.Package) pkgMode {
 	return modeMapped
 }
 
+// shimHasFn reports whether the shim module defines `pub fn name(`.
+func shimHasFn(vmod, name string) bool {
+	ents, err := fs.ReadDir(vlib, "vlib/"+vmod)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+		if err == nil && strings.Contains(string(b), "pub fn "+name+"(") {
+			return true
+		}
+	}
+	return false
+}
+
 func hasShim(vmod string) bool {
 	_, err := fs.Stat(vlib, "vlib/"+vmod)
 	return err == nil

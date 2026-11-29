@@ -169,8 +169,8 @@ func (t *pkgT) assignPackage() {
 				continue
 			}
 			et := f.Type()
-			if _, isPtr := et.(*types.Pointer); isPtr {
-				// embedded pointer fields are plain reference fields named
+			if _, isPtr := et.(*types.Pointer); isPtr || types.IsInterface(et) {
+				// embedded pointer (and interface) fields are plain reference fields named
 				// like regular fields (see fieldName)
 				if _, done := n.names[f]; !done {
 					n.names[f] = fieldName(f)
@@ -192,7 +192,7 @@ func fieldName(f *types.Var) string {
 		// Embedded pointer fields are emitted as plain reference fields
 		// (V embeds always hold values), and V field names must be
 		// snake_case, so they take the regular field name.
-		if _, ok := f.Type().(*types.Pointer); ok {
+		if _, ok := f.Type().(*types.Pointer); ok || types.IsInterface(f.Type()) {
 			return safeIdent(snake(f.Name()))
 		}
 		// V embeds by type name.

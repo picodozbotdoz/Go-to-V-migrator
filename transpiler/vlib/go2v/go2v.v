@@ -2581,3 +2581,24 @@ pub interface Stringer {
 	str() string
 	go2v_stringer() // see stringerOnly in transpiler.go
 }
+
+// parse_hex reads a hexadecimal count (HTTP chunk sizes); -1 when invalid.
+pub fn parse_hex(s string) i64 {
+	if s.len == 0 {
+		return -1
+	}
+	mut n := i64(0)
+	for c in s {
+		d := if c >= `0` && c <= `9` {
+			i64(c - `0`)
+		} else if c >= `a` && c <= `f` {
+			i64(c - `a` + 10)
+		} else if c >= `A` && c <= `F` {
+			i64(c - `A` + 10)
+		} else {
+			return -1
+		}
+		n = n * 16 + d
+	}
+	return n
+}
