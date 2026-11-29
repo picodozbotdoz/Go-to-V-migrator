@@ -92,6 +92,12 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 - Self-reslices (`x = x[:n]`) go through a `go2v_reslice_*` helper that extends with zero
   elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
   would panic (`hi > cap`) the helper extends silently.
+- V's `rune` is unsigned: Go `int32` maps to V `i32`, and `rune` order comparisons and
+  `>>` go through `i32`. Other arithmetic on negative runes may still differ.
+- V maps are values: a map aliased through a local (`m := x.f; ...; x.f = m`) only keeps Go
+  semantics for the lazy-allocation idiom, which becomes a reference map (PMap).
+- Interface assertions to implementers in packages that import the asserting one go through
+  hooks those packages register at module init.
 - Partial results returned together with a non-nil error are dropped (V results carry either).
 - `fmt.Errorf`'s `%w` builds the wrap chain only on the static path; dynamic (non-constant)
   format strings render `%w` leaf-only like `%v`, and a nil `%w` operand is tolerated.
@@ -152,8 +158,8 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 
 1. **Core transpiler** with golden tests (this milestone).
 2. **Self-hosting**: go2v translates itself and the V build passes the same tests.
-   Status: the self-transpile compiles under V (`scripts/selfhost_scorecard.sh`), but
-   the resulting binary still crashes at run time (`scripts/selfhost_loop.sh`: 0/100 goldens).
+   Status: done. The V-built go2v translates all 100 goldens byte-identically to the
+   Go-built one (`scripts/selfhost_loop.sh <v-built go2v>`: 0/100 differ).
 3. **Concurrency, stdlib**: goroutines, channels, select (first-pass mapping exists),
    plus widening the shim/mapped std surface — `sync`, `sync/atomic`, `slices`, `cmp`,
    `io`, `bytes`, `path/filepath` and `container/heap` shims exist today but cover only
