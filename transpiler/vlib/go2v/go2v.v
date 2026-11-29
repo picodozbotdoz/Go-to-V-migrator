@@ -1211,14 +1211,3 @@ pub fn (r &GoReplacer) replace(s string) string {
 	return s.replace_each(r.pairs)
 }
 
-// chsend performs a Go channel send: `ch <- v` panics with
-// "send on closed channel" when ch is closed. V's send operator silently
-// drops sends on closed channels, which would diverge from Go, so go2v
-// lowers send statements to this helper. Select send arms stay inline
-// (V's select syntax cannot call helpers) and remain divergent there.
-pub fn chsend[T](ch chan T, v T) {
-	if ch.closed {
-		panic('send on closed channel')
-	}
-	ch <- v
-}

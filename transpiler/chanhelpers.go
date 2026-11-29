@@ -17,15 +17,37 @@ func (t *pkgT) sendValue(e ast.Expr) string {
 	return s
 }
 
-// emitSend lowers a Go send statement to the go2v.chsend runtime helper,
-// which restores Go's send-on-closed-channel panic (V's send operator
-// silently drops sends on closed channels). Spawned-function bodies emit
-// their sends through this same statement path, so `go`-routed channels
-// are covered too. Select send arms cannot call helpers and stay inline;
-// they remain divergent on closed channels.
+// chSendHelper is emitted into each package that sends on a channel.
+// V's send operator silently drops sends on closed channels while Go
+// panics with "send on closed channel" (exit 1), and the divergence
+// reaches stdout because Go never runs statements after the send.
+// It lives in the using package rather than the go2v shim because V
+// 0.5.2 miscompiles unrelated code in a build whenever the copied shim
+// carries a chan-generic function that some program never instantiates.
+const chSendHelper = `// go2v_chsend performs a Go channel send: ch <- v panics with
+// "send on closed channel" when ch is closed (V's send operator would
+// silently drop it, diverging from Go).
+fn go2v_chsend[T](ch chan T, v T) {
+	if ch.closed {
+		panic('send on closed channel')
+	}
+	ch <- v
+}
+`
+
+// ensureChSendHelper registers the send-on-closed helper in this package.
+func (t *pkgT) ensureChSendHelper() {
+	t.addHelper("chsend", chSendHelper)
+}
+
+// emitSend lowers a Go send statement through go2v_chsend, which restores
+// Go's send-on-closed panic. Spawned-function bodies emit their sends
+// through this same statement path, so go-routed channels are covered
+// too. Select send arms cannot call helpers and stay inline; they remain
+// divergent on closed channels.
 func (t *pkgT) emitSend(s *ast.SendStmt) {
-	t.imports["go2v"] = true
-	t.p("go2v.chsend(%s, %s)", t.expr(s.Chan), t.expr(s.Value))
+	t.ensureChSendHelper()
+	t.p("go2v_chsend(%s, %s)", t.expr(s.Chan), t.expr(s.Value))
 }
 
 // isPlainIdent reports whether s is a bare V identifier (no dots, no digits
