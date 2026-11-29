@@ -696,6 +696,7 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 		delete(t.fn.errRename, pat.errObj)
 		body := t.out.String()
 		t.out = saved
+		t.ind = savedInd
 		rhs = c + " or {\n" + body + strings.Repeat("\t", savedInd) + "}"
 	}
 	if len(vals) == 0 {
