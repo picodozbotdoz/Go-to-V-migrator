@@ -122,6 +122,7 @@ type Program struct {
 
 	// state shared by all package translations (keyed by globally unique objects)
 	names         map[types.Object]string
+	tOf           map[*types.Package]*pkgT // translator of each translated package (wrapper injection)
 	mutRecv       map[*types.Func]bool
 	mutParam      map[types.Object]bool
 	copyParm      map[types.Object]bool
@@ -141,7 +142,7 @@ func Load(dir string) (*Program, error) {
 		return nil, err
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
-		names: map[types.Object]string{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
+		names: map[types.Object]string{}, tOf: map[*types.Package]*pkgT{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
 		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{},
 		refMaps: map[string]bool{}, ifaceMethods: map[string]bool{},
 		anyKeyStructs: map[string]*types.Named{}, anyKeyIfaces: map[string]types.Type{}}
@@ -166,6 +167,12 @@ func Load(dir string) (*Program, error) {
 
 func isStdPath(path string) bool {
 	return !strings.Contains(strings.SplitN(path, "/", 2)[0], ".")
+}
+
+// tOf returns the translator of a translated package (nil otherwise), so
+// helpers can be injected into their owning package's output.
+func (p *Program) pkgTOf(tp *types.Package) *pkgT {
+	return p.tOf[tp]
 }
 
 func (p *Program) modeOf(bp *build.Package) pkgMode {

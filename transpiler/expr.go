@@ -82,6 +82,12 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			t.imports["go2v"] = true
 			return t.vType(target) + "(go2v.FnVal{p: voidptr(" + s + ")})"
 		}
+		// pointers and fixed arrays convert through generated boxes so
+		// their dynamic type is distinguishable from the value form (and
+		// because V cannot box fixed arrays at all)
+		if cvt := t.boxWrap(st, s); cvt != "" {
+			return t.vType(target) + "(" + cvt + ")"
+		}
 		if vt := t.vType(target); !strings.HasPrefix(s, vt+"(") {
 			if _, isID := e.(*ast.Ident); isID {
 				if _, ptr := st.Underlying().(*types.Pointer); !ptr {
@@ -992,6 +998,11 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		}
 	}
 	if types.IsInterface(to) && !isErrorType(to) {
+		// pointers and fixed arrays box through wrappers so the dynamic
+		// type is distinguishable (see ifacehelpers.go)
+		if cvt := t.boxWrap(from, a); cvt != "" {
+			return t.vType(to) + "(" + cvt + ")"
+		}
 		return t.vType(to) + "(" + a + ")"
 	}
 	if isErrorType(to) {
