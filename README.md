@@ -118,7 +118,9 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   the pointer identity. (Pure `error == error` and mixed error/concrete comparisons
   otherwise match Go.)
 - Go `uint` and `uint64` both map to V `u64`, so the two types are not distinguishable
-  at run time inside interfaces (same `%T`/`type_idx`).
+  at run time inside interfaces (same `%T`/`type_idx`); content-keyed `map[any]V` keys
+  collapse the same way (one entry for `uint(5)` and `uint64(5)` where Go keeps two),
+  as do NaN float keys (NaN != NaN in Go, string-equal in V).
 - `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
   for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
 - Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
