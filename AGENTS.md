@@ -51,7 +51,7 @@ The `go test` golden suite is **serial** (~1.5-2.5 min): `TranspileDir` resets p
 ## Golden tests are the contract
 
 Every behavioral change needs a golden test: a Go program in `testdata/golden/<name>/` whose V output must produce **byte-identical stdout** to `go run` (enforced by `transpiler/golden_test.go` and `scripts/golden.sh`). Multi-package tests live under `testdata/golden/pkgs/`.
-Test-data imports resolve relative to the main package's dir: multi-package goldens must mirror `testdata/golden/pkgs/` exactly — `main.go` at the golden dir root, sibling subpackage dirs, module-path imports.
+Multi-package goldens: copy import paths from `testdata/golden/pkgs/main.go`, never from doc prose — import paths must match go.mod's module path in CASE as well as spelling (`github.com/picodozbotdoz/go-to-v-migrator`, lowercase v); a wrong-case import fails the build with "case-insensitive import collision" (layout is otherwise `main.go` at the golden dir root plus sibling subpackage dirs).
 
 ## Known constraints (see README "Known gaps" for the full list)
 
