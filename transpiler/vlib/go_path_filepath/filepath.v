@@ -119,3 +119,190 @@ pub fn ext(path string) string {
 	}
 	return ''
 }
+
+// to_slash is filepath.ToSlash (identity on Unix).
+pub fn to_slash(path string) string {
+	return path
+}
+
+// match_ is filepath.Match on one slash-separated pattern (Unix: backslash
+// escapes, [^...] negation). Malformed classes never match, which only
+// matters for patterns go2v never generates.
+pub fn match_(pattern string, name string) !bool {
+	return match_seg(pattern, name)
+}
+
+fn match_seg(pattern string, name string) bool {
+	mut pi := 0
+	mut ni := 0
+	for pi < pattern.len {
+		mut pc := pattern[pi]
+		if pc == `*` {
+			for pi < pattern.len && pattern[pi] == `*` {
+				pi++
+			}
+			if pi == pattern.len {
+				return true
+			}
+			for k := ni; k <= name.len; k++ {
+				if match_seg(pattern[pi..], name[k..]) {
+					return true
+				}
+			}
+			return false
+		}
+		if ni >= name.len {
+			return false
+		}
+		if pc == `?` {
+			ni++
+			pi++
+			continue
+		}
+		if pc == `[` {
+			mut j := pi + 1
+			mut neg := false
+			if j < pattern.len && pattern[j] == `^` {
+				neg = true
+				j++
+			}
+			if j < pattern.len && pattern[j] == `]` {
+				j++
+			}
+			for j < pattern.len && pattern[j] != `]` {
+				j++
+			}
+			if j >= pattern.len {
+				return false
+			}
+			class := pattern[pi + 1..j]
+			mut hit := class_contains(class, name[ni])
+			if neg {
+				hit = !hit
+			}
+			if !hit {
+				return false
+			}
+			pi = j + 1
+			ni++
+			continue
+		}
+		if pc == `\\` {
+			pi++
+			if pi >= pattern.len {
+				return false
+			}
+			pc = pattern[pi]
+		}
+		if name[ni] != pc {
+			return false
+		}
+		ni++
+		pi++
+	}
+	return ni == name.len
+}
+
+fn class_contains(class string, c u8) bool {
+	mut i := 0
+	for i < class.len {
+		lo := class[i]
+		if i + 2 < class.len && class[i + 1] == `-` {
+			hi := class[i + 2]
+			if c >= lo && c <= hi {
+				return true
+			}
+			i += 3
+			continue
+		}
+		if c == lo {
+			return true
+		}
+		i++
+	}
+	return false
+}
+
+fn has_meta(p string) bool {
+	for c in p {
+		if c == `*` || c == `?` || c == `[` {
+			return true
+		}
+	}
+	return false
+}
+
+// glob is filepath.Glob: absolute-ized patterns, per-segment matching over
+// sorted directory listings, sorted results.
+pub fn glob(pattern string) ![]string {
+	mut pat := pattern
+	if !pat.starts_with('/') {
+		pat = os.join_path(os.getwd(), pat)
+	}
+	segs := pat.split('/')
+	mut out := []string{}
+	glob_from('/', segs[1..], mut out)
+	out.sort()
+	return out
+}
+
+fn glob_from(prefix string, segs []string, mut out []string) {
+	if segs.len == 0 {
+		out << prefix
+		return
+	}
+	seg := segs[0]
+	rest := segs[1..]
+	if !has_meta(seg) {
+		glob_from(join_child(prefix, seg), rest, mut out)
+		return
+	}
+	mut ents := os.ls(prefix) or { return }
+	ents.sort()
+	for e in ents {
+		if match_seg(seg, e) {
+			glob_from(join_child(prefix, e), rest, mut out)
+		}
+	}
+}
+
+fn join_child(prefix string, child string) string {
+	if prefix == '/' {
+		return '/' + child
+	}
+	return os.join_path(prefix, child)
+}
+
+// rel is filepath.Rel for two cleaned paths of the same absoluteness.
+pub fn rel(base string, targ string) !string {
+	base_c := clean(base)
+	targ_c := clean(targ)
+	if is_abs(base_c) != is_abs(targ_c) {
+		return error("Rel: can't make ${targ} relative to ${base}")
+	}
+	if base_c == targ_c {
+		return '.'
+	}
+	if targ_c.starts_with(base_c + '/') {
+		return targ_c[(base_c.len + 1)..]
+	}
+	base_parts := base_c.split('/')
+	targ_parts := targ_c.split('/')
+	mut i := 0
+	for i < base_parts.len && i < targ_parts.len && base_parts[i] == targ_parts[i] {
+		i++
+	}
+	mut parts := []string{}
+	mut ups := base_parts.len - i
+	for ups > 0 {
+		parts << '..'
+		ups--
+	}
+	for j := i; j < targ_parts.len; j++ {
+		parts << targ_parts[j]
+	}
+	if parts.len == 0 {
+		return '.'
+	}
+	return parts.join('/')
+}
