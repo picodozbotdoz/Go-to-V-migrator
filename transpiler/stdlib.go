@@ -129,6 +129,9 @@ var stdHelpers = map[string]string{
 // stdCall translates calls into stdlib packages.
 func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	key := path + "." + name
+	if s, ok := t.errStdCall(key, c); ok {
+		return s, true
+	}
 	if t.isTranslated(path) {
 		return "", false
 	}
@@ -397,6 +400,9 @@ func hasTemplate(key string) bool {
 	if _, ok := stdFuncs[key]; ok {
 		return true
 	}
+	if _, ok := errStdFuncs[key]; ok {
+		return true
+	}
 	switch key {
 	case "sort.Sort", "sort.Stable", "sort.Slice", "sort.SliceStable", "strings.Cut", "strings.Replace":
 		return true
@@ -507,3 +513,90 @@ fn go2v_unquote(s string) !string {
 	return out.bytestr()
 }
 `
+
+// ---- errors package (go_errors shim) ----
+//
+// The errors package is a shim (transpiler/vlib/go_errors), so its call
+// sites render as go_errors.is_ / go_errors.join_ / go_errors.new via the
+// standard names.go mapping. This section exists because three things need
+// special handling:
+//   - errors.As: the generic parameter comes from the target argument's
+//     type, so the call must be rendered with codegen (errStdCall below);
+//   - errors.New: the identity fix (fresh go_errors.NewErr instances) must
+//     take precedence over the legacy "errors.New": "error($0)" entry in
+//     stdFuncs above, which stays in place untouched;
+//   - errors.Join: isResultCall must not wrap it in an `or {}` block (its
+//     value IS the error), which errStdFuncs achieves via hasTemplate.
+
+// errStdFuncs is never rendered; it only answers hasTemplate so that
+// errors.Join call sites are treated as plain calls.
+var errStdFuncs = map[string]string{
+	"errors.Join": "go_errors.join($*)",
+}
+
+// errStdCall renders errors.* call sites against the go_errors shim.
+func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
+	if key != "errors.New" && key != "errors.Is" && key != "errors.As" && key != "errors.Join" {
+		return "", false
+	}
+	t.imports["go_errors"] = true
+	sig, _ := t.info.Types[c.Fun].Type.(*types.Signature)
+	// errArg renders argument i converted to the Go parameter type, so
+	// untyped nil becomes IError(none) rather than a bare V nil.
+	errArg := func(i int) string {
+		var pt types.Type
+		if sig != nil {
+			n := sig.Params().Len()
+			if sig.Variadic() && i >= n-1 {
+				pt = sig.Params().At(n - 1).Type().(*types.Slice).Elem()
+			} else if i < n {
+				pt = sig.Params().At(i).Type()
+			}
+		}
+		return t.valueExpr(c.Args[i], pt, false)
+	}
+	switch key {
+	case "errors.New":
+		if len(c.Args) != 1 {
+			return "", false
+		}
+		return "go_errors.new(" + errArg(0) + ")", true
+	case "errors.Is":
+		if len(c.Args) != 2 {
+			return "", false
+		}
+		return "go_errors.is_(" + errArg(0) + ", " + errArg(1) + ")", true
+	case "errors.Join":
+		var args []string
+		for i := range c.Args {
+			args = append(args, errArg(i))
+		}
+		return "go_errors.join(" + strings.Join(args, ", ") + ")", true
+	case "errors.As":
+		if len(c.Args) != 2 {
+			return "", false
+		}
+		ptr, ok := ast.Unparen(c.Args[1]).(*ast.UnaryExpr)
+		if !ok || ptr.Op != token.AND {
+			return "", false
+		}
+		target := ast.Unparen(ptr.X)
+		if _, ok := target.(*ast.Ident); !ok {
+			t.warn(c, "errors.As target must be a simple variable")
+			return "", false
+		}
+		tt := t.typeOf(target)
+		if tt == nil {
+			return "", false
+		}
+		v := t.tmp("asv")
+		okv := t.tmp("asok")
+		t.pre = append(t.pre,
+			v+" := go_errors.as_["+t.vType(tt)+"]("+errArg(0)+")",
+			okv+" := "+v+" != none",
+			t.expr(target)+" = "+v+" or { "+t.expr(target)+" }",
+		)
+		return okv, true
+	}
+	return "", false
+}
