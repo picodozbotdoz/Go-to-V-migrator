@@ -10,7 +10,8 @@
 #
 # Prints a PASS/FAIL summary per run and, for failures, attributes each
 # failing golden program to its stage (transpile|v|output|go) plus a
-# flaky-vs-deterministic classification across runs. Exits non-zero if any
+# flaky-vs-deterministic classification across runs. Skipped tests also fail
+# the gate (golden tests must run, never silently skip). Exits non-zero if any
 # step fails — a passing gate is a hard requirement, known flakes included.
 #
 # Full go test logs land in scripts/.tmp/ (worktree-private, gitignored).
@@ -51,7 +52,7 @@ runs=()
 run_test() {
   local label=$1; shift
   local log="$TMPBASE/gate-$(echo "$label" | tr ' :/' '_').log"
-  local t0=$SECONDS
+  local t0=$SECONDS skipped=0
   echo "== $label =="
   if go test "$@" ./... >"$log" 2>&1; then
     echo "   PASS ($((SECONDS - t0))s)"
@@ -61,6 +62,14 @@ run_test() {
     runs+=("fail|$label|$log")
     fail=1
   fi
+  # Golden tests must RUN, never silently skip (they skip when V is missing).
+  if grep -q -- '--- SKIP' "$log"; then
+    echo "   SKIPS DETECTED — tests were skipped, results are not trustworthy:"
+    grep -- '--- SKIP' "$log" | sed 's/^/     /'
+    skipped=1
+    fail=1
+  fi
+  return $skipped
 }
 
 run_test "run 1: go test -count=1 -v" -count=1 -v
