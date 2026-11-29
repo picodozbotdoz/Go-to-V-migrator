@@ -1249,6 +1249,182 @@ pub fn fmt_e_prec32(f f32, prec int, upper bool) string {
 	return neg + fmtdec_e_render(kept, xpos, prec, upper)
 }
 
+// ---- hexadecimal floats (%x/%X) and %b, ported from Go strconv fmtX ----
+// mantissa aligned with its leading 1 at bit 60; prec < 0 prints the exact
+// fraction until it runs out (shortest for binary floats), 0 <= prec < 15
+// rounds half-even at prec nibbles (extra|(mant&1) > 1<<59), prec >= 15
+// pads zeros; carry past the kept nibbles renormalizes the exponent.
+
+fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) string {
+	mut mant := mant0
+	mut exp := exp0
+	if mant == 0 {
+		exp = 0
+	}
+	mant <<= 60 - mantbits
+	for mant != 0 && mant & (u64(1) << 60) == 0 {
+		mant <<= 1
+		exp -= 1
+	}
+	if prec >= 0 && prec < 15 {
+		shift := u64(prec * 4)
+		extra := (mant << shift) & (u64(1) << 60 - 1)
+		mant >>= 60 - shift
+		if (extra | (mant & 1)) > (u64(1) << 59) {
+			mant += 1
+		}
+		mant <<= 60 - shift
+		if mant & (u64(1) << 61) != 0 {
+			// wrapped around
+			mant >>= 1
+			exp += 1
+		}
+	}
+	hc := if upper { "X" } else { "x" }
+	mut s := "0" + hc + u8((mant >> 60) & 1).str()
+	mant <<= 4
+	if prec < 0 && mant != 0 {
+		s += "."
+		for mant != 0 {
+			n := int((mant >> 60) & 15)
+			if n < 10 {
+				s += byte(48 + n).ascii_str()
+			} else if upper {
+				s += byte(55 + n).ascii_str()
+			} else {
+				s += byte(87 + n).ascii_str()
+			}
+			mant <<= 4
+		}
+	} else if prec > 0 {
+		s += "."
+		for _ in 0 .. prec {
+			n := int((mant >> 60) & 15)
+			if n < 10 {
+				s += byte(48 + n).ascii_str()
+			} else if upper {
+				s += byte(55 + n).ascii_str()
+			} else {
+				s += byte(87 + n).ascii_str()
+			}
+			mant <<= 4
+		}
+	}
+	pe := if upper { "P" } else { "p" }
+	se := if exp < 0 { "-" } else { "+" }
+	ae := if exp < 0 { -exp } else { exp }
+	if ae < 100 {
+		s += pe + se + byte(48 + ae / 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	} else if ae < 1000 {
+		s += pe + se + byte(48 + ae / 100).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	} else {
+		s += pe + se + byte(48 + ae / 1000).ascii_str() + byte(48 + ae / 100 % 10).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	}
+	return s
+}
+
+// fmt_hexfloat64 is Go's %x/%X on float64; prec < 0 is the shortest exact
+// form, 0 <= prec fixes the fraction digit count with half-even rounding.
+pub fn fmt_hexfloat64(f f64, prec int, upper bool) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mut mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	mut e := exp
+	if exp == 0 {
+		e = 1
+	} else {
+		mant |= u64(0x10000000000000)
+	}
+	e += -1023
+	return neg + fmt_hexfloat_impl(mant, e, 52, prec, upper)
+}
+
+pub fn fmt_hexfloat32(f f32, prec int, upper bool) string {
+	bits := u64(fmtdec_bits32(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mut mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	mut e := exp
+	if exp == 0 {
+		e = 1
+	} else {
+		mant |= u64(0x800000)
+	}
+	e += -127
+	return neg + fmt_hexfloat_impl(mant, e, 23, prec, upper)
+}
+
+// fmt_bfloat64 is Go's %b on float64: decimal mantissa times 2^exp, the
+// exponent always signed; zeros and subnormals use the denormal exponent.
+pub fn fmt_bfloat64(f f64) string {
+	bits := fmtdec_bits64(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0p-1074'
+	}
+	if exp == 0 {
+		return neg + mant.str() + 'p-1074'
+	}
+	x := int(exp) - 1023 - 52
+	xs := if x < 0 { '-' } else { '+' }
+	return neg + (mant | u64(0x10000000000000)).str() + 'p' + xs + (if x < 0 { -x } else { x }).str()
+}
+
+pub fn fmt_bfloat32(f f32) string {
+	bits := u64(fmtdec_bits32(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0p-149'
+	}
+	if exp == 0 {
+		return neg + mant.str() + 'p-149'
+	}
+	x := int(exp) - 127 - 23
+	xs := if x < 0 { '-' } else { '+' }
+	return neg + (mant | u64(0x800000)).str() + 'p' + xs + (if x < 0 { -x } else { x }).str()
+}
+
 fn fmt_float_arg(f f64, tname string, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
 	mut s := ''
 	if verb == `v` || verb == `g` || verb == `G` {
@@ -1278,6 +1454,18 @@ fn fmt_float_arg(f f64, tname string, verb u8, plus bool, prec int, width int, m
 			p = 6
 		}
 		s = fmt_e_prec64(f, p, verb == `E`)
+	} else if verb == `x` || verb == `X` {
+		if tname == 'float32' {
+			s = fmt_hexfloat32(f32(f), prec, verb == `X`)
+		} else {
+			s = fmt_hexfloat64(f, prec, verb == `X`)
+		}
+	} else if verb == `b` {
+		if tname == 'float32' {
+			s = fmt_bfloat32(f32(f))
+		} else {
+			s = fmt_bfloat64(f)
+		}
 	} else {
 		inner :=
 			fmt_pad(fmt_float_arg(f, tname, `v`, plus, -1, 0, false, false), width, minus, zero)
