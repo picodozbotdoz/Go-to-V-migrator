@@ -1405,7 +1405,8 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 		t.stmt(s.Init)
 	}
 	if switchHasBreak(s.Body) {
-		defer t.openBreakWrapper(s.Body)()
+		closeWrap := t.openBreakWrapper(s.Body)
+		defer closeWrap()
 	}
 	// Decide match vs if-chain.
 	useMatch := s.Tag != nil
@@ -1835,6 +1836,16 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	nc := *call
 	nc.Args = make([]ast.Expr, len(call.Args))
 	sig, _ := t.info.Types[call.Fun].Type.(*types.Signature)
+	if inner, ok := ast.Unparen(call.Fun).(*ast.CallExpr); ok {
+		// defer f(x)(): Go evaluates f(x) now and defers only the call of
+		// the function it returns
+		tmp := t.tmp("dfn")
+		ft := t.typeOf(inner)
+		t.p("%s := %s", tmp, t.expr(inner))
+		fid := t.synthIdent(tmp, ft)
+		fid.NamePos = call.Pos() // keeps the temp outside the call's span for capture analysis
+		nc.Fun = fid
+	}
 	for i, a := range call.Args {
 		nc.Args[i] = a
 		if t.info.Types[a].Value != nil {
