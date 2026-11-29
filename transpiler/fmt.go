@@ -218,7 +218,7 @@ func validLeafVerb(t *pkgT, tt types.Type, verb rune) bool {
 	case b.Info()&types.IsInteger != 0:
 		return verb == 'd' || verb == 'c' || verb == 'o' || verb == 'b' || verb == 'x' || verb == 'X' || verb == 'q' || verb == 'U'
 	case b.Info()&types.IsFloat != 0:
-		return verb == 'f' || verb == 'F' || verb == 'e' || verb == 'E' || verb == 'g' || verb == 'G' || verb == 'x' || verb == 'X'
+		return verb == 'f' || verb == 'F' || verb == 'e' || verb == 'E' || verb == 'g' || verb == 'G' || verb == 'x' || verb == 'X' || verb == 'b'
 	}
 	return true
 }
@@ -328,12 +328,38 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		case u.Info()&types.IsFloat != 0:
 			t.ensureFloatHelper()
 			if verb == 'x' || verb == 'X' {
-				// hexadecimal float: exact mantissa, renormalized subnormals
+				// hexadecimal float: exact mantissa, renormalized subnormals;
+				// with precision: fixed digit count, half-even rounding
+				t.ensureHexfloatHelper()
+				upper := strconv.FormatBool(verb == 'X')
+				if u.Kind() == types.Float32 {
+					if f.prec != "" {
+						return t.fmtFinish("go2v_fmt_hexfloat32p("+x+", "+upper+", "+strings.TrimPrefix(f.prec, ".")+")", false, f)
+					}
+					return t.fmtFinish("go2v_fmt_hexfloat32("+x+", "+upper+")", false, f)
+				}
+				if f.prec != "" {
+					return t.fmtFinish("go2v_fmt_hexfloat64p("+x+", "+upper+", "+strings.TrimPrefix(f.prec, ".")+")", false, f)
+				}
+				return t.fmtFinish("go2v_fmt_hexfloat64("+x+", "+upper+")", false, f)
+			}
+			if verb == 'b' {
+				// decimal mantissa times a power of two
 				t.ensureHexfloatHelper()
 				if u.Kind() == types.Float32 {
-					return t.fmtFinish("go2v_fmt_hexfloat32("+x+", "+strconv.FormatBool(verb == 'X')+")", false, f)
+					return t.fmtFinish("go2v_fmt_bfloat32("+x+")", false, f)
 				}
-				return t.fmtFinish("go2v_fmt_hexfloat64("+x+", "+strconv.FormatBool(verb == 'X')+")", false, f)
+				return t.fmtFinish("go2v_fmt_bfloat64("+x+")", false, f)
+			}
+			if (verb == 'v' || verb == 'g' || verb == 'G') && f.prec != "" {
+				// %.Nv behaves like %.Ng: prec significant digits,
+				// half-even rounding on the exact value
+				t.ensurePrecHelper()
+				n := strings.TrimPrefix(f.prec, ".")
+				if u.Kind() == types.Float32 {
+					return t.fmtFinish("go2v_g_prec32("+x+", "+n+")", false, f)
+				}
+				return t.fmtFinish("go2v_g_prec64("+x+", "+n+")", false, f)
 			}
 			switch verb {
 			case 'f', 'F':
@@ -1003,6 +1029,329 @@ func (t *pkgT) hasMethod(tt types.Type, name string) bool {
 	return false
 }
 
+// ensurePrecHelper adds Go's exact decimal rounding for floats:
+// %.Nv/%.Ng (precision = significant digits, half-even ties, trailing
+// zeros stripped, %e/%f style switch at the same thresholds as strconv)
+// and exact %f with fixed decimals. The value m*2^e2 is expanded into a
+// little-endian decimal digit array by multiplying with 2 or 5 per binary
+// exponent step, which is exact by construction.
+func (t *pkgT) ensurePrecHelper() {
+	t.ensureHexfloatHelper()
+	t.addHelper("precg", `fn go2v_dec_from_u64(m u64) []u8 {
+	mut d := []u8{}
+	mut x := m
+	if x == 0 {
+		d << 0
+		return d
+	}
+	for x > 0 {
+		d << u8(x % 10)
+		x /= 10
+	}
+	return d
+}
+
+fn go2v_dec_mul(dec []u8, m u32) []u8 {
+	mut out := dec.clone()
+	mut carry := u32(0)
+	for i := 0; i < out.len; i++ {
+		x := u32(out[i]) * m + carry
+		out[i] = u8(x % 10)
+		carry = x / 10
+	}
+	for carry > 0 {
+		out << u8(carry % 10)
+		carry /= 10
+	}
+	return out
+}
+
+fn go2v_dec_str(dec []u8) string {
+	mut b := []u8{}
+	for i := dec.len - 1; i >= 0; i-- {
+		b << u8(dec[i] + 48)
+	}
+	if b.len == 0 {
+		b << 48
+	}
+	return b.bytestr()
+}
+
+// go2v_g_round rounds m*2^e2 to prec significant digits (half-even ties,
+// exact-value based like Go's strconv) and returns the kept digits plus
+// the decimal exponent of the leading digit.
+fn go2v_g_round(m u64, e2 int, prec int) ([]u8, int) {
+	mut dec := go2v_dec_from_u64(m)
+	if e2 >= 0 {
+		for _ in 0 .. e2 {
+			dec = go2v_dec_mul(dec, 2)
+		}
+	} else {
+		for _ in 0 .. -e2 {
+			dec = go2v_dec_mul(dec, 5)
+		}
+	}
+	k := if e2 < 0 { -e2 } else { 0 }
+	mut h := dec.len - 1
+	for h > 0 && dec[h] == 0 {
+		h -= 1
+	}
+	mut xpos := int(h) + 1 - k
+	n := if prec < 1 { 1 } else { prec }
+	d := int(h) - n
+	if d < 0 {
+		return dec, xpos
+	}
+	mut up := false
+	if dec[d] > 5 {
+		up = true
+	} else if dec[d] == 5 {
+		mut rest := false
+		for i := 0; i < d; i++ {
+			if dec[i] != 0 {
+				rest = true
+				break
+			}
+		}
+		if rest {
+			up = true
+		} else {
+			last := if d + 1 <= h { dec[d + 1] } else { 0 }
+			up = last % 2 == 1
+		}
+	}
+	mut i := d + 1
+	if i > h {
+		i = h
+	}
+	mut carry := 0
+	if up {
+		carry = 1
+		for j := i; j <= h; j++ {
+			x := int(dec[j]) + carry
+			if x == 10 {
+				dec[j] = 0
+				carry = 1
+			} else {
+				dec[j] = u8(x)
+				carry = 0
+			}
+		}
+		if carry > 0 {
+			dec << 1
+			h += 1
+			xpos += 1
+		}
+	}
+	mut kept := []u8{}
+	for j := i; j <= h; j++ {
+		kept << dec[j]
+	}
+	mut lo := 0
+	for lo < kept.len - 1 && kept[lo] == 0 {
+		lo += 1
+	}
+	kept = kept[lo..]
+	return kept, xpos
+}
+
+// go2v_g_render renders rounded significant digits in Go's %g style.
+fn go2v_g_render(kept []u8, xpos int, prec int, upper bool) string {
+	n := if prec < 1 { 1 } else { prec }
+	mut s := ''
+	if xpos-1 < -4 || xpos-1 >= n {
+		s = (kept[kept.len - 1] + 48).ascii_str()
+		if kept.len > 1 {
+			s += '.' + go2v_dec_str(kept[..kept.len - 1])
+		}
+		e := xpos - 1
+		se := if e < 0 { '-' } else { '+' }
+		ae := if e < 0 { -e } else { e }
+		mut es := ae.str()
+		if ae < 10 {
+			es = '0' + es
+		}
+		s += if upper { 'E' } else { 'e' }
+		s += se + es
+	} else if xpos <= 0 {
+		s = '0.' + '0'.repeat(-xpos) + go2v_dec_str(kept)
+	} else {
+		if kept.len <= xpos {
+			s = go2v_dec_str(kept) + '0'.repeat(xpos - kept.len)
+		} else {
+			s = go2v_dec_str(kept[xpos..]) + '.' + go2v_dec_str(kept[..xpos])
+		}
+	}
+	return s
+}
+
+fn go2v_g_prec64(f f64, prec int) string {
+	bits := go2v_f64_bits(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0'
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -1074
+	} else {
+		m = mant | u64(0x10000000000000)
+		e2 = int(exp) - 1023 - 52
+	}
+	kept, xpos := go2v_g_round(m, e2, prec)
+	return neg + go2v_g_render(kept, xpos, prec, false)
+}
+
+fn go2v_g_prec32(f f32, prec int) string {
+	bits := u64(go2v_f32_bits(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0'
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -149
+	} else {
+		m = mant | u64(0x800000)
+		e2 = int(exp) - 127 - 23
+	}
+	kept, xpos := go2v_g_round(m, e2, prec)
+	return neg + go2v_g_render(kept, xpos, prec, false)
+}
+
+// go2v_f_prec renders f with exactly prec decimals, half-even rounded on
+// the exact value (Go's %f).
+fn go2v_f_prec64(f f64, prec int) string {
+	bits := go2v_f64_bits(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0.' + '0'.repeat(prec)
+	}
+	mut m := mant
+	mut e2 := 0
+	if exp == 0 {
+		e2 = -1074
+	} else {
+		m = mant | u64(0x10000000000000)
+		e2 = int(exp) - 1023 - 52
+	}
+	mut dec := go2v_dec_from_u64(m)
+	if e2 >= 0 {
+		for _ in 0 .. e2 {
+			dec = go2v_dec_mul(dec, 2)
+		}
+	} else {
+		for _ in 0 .. -e2 {
+			dec = go2v_dec_mul(dec, 5)
+		}
+	}
+	mut k := if e2 < 0 { -e2 } else { 0 }
+	r := k - prec - 1
+	if r + 1 >= dec.len {
+		for dec.len <= r + 1 {
+			dec << 0
+		}
+	}
+	if r >= 0 {
+		mut up := false
+		if dec[r] > 5 {
+			up = true
+		} else if dec[r] == 5 {
+			mut rest := false
+			for i := 0; i < r; i++ {
+				if dec[i] != 0 {
+					rest = true
+					break
+				}
+			}
+			if rest {
+				up = true
+			} else {
+				last := if r + 1 < dec.len { dec[r + 1] } else { 0 }
+				up = last % 2 == 1
+			}
+		}
+		if up {
+			mut i := r + 1
+			mut carry := 1
+			for i < dec.len && carry > 0 {
+				x := int(dec[i]) + carry
+				if x == 10 {
+					dec[i] = 0
+					carry = 1
+				} else {
+					dec[i] = u8(x)
+					carry = 0
+				}
+				i += 1
+			}
+			if carry > 0 {
+				dec << 1
+				k += 1
+			}
+		}
+	}
+	mut ipart := '0'
+	if dec.len > k {
+		ipart = go2v_dec_str(dec[k..])
+	}
+	mut s := ipart
+	if prec > 0 {
+		mut frac := []u8{}
+		for i := 0; i < prec; i++ {
+			idx := k - 1 - i
+			if idx >= 0 && idx < dec.len {
+				frac << u8(int(dec[idx]) + 48)
+			} else {
+				frac << 48
+			}
+		}
+		s += '.' + frac.bytestr()
+	}
+	return neg + s
+}
+
+fn go2v_f_prec32(f f32, prec int) string {
+	return go2v_f_prec64(f64(f), prec)
+}
+`)
+}
+
 // ensureHexfloatHelper adds Go's %x/%X hexadecimal float rendering:
 // normalized 0x1.<frac>p<exp> with the exact mantissa (trailing zero
 // nibbles stripped), subnormals renormalized like Go.
@@ -1148,6 +1497,201 @@ fn go2v_fmt_hexfloat32(f f32, upper bool) string {
 		s = neg + '0X1'
 	}
 	return s + frac + go2v_fmt_pexp(e, upper)
+}
+
+// go2v_fmt_x_prec is a literal port of Go strconv fmtX (prec >= 0 path):
+// mantissa aligned with its leading 1 at bit 60, rounded at prec nibbles
+// with half-even ties (extra|(mant&1) > 1<<59), carry renormalized.
+fn go2v_fmt_x64(mant0 u64, exp0 int, upper bool, prec int, mantbits int) string {
+	mut mant := mant0
+	mut exp := exp0
+	if mant == 0 {
+		exp = 0
+	}
+	mant <<= 60 - mantbits
+	for mant != 0 && mant & (u64(1) << 60) == 0 {
+		mant <<= 1
+		exp -= 1
+	}
+	if prec >= 0 && prec < 15 {
+		shift := u64(prec * 4)
+		extra := (mant << shift) & (u64(1) << 60 - 1)
+		mant >>= 60 - shift
+		if (extra | (mant & 1)) > (u64(1) << 59) {
+			mant += 1
+		}
+		mant <<= 60 - shift
+		if mant & (u64(1) << 61) != 0 {
+			// wrapped around
+			mant >>= 1
+			exp += 1
+		}
+	}
+	hc := if upper { "X" } else { "x" }
+	mut s := "0" + hc + u8((mant >> 60) & 1).str()
+	mant <<= 4
+	if prec > 0 {
+		s += '.'
+		for _ in 0 .. prec {
+			n := int((mant >> 60) & 15)
+			if n < 10 {
+				s += byte(48 + n).ascii_str()
+			} else if upper {
+				s += byte(55 + n).ascii_str()
+			} else {
+				s += byte(87 + n).ascii_str()
+			}
+			mant <<= 4
+		}
+	}
+	pe := if upper { "P" } else { "p" }
+	se := if exp < 0 { "-" } else { "+" }
+	ae := if exp < 0 { -exp } else { exp }
+	if ae < 100 {
+		s += pe + se + byte(48 + ae / 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	} else if ae < 1000 {
+		s += pe + se + byte(48 + ae / 100).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	} else {
+		s += pe + se + byte(48 + ae / 1000).ascii_str() + byte(48 + ae / 100 % 10).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+	}
+	return s
+}
+
+// hexfloat64p decodes f and calls the fmtX port; precision >= 0.
+fn go2v_fmt_hexfloat64p(f f64, upper bool, prec int) string {
+	bits := go2v_f64_bits(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	mut exp := int((bits >> 52) & 0x7FF)
+	mut mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if exp == 0 {
+		exp = 1
+	} else {
+		mant |= u64(0x10000000000000)
+	}
+	exp += -1023
+	if prec > 0 && prec > 13 {
+		// exact at this precision: pad fraction zeros (trailing)
+		mut ds := go2v_fmt_hexdigits(mant, upper) // mant includes implicit 1
+		ds = ds[1..]
+		if ds.len < prec {
+			ds = ds + '0'.repeat(prec - ds.len)
+		}
+		mut s := neg + '0' + hc_case(upper) + '1.' + ds
+		e := exp
+		pe := if upper { 'P' } else { 'p' }
+		se := if e < 0 { '-' } else { '+' }
+		ae := if e < 0 { -e } else { e }
+		mut es := ae.str()
+		if ae < 10 {
+			es = '0' + es
+		}
+		return s + pe + se + es
+	}
+	return neg + go2v_fmt_x64(mant, exp, upper, prec, 52)
+}
+
+fn hc_case(upper bool) string {
+	return if upper { 'X' } else { 'x' }
+}
+
+fn go2v_fmt_hexfloat32p(f f32, upper bool, prec int) string {
+	bits := u64(go2v_f32_bits(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	mut exp := int((bits >> 23) & 0xFF)
+	mut mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if exp == 0 {
+		exp = 1
+	} else {
+		mant |= u64(0x800000)
+	}
+	exp += -127
+	if prec > 0 && prec > 6 {
+		mut ds := go2v_fmt_hexdigits(mant, upper)
+		ds = ds[1..]
+		if ds.len < prec {
+			ds = ds + '0'.repeat(prec - ds.len)
+		}
+		mut s := neg + '0' + hc_case(upper) + '1.' + ds
+		e := exp
+		pe := if upper { 'P' } else { 'p' }
+		se := if e < 0 { '-' } else { '+' }
+		ae := if e < 0 { -e } else { e }
+		mut es := ae.str()
+		if ae < 10 {
+			es = '0' + es
+		}
+		return s + pe + se + es
+	}
+	return neg + go2v_fmt_x64(mant, exp, upper, prec, 23)
+}
+
+
+fn go2v_fmt_bfloat64(f f64) string {
+	bits := go2v_f64_bits(f)
+	mut neg := ''
+	if int(bits >> 63) == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 52) & 0x7FF)
+	mant := bits & u64(0xFFFFFFFFFFFFF)
+	if exp == 0x7FF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0p-1074'
+	}
+	if exp == 0 {
+		return neg + mant.str() + 'p-1074'
+	}
+	x := int(exp) - 1023 - 52
+	xs := if x < 0 { '-' } else { '+' }
+	return neg + (mant | u64(0x10000000000000)).str() + 'p' + xs + (if x < 0 { -x } else { x }).str()
+}
+
+fn go2v_fmt_bfloat32(f f32) string {
+	bits := u64(go2v_f32_bits(f))
+	mut neg := ''
+	if bits >> 31 == 1 {
+		neg = '-'
+	}
+	exp := int((bits >> 23) & 0xFF)
+	mant := bits & u64(0x7FFFFF)
+	if exp == 0xFF {
+		if mant == 0 {
+			return neg + 'Inf'
+		}
+		return 'NaN'
+	}
+	if mant == 0 && exp == 0 {
+		return neg + '0p-149'
+	}
+	if exp == 0 {
+		return neg + mant.str() + 'p-149'
+	}
+	x := int(exp) - 127 - 23
+	xs := if x < 0 { '-' } else { '+' }
+	return neg + (mant | u64(0x800000)).str() + 'p' + xs + (if x < 0 { -x } else { x }).str()
 }
 `)
 }
@@ -1373,11 +1917,15 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, 'd', false, f)
 	case 'f', 'F':
 		if basic != nil && basic.Info()&types.IsFloat != 0 {
-			prec := p.prec
-			if prec == "" {
-				prec = ".6"
+			t.ensurePrecHelper()
+			n := strings.TrimPrefix(p.prec, ".")
+			if n == "" {
+				n = "6"
 			}
-			return "'${f64(" + x + "):" + f.specWithoutPrec() + prec + "f}'"
+			if basic.Kind() == types.Float32 {
+				return t.fmtFinish("go2v_f_prec32("+x+", "+n+")", false, f)
+			}
+			return t.fmtFinish("go2v_f_prec64("+x+", "+n+")", false, f)
 		}
 		return t.fmtOf(x, tt, p.verb, plus, f)
 	case 'e', 'E':
@@ -1391,6 +1939,14 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		return t.fmtOf(x, tt, p.verb, plus, f)
 	case 'g', 'G':
 		if basic != nil && basic.Info()&types.IsFloat != 0 {
+			if p.prec != "" {
+				t.ensurePrecHelper()
+				n := strings.TrimPrefix(p.prec, ".")
+				if basic.Kind() == types.Float32 {
+					return t.fmtFinish("go2v_g_prec32("+x+", "+n+")", false, f)
+				}
+				return t.fmtFinish("go2v_g_prec64("+x+", "+n+")", false, f)
+			}
 			t.ensureFloatHelper()
 			return t.fmtFinish("go2v_fmt_f64(f64("+x+"))", false, f)
 		}
