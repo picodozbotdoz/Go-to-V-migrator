@@ -13,6 +13,7 @@ import (
 var stdTypes = map[string]string{
 	"strings.Builder":  "strings.Builder",
 	"strings.Replacer": "go2v.GoReplacer",
+	"weak.Pointer":     "go_weak.Pointer", // non-generic: V mis-instantiates generic structs cast to interfaces
 	"bytes.Buffer":     "strings.Builder",
 	"strings.Reader":   "go2v.StrReader",
 	// go:embed: valid in packages that declare an embed.FS variable, whose

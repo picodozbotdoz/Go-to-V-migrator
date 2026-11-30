@@ -60,7 +60,8 @@ type pkgT struct {
 	fileImps       map[*ast.File][]string
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
-	genLitRanges   [][2]token.Pos // generic funcs holding closures (V checker bugs)
+	genLitRanges   []posRange
+	hoistingTP     bool // valueExpr: rendering a type-param call to hoist // generic funcs holding closures (V checker bugs)
 	swBreak        string
 	jsonTmp        int
 	jsonHelpers    map[string]string

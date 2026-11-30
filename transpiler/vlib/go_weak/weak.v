@@ -1,16 +1,20 @@
 // Shim for weak: a strong pointer (V's GC offers no weak references), so
-// Value never reports a collected object.
+// Value never reports a collected object. Pointer is not generic: V
+// mis-instantiates generic structs converted to interfaces inside generic
+// code (fips140cache keys a sync.Map by weak.Pointer[K]).
 module go_weak
 
-pub struct Pointer[T] {
+pub struct Pointer {
 pub:
-	p &T = unsafe { nil }
+	p voidptr
 }
 
-pub fn make[T](p &T) Pointer[T] {
-	return unsafe { Pointer[T]{p: p} }
+pub fn make[T](p &T) Pointer {
+	return Pointer{
+		p: voidptr(p)
+	}
 }
 
-pub fn (w Pointer[T]) value() &T {
+pub fn (w Pointer) value() voidptr {
 	return w.p
 }

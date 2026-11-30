@@ -747,12 +747,8 @@ func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) 
 	k := t.valueExpr(r.Index, mt.Key(), false)
 	vl, okl := s.Lhs[0], s.Lhs[1]
 	if _, pm := t.isPMap(mt); pm {
-		lv, lo := t.lhsName(vl, define), t.lhsName(okl, define)
-		op := "="
-		if define && (t.isNewDef(vl) || t.isNewDef(okl)) {
-			op = ":="
-		}
-		t.p("%s, %s %s %s.lookup(%s, %s)", lv, lo, op, m, k, t.zeroValue(mt.Elem()))
+		// (emitTupleAssign handles a mix of new and redeclared names)
+		t.emitTupleAssign([]ast.Expr{vl, okl}, m+".lookup("+k+", "+t.zeroValue(mt.Elem())+")", define)
 		return
 	}
 	okName := t.lhsName(okl, define)

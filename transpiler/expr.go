@@ -27,6 +27,24 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	if target == nil {
 		return t.expr(e)
 	}
+	if c, ok := e.(*ast.CallExpr); ok && types.IsInterface(target) && !t.hoistingTP {
+		if _, isTP := t.typeOf(c).(*types.TypeParam); isTP {
+			// V bug: `Iface(h())` with h() of type parameter type reuses
+			// one instantiation's cast for all; through a temp it does not
+			t.hoistingTP = true
+			savedPre := len(t.pre)
+			call := t.expr(c)
+			t.pre = t.pre[:savedPre] // rendered again below
+			v := t.valueExpr(e, target, alias)
+			t.hoistingTP = false
+			if v != call && strings.Count(v, call) == 1 {
+				tmp := t.tmp("tpv")
+				t.pre = append(t.pre, tmp+" := "+call)
+				return strings.Replace(v, call, tmp, 1)
+			}
+			return v
+		}
+	}
 	if id, ok := e.(*ast.Ident); ok && id.Name == "nil" {
 		if _, isNil := t.info.Uses[id].(*types.Nil); isNil {
 			return t.nilFor(target)
@@ -1483,7 +1501,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		if hasTypeParam(dt.Elem()) {
 			tps = "[" + strings.Join(typeParamNames(dt.Elem()), ", ") + "]"
 		}
-		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tn := if dst.len < src.len { dst.len } else { src.len }\n\tif n > 0 && u64(dst.data) > u64(src.data) {\n\t\t// overlapping move to higher addresses (Go copy is memmove)\n\t\tfor i := n - 1; i >= 0; i-- {\n\t\t\tdst[i] = src[i]\n\t\t}\n\t\treturn n\n\t}\n\tfor i in 0 .. n {\n\t\tdst[i] = src[i]\n\t}\n\treturn n\n}\n", mangle(elem), tps, elem, elem))
+		t.addHelper("copy_"+elem, fmt.Sprintf("fn go2v_copy_%s%s(mut dst []%s, src []%s) int {\n\tgo2v_n := if dst.len < src.len { dst.len } else { src.len }\n\tif go2v_n > 0 && u64(dst.data) > u64(src.data) {\n\t\t// overlapping move to higher addresses (Go copy is memmove)\n\t\tfor go2v_i := go2v_n - 1; go2v_i >= 0; go2v_i-- {\n\t\t\tdst[go2v_i] = src[go2v_i]\n\t\t}\n\t\treturn go2v_n\n\t}\n\tfor go2v_i in 0 .. go2v_n {\n\t\tdst[go2v_i] = src[go2v_i]\n\t}\n\treturn go2v_n\n}\n", mangle(elem), tps, elem, elem))
 		src := t.expr(c.Args[1])
 		if b, ok := t.typeOf(c.Args[1]).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
 			src += ".bytes()"

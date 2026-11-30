@@ -192,44 +192,11 @@ func (t *pkgT) analyzeErrors() {
 	// V bug: in a generic function that also holds a closure, `continue` or
 	// `break` inside an `or {}` block is rejected ("not within a loop") when
 	// the function is instantiated. Keep such candidates unfolded.
-	var genRanges [][2]token.Pos
-	for _, f := range t.files {
-		for _, d := range f.Decls {
-			fd, ok := d.(*ast.FuncDecl)
-			if !ok || fd.Body == nil {
-				continue
-			}
-			gen := fd.Type.TypeParams != nil
-			if fd.Recv != nil && len(fd.Recv.List) > 0 {
-				if _, ok := ast.Unparen(fd.Recv.List[0].Type).(*ast.IndexExpr); ok {
-					gen = true
-				}
-				if st, ok := fd.Recv.List[0].Type.(*ast.StarExpr); ok {
-					switch st.X.(type) {
-					case *ast.IndexExpr, *ast.IndexListExpr:
-						gen = true
-					}
-				}
-			}
-			if !gen {
-				continue
-			}
-			hasLit := false
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				if _, ok := n.(*ast.FuncLit); ok {
-					hasLit = true
-				}
-				return !hasLit
-			})
-			if hasLit {
-				genRanges = append(genRanges, [2]token.Pos{fd.Pos(), fd.End()})
-			}
-		}
-	}
+	genRanges := t.findGenLitRanges()
 	t.genLitRanges = genRanges
 	inGenLit := func(c *errPattern) bool {
 		for _, r := range genRanges {
-			if c.ifs.Pos() >= r[0] && c.ifs.End() <= r[1] {
+			if c.ifs.Pos() >= r.lo && c.ifs.End() <= r.hi {
 				br := false
 				ast.Inspect(c.ifs.Body, func(n ast.Node) bool {
 					if _, ok := n.(*ast.FuncLit); ok {
@@ -474,9 +441,51 @@ func (t *pkgT) isZeroExpr(e ast.Expr) bool {
 // a closure (see analyzeErrors).
 func (t *pkgT) inGenLitFunc(n ast.Node) bool {
 	for _, r := range t.genLitRanges {
-		if n.Pos() >= r[0] && n.End() <= r[1] {
+		if n.Pos() >= r.lo && n.End() <= r.hi {
 			return true
 		}
 	}
 	return false
+}
+
+// posRange is a source span.
+type posRange struct{ lo, hi token.Pos }
+
+// findGenLitRanges lists generic functions that also hold a closure.
+func (t *pkgT) findGenLitRanges() []posRange {
+	var genRanges []posRange
+	for _, f := range t.files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			gen := fd.Type.TypeParams != nil
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				if _, ok := ast.Unparen(fd.Recv.List[0].Type).(*ast.IndexExpr); ok {
+					gen = true
+				}
+				if st, ok := fd.Recv.List[0].Type.(*ast.StarExpr); ok {
+					switch st.X.(type) {
+					case *ast.IndexExpr, *ast.IndexListExpr:
+						gen = true
+					}
+				}
+			}
+			if !gen {
+				continue
+			}
+			hasLit := false
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if _, ok := n.(*ast.FuncLit); ok {
+					hasLit = true
+				}
+				return !hasLit
+			})
+			if hasLit {
+				genRanges = append(genRanges, posRange{fd.Pos(), fd.End()})
+			}
+		}
+	}
+	return genRanges
 }
