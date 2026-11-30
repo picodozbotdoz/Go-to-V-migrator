@@ -940,10 +940,19 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		okv := t.tmp("asok")
 		if types.IsInterface(tt) {
 			if !isErrorType(tt) {
-				// a named interface target needs an implements-check per
-				// tree node, which as_[T] cannot express for non-pointer T
-				t.warn(c, "errors.As target of named interface type not supported")
-				return "", false
+				// named interface target: implements-check per tree node
+				nd := t.tmp("asn")
+				t.pre = append(t.pre,
+					"mut "+okv+" := false",
+					"for "+nd+" in go_errors.tree("+errArg(0)+") {",
+					"\tif "+t.ifaceTest(nd, errNamedType, tt)+" {",
+					"\t\t"+t.expr(target)+" = "+t.ifaceExtract(nd, errNamedType, tt),
+					"\t\t"+okv+" = true",
+					"\t\tbreak",
+					"\t}",
+					"}",
+				)
+				return okv, true
 			}
 			// plain `error` target: Go sets it to the error itself when
 			// non-nil, and leaves it untouched otherwise

@@ -165,7 +165,12 @@ func (t *pkgT) jsonMarshalHelper(tt types.Type) string {
 	t.addHelper(name, "")
 	w := &jw{t: t, ind: 1}
 	t.jEnc(w, "v", tt)
-	t.helpers[name] = fmt.Sprintf("fn %s(v %s, esc_html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: esc_html\n\t}\n%s\treturn b\n}\n", name, t.vType(tt), jmod, w.b.String())
+	body := w.b.String()
+	tail := "\treturn b\n"
+	if ls := strings.Split(strings.TrimRight(body, "\n"), "\n"); len(ls) > 0 && strings.HasPrefix(ls[len(ls)-1], "\treturn ") {
+		tail = "" // the encoding always fails (V rejects unreachable code)
+	}
+	t.helpers[name] = fmt.Sprintf("fn %s(v %s, esc_html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: esc_html\n\t}\n%s%s}\n", name, t.vType(tt), jmod, body, tail)
 	return name
 }
 

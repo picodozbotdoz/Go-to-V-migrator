@@ -879,18 +879,29 @@ pub mut:
 	disable_keep_alives     bool
 	disable_compression     bool
 	force_attempt_http2     bool
-	proxy                   ?fn (&Request) !&go_net_url.URL
+	proxy                   fn (&Request) !&go_net_url.URL = unsafe { nil }
+	dial_context            fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
 }
 
 pub fn (mut t Transport) round_trip(r &Request) !&Response {
-	if pf := t.proxy {
-		if u := pf(r) {
-			if !isnil(u) {
-				return do_fetch_proxy(r, 0, u.str())
-			}
+	mut proxy := ''
+	if !isnil(t.proxy) {
+		u := t.proxy(r)!
+		if !isnil(u) {
+			proxy = u.str()
 		}
 	}
-	return do_fetch(r, 0)
+	if proxy == '' && !isnil(t.dial_context) {
+		// V's client dials by itself: run the custom dialer first so its
+		// checks (address filtering) still apply, then drop the probe
+		mut host := r.url.host
+		if !host.contains(':') || host.ends_with(']') {
+			host += if r.url.scheme == 'https' { ':443' } else { ':80' }
+		}
+		mut c := t.dial_context(r.ctx, 'tcp', host)!
+		c.close() or {}
+	}
+	return do_fetch_opts(r, 0, proxy, false)
 }
 
 // proxy_url is http.ProxyURL: a Proxy func that always returns u.
@@ -936,8 +947,9 @@ pub fn go2v_g_default_transport() RoundTripper {
 @[heap]
 pub struct Client {
 pub mut:
-	transport RoundTripper = RoundTripper(unsafe { nil })
-	timeout   go_time.Duration_
+	transport      RoundTripper = RoundTripper(unsafe { nil })
+	timeout        go_time.Duration_
+	check_redirect fn (&Request, []&Request) ! = unsafe { nil }
 }
 
 __global default_client = &Client{}
@@ -954,14 +966,18 @@ fn method_title(m string) string {
 }
 
 fn do_fetch(r &Request, timeout go_time.Duration_) !&Response {
-	return do_fetch_proxy(r, timeout, '')
+	return do_fetch_opts(r, timeout, '', true)
 }
 
 fn do_fetch_proxy(r &Request, timeout go_time.Duration_, proxy string) !&Response {
+	return do_fetch_opts(r, timeout, proxy, true)
+}
+
+fn do_fetch_opts(r &Request, timeout go_time.Duration_, proxy string, follow bool) !&Response {
 	mut cfg := vhttp.FetchConfig{
 		url:            r.url.str()
 		method:         vhttp.method_from_str(r.method)
-		allow_redirect: true
+		allow_redirect: follow
 		user_agent:     'Go-http-client/1.1'
 	}
 	if proxy != '' {
@@ -1002,16 +1018,61 @@ fn do_fetch_proxy(r &Request, timeout go_time.Duration_, proxy string) !&Respons
 	}
 }
 
-pub fn (c &Client) do(r &Request) !&Response {
+fn (c &Client) send(r &Request) !&Response {
 	if go2v.ikey(c.transport) != unsafe { nil } {
 		mut t := c.transport
-		return t.round_trip(r) or {
-			return error('${method_title(r.method)} "${r.url.str()}": ${err.msg()}')
+		return t.round_trip(r)
+	}
+	return do_fetch_opts(r, c.timeout, '', false)
+}
+
+// do follows Go's redirect policy: the transport performs single
+// exchanges, check_redirect (or the 10-hop default) vets each hop.
+pub fn (c &Client) do(r &Request) !&Response {
+	mut req := unsafe { r }
+	mut via := []&Request{}
+	for {
+		resp := c.send(req) or {
+			return error('${method_title(req.method)} "${req.url.str()}": ${err.msg()}')
 		}
+		if resp.status_code !in [301, 302, 303, 307, 308] {
+			return resp
+		}
+		loc := resp.header.get('Location')
+		if loc == '' {
+			return resp
+		}
+		u := req.url.parse(loc) or { return resp }
+		mut method := req.method
+		mut body := go_io.Reader(go2v.new_str_reader(''))
+		if resp.status_code in [301, 302, 303] {
+			if method != 'GET' && method != 'HEAD' {
+				method = 'GET'
+			}
+		} else if !isnil(req.get_body) {
+			body = req.get_body()!
+		}
+		mut nreq := new_request_with_context(req.ctx, method, u.str(), body)!
+		for k, vs in req.header {
+			if k.to_lower() in ['authorization', 'cookie'] && u.host != req.url.host {
+				continue
+			}
+			nreq.header[k] = vs.clone()
+		}
+		via << req
+		if !isnil(c.check_redirect) {
+			c.check_redirect(nreq, via) or {
+				if err.msg() == err_use_last_response.msg() {
+					return resp
+				}
+				return error('${method_title(req.method)} "${u.str()}": ${err.msg()}')
+			}
+		} else if via.len >= 10 {
+			return error('${method_title(req.method)} "${u.str()}": stopped after 10 redirects')
+		}
+		req = nreq
 	}
-	return do_fetch(r, c.timeout) or {
-		return error('${method_title(r.method)} "${r.url.str()}": ${err.msg()}')
-	}
+	return error('unreachable')
 }
 
 pub fn (c &Client) get(url string) !&Response {
@@ -1113,4 +1174,14 @@ fn go2v_b64_decode(s string) !string {
 		}
 	}
 	return out.bytestr()
+}
+
+// parse_time is http.ParseTime: TimeFormat, RFC 850 or ANSI C dates.
+pub fn parse_time(text string) !go_time.Time_ {
+	for layout in [time_format, 'Monday, 02-Jan-06 15:04:05 MST', 'Mon Jan _2 15:04:05 2006'] {
+		if t := go_time.parse(layout, text) {
+			return t
+		}
+	}
+	return go_time.parse(time_format, text)
 }

@@ -416,6 +416,13 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					return
 				}
 				val := t.castIfNeeded(t.valueExpr(s.Rhs[0], obj.Type(), t.mut[obj]), obj.Type())
+				if _, isMap := obj.Type().Underlying().(*types.Map); isMap && !strings.HasPrefix(val, "unsafe {") {
+					if _, isSel := ast.Unparen(s.Rhs[0]).(*ast.SelectorExpr); isSel {
+						if _, pm := t.isPMap(obj.Type()); !pm {
+							val = "unsafe { " + val + " }" // Go map values alias; V refuses to copy a mut field's map
+						}
+					}
+				}
 				_, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr)
 				_, ptrIdent := ast.Unparen(s.Rhs[0]).(*ast.Ident)
 				ptrIdent = ptrIdent && t.isPtrExpr(s.Rhs[0])

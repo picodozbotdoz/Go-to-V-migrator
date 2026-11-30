@@ -10,6 +10,7 @@ import (
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
 var stdMutCalls = map[string]bool{
+	"encoding/json.Indent": true, "encoding/json.Compact": true, "encoding/json.HTMLEscape": true,
 	"sort.Ints": true, "sort.Strings": true, "maps.Copy": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,

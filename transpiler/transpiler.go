@@ -1473,6 +1473,10 @@ func (t *pkgT) mutKw(obj types.Object) string {
 // funcBodyOverrides replaces the V body of std functions whose Go body
 // cannot carry over (pkgpath.Func@file.go).
 var funcBodyOverrides = map[string]string{
+	// Stainless SDKs' copy of reflect.TypeFor: boxing a zero T into any
+	// fails for interface T in V; the type index is static anyway
+	"github.com/anthropics/anthropic-sdk-go/internal/encoding/json/shims.TypeFor@shims.go": "return go_reflect.type_of_idx(typeof[T]().idx)",
+	"github.com/openai/openai-go/v3/internal/encoding/json/shims.TypeFor@shims.go":         "return go_reflect.type_of_idx(typeof[T]().idx)",
 	// p256GeneratorTables overlays *[43][32]p256AffinePoint on the embedded
 	// little-endian table; go2v's lowered arrays are slices, so decode it
 	"crypto/internal/fips140/nistec.init@p256.go": `mut tables := []P256AffineTable{len: 43}
@@ -2078,6 +2082,12 @@ func (t *pkgT) skippedFunc(d *ast.FuncDecl) bool {
 		rt := d.Recv.List[0].Type
 		if st, ok := rt.(*ast.StarExpr); ok {
 			rt = st.X
+		}
+		switch g := rt.(type) {
+		case *ast.IndexExpr:
+			rt = g.X
+		case *ast.IndexListExpr:
+			rt = g.X
 		}
 		id, ok := rt.(*ast.Ident)
 		if !ok {
