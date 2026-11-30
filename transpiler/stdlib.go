@@ -197,9 +197,9 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	}
 	switch key {
 	case "fmt.Println":
-		return "println(" + t.sprint(c.Args, true) + ")", true
+		return "println(" + t.sprintC(c, c.Args, true) + ")", true
 	case "fmt.Print":
-		return "print(" + t.sprint(c.Args, false) + ")", true
+		return "print(" + t.sprintC(c, c.Args, false) + ")", true
 	case "fmt.Printf":
 		return "print(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
 	case "fmt.Sprintf":
@@ -207,13 +207,13 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	case "log.Printf", "log.Fatalf", "log.Panicf":
 		return t.logCall(key, t.sprintf(c, c.Args[0], c.Args[1:])), true
 	case "log.Println", "log.Fatalln", "log.Panicln":
-		return t.logCall(key, t.sprint(c.Args, true)), true
+		return t.logCall(key, t.sprintC(c, c.Args, true)), true
 	case "log.Print", "log.Fatal", "log.Panic":
-		return t.logCall(key, t.sprint(c.Args, false)), true
+		return t.logCall(key, t.sprintC(c, c.Args, false)), true
 	case "fmt.Sprint":
-		return t.sprint(c.Args, false), true
+		return t.sprintC(c, c.Args, false), true
 	case "fmt.Sprintln":
-		return t.sprint(c.Args, true) + " + '\\n'", true
+		return t.sprintC(c, c.Args, true) + " + '\\n'", true
 	case "fmt.Errorf":
 		// %w builds a traversal-capable wrapper (errs8_wrapchain); dynamic
 		// formats and %-verb-less formats keep the plain error(...) shape
@@ -238,9 +238,9 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		case "fmt.Fprintf":
 			s = t.sprintf(c, c.Args[1], c.Args[2:])
 		case "fmt.Fprintln":
-			s = t.sprint(c.Args[1:], true) + " + '\\n'"
+			s = t.sprintC(c, c.Args[1:], true) + " + '\\n'"
 		default:
-			s = t.sprint(c.Args[1:], false)
+			s = t.sprintC(c, c.Args[1:], false)
 		}
 		switch w {
 		case "os.Stdout":

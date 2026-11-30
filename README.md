@@ -128,10 +128,10 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   distinct types now: value holders compare field-wise, pointer holders compare by pointer
   identity, and mixed-form comparisons are false. Other dynamic values (pointer-only
   implementers, structs with slice/map/func or interface fields) compare by identity.
-- V aliases share a type index with their underlying type, so a named basic/slice/map
-  type is indistinguishable from its underlying type inside an interface: `%T` of a
-  `NamedInt` prints `int`, and `%v`/`%T` switch arms that would rely on telling them
-  apart are omitted.
+- Named basic types (`ID`, `time.Duration`) keep their own V type index inside an
+  interface, so type switches, `%T`, `%v` and `==` tell them apart from the underlying
+  type (`any_named_basic` golden; only V's `is` conflates them, and go2v never uses it
+  for Go type tests). Named slice/map types still format as `?` inside `any`.
 - Fixed arrays box through `Go2vArrBox`, so switches/assertions on them inside `any` are
   exact — but their `%v`/`%T` still degrade to `?` when the dynamic type is only known at
   run time, as does `%T` of a pointer-to-basic holder (the run-time formatter knows

@@ -1289,3 +1289,6 @@ pub fn (d &Decoder) use_numbers() bool {
 pub fn marshal_raw(b strings.Builder) []u8 {
 	return b
 }
+
+// go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).
+pub fn (_ Number) go2v_stringer() {}

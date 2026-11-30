@@ -865,3 +865,10 @@ pub fn (mut t Ticker) reset(d Duration_) {
 	t.mu.unlock()
 	spawn ticker_run(mut t, g, d)
 }
+
+// go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).
+pub fn (_ Duration_) go2v_stringer() {}
+
+pub fn (_ Month) go2v_stringer() {}
+
+pub fn (_ Weekday) go2v_stringer() {}

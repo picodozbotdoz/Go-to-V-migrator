@@ -61,7 +61,36 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 			}
 		}
 	}
+	// named basic types defined by shims (values only: no pointer boxes)
+	for _, key := range shimNamedBasics {
+		i := strings.LastIndex(key, ".")
+		pk := t.prog.byPath[key[:i]]
+		if pk == nil || pk.Mode != modeShim || pk.Types == nil {
+			continue
+		}
+		tn, isTN := pk.Types.Scope().Lookup(key[i+1:]).(*types.TypeName)
+		if !isTN {
+			continue
+		}
+		named, isNamed := tn.Type().(*types.Named)
+		if !isNamed {
+			continue
+		}
+		if iface.Empty() || types.Implements(named, iface) {
+			ts, ptr = append(ts, named), append(ptr, false)
+		}
+	}
 	return
+}
+
+// shimNamedBasics are the named basic types the V shims define as their
+// own alias types, so they keep a distinct type_idx inside interfaces.
+var shimNamedBasics = []string{
+	"time.Duration",
+	"time.Month",
+	"time.Weekday",
+	"log/slog.Level",
+	"encoding/json.Number",
 }
 
 // ifaceTest renders the condition "dynamic type of subj (static interface

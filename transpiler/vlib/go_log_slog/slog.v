@@ -646,3 +646,6 @@ pub fn log_(ctx go_context.Context, level Level, msg string, args ...go2v.Any) {
 pub fn with(args ...go2v.Any) &Logger {
 	return default_logger.with(...args)
 }
+
+// go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).
+pub fn (_ Level) go2v_stringer() {}

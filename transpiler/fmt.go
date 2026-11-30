@@ -664,14 +664,25 @@ func (t *pkgT) anyBasics() []types.Type {
 }
 
 // anyNamedOk reports whether a named type can get its own arm when enumerating
-// an empty interface's contents: only real V struct types qualify (aliases of
-// basic/slice/map/array types share their underlying type_idx in V).
+// an empty interface's contents. V aliases (`type ID = i64`) keep their own
+// type_idx inside an interface (only V's `is` conflates them with the base),
+// and go2v tests dynamic types by type_idx, so basic-kinded named types
+// qualify. Slice/map/array aliases still share helpers badly.
 func anyNamedOk(named *types.Named) bool {
 	switch named.Underlying().(type) {
-	case *types.Struct:
+	case *types.Struct, *types.Basic:
 		return true
 	}
 	return false
+}
+
+// anyNamedArmOk: anyNamedOk, minus pointers to named basics (V cannot
+// format &alias-of-builtin as a pointer).
+func anyNamedArmOk(named *types.Named, ptr bool) bool {
+	if _, isBasic := named.Underlying().(*types.Basic); isBasic && ptr {
+		return false
+	}
+	return anyNamedOk(named)
 }
 
 // mentionsArray reports whether tt is or contains a fixed array type: V's
@@ -1005,7 +1016,7 @@ func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool, f fmtFlag
 		if ptr[i] {
 			ct = types.NewPointer(nt)
 		}
-		if iface.Empty() && !anyNamedOk(nt) {
+		if iface.Empty() && !anyNamedArmOk(nt, ptr[i]) {
 			continue // V aliases cannot be told apart from their underlying type
 		}
 		ifs = append(ifs, fmt.Sprintf("\tif %s {\n\t\treturn %s\n\t}\n", t.ifaceTest("v", tt, ct), t.fmtOf(t.ifaceExtract("v", tt, ct), ct, verb, plus, f)))
@@ -1591,6 +1602,33 @@ fn go2v_quote_rune(r rune) string {
 `)
 }
 
+// sprintC is sprint for call c, spreading a trailing `xs...` operand.
+func (t *pkgT) sprintC(c *ast.CallExpr, args []ast.Expr, ln bool) string {
+	if !c.Ellipsis.IsValid() || len(args) != 1 {
+		return t.sprint(args, ln)
+	}
+	name := "go2v_sprint_spread"
+	if ln {
+		name += "_ln"
+	}
+	if _, done := t.helpers[name]; !done {
+		t.addHelper(name, "")
+		t.imports["go2v"] = true
+		anyT := types.Universe.Lookup("any").Type()
+		item := t.fmtOf("x", anyT, 'v', false, fmtFlags{})
+		sep := "\t\tif i > 0 {\n\t\t\tb.write_string(' ')\n\t\t}\n"
+		if !ln {
+			// Print adds spaces only between operands that are not strings
+			sep = "\t\tis_str := x.type_idx() == typeof[string]().idx\n" +
+				"\t\tif i > 0 && !is_str && !prev_str {\n\t\t\tb.write_string(' ')\n\t\t}\n" +
+				"\t\tprev_str = is_str\n"
+		}
+		t.helpers[name] = "fn " + name + "(xs []go2v.Any) string {\n\tmut b := strings.new_builder(0)\n\tmut prev_str := false\n" +
+			"\tfor i, x in xs {\n" + sep + "\t\tb.write_string(" + item + ")\n\t}\n\t_ = prev_str\n\treturn b.str()\n}\n"
+	}
+	return name + "(" + t.expr(args[0]) + ")"
+}
+
 // sprint mimics fmt.Sprint / Print spacing; ln selects Sprintln rules.
 func (t *pkgT) sprint(args []ast.Expr, ln bool) string {
 	if len(args) == 0 {
@@ -1655,7 +1693,7 @@ func (t *pkgT) dynTypeName(x string, tt types.Type) string {
 			if ptr[i] {
 				ct = types.NewPointer(nt)
 			}
-			if iface.Empty() && !anyNamedOk(nt) {
+			if iface.Empty() && !anyNamedArmOk(nt, ptr[i]) {
 				continue // V aliases cannot be told apart from their underlying type
 			}
 			b.WriteString("\tif " + t.ifaceTest("v", tt, ct) + " {\n\t\treturn " + vQuote(goTypeName(ct)) + "\n\t}\n")
