@@ -181,7 +181,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.imports["go2v"] = true
 		return "go2v.Empty"
 	}
-	key := tt.String()
+	key := tt.String() + localTypesKey(tt)
 	if n, ok := t.anon[key]; ok {
 		return n
 	}
@@ -610,4 +610,39 @@ func isNamedAny(tt types.Type) bool {
 func isIterSeq(tt types.Type) bool {
 	n, ok := types.Unalias(tt).(*types.Named)
 	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "iter" && n.Obj().Name() == "Seq"
+}
+
+// localTypesKey distinguishes anonymous types that mention same-named local
+// types of different functions (each func's `type msg struct`).
+func localTypesKey(tt types.Type) string {
+	var b strings.Builder
+	seen := map[types.Type]bool{}
+	var walk func(types.Type)
+	walk = func(x types.Type) {
+		if seen[x] {
+			return
+		}
+		seen[x] = true
+		switch y := x.(type) {
+		case *types.Named:
+			if o := y.Obj(); o.Pkg() != nil && o.Parent() != o.Pkg().Scope() {
+				fmt.Fprintf(&b, "@%d", o.Pos())
+			}
+		case *types.Pointer:
+			walk(y.Elem())
+		case *types.Slice:
+			walk(y.Elem())
+		case *types.Array:
+			walk(y.Elem())
+		case *types.Map:
+			walk(y.Key())
+			walk(y.Elem())
+		case *types.Struct:
+			for i := 0; i < y.NumFields(); i++ {
+				walk(y.Field(i).Type())
+			}
+		}
+	}
+	walk(tt)
+	return b.String()
 }

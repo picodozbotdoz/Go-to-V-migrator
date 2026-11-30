@@ -7,6 +7,7 @@ import strings
 import os
 import rand
 import crypto.rand as crand
+import encoding.base64 as vbase64
 
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
@@ -3278,6 +3279,18 @@ pub fn pmap_copy[K, V](mut dst PMap[K, V], src &PMap[K, V]) {
 	}
 }
 
+// pmap_clone is maps.Clone for PMaps (nil stays nil).
+pub fn pmap_clone[K, V](m &PMap[K, V]) &PMap[K, V] {
+	if isnil(m) {
+		return m
+	}
+	mut out := new_pmap[K, V]()
+	for p, k in m.keys {
+		out.set(k, m.vals[p])
+	}
+	return out
+}
+
 // pmap_plain copies m into a plain V map (a PMap passed to a generic map[K]V param).
 pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
 	mut out := map[K]V{}
@@ -3449,4 +3462,16 @@ pub fn is_permission(e IError) bool {
 	}
 	m := e.msg()
 	return m.contains('permission denied') || m.contains('Permission denied')
+}
+
+// opaque_encode / opaque_decode stand in for gob-encoded opaque tokens.
+pub fn opaque_encode(s string) string {
+	return vbase64.url_encode_str(s)
+}
+
+pub fn opaque_decode(s string) !string {
+	if s == '' {
+		return error('empty token')
+	}
+	return vbase64.url_decode_str(s)
 }

@@ -262,6 +262,11 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 				return t.reflectStaticType(types.Default(st)), true
 			}
 		}
+	case "maps.Clone":
+		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
+			t.imports["go2v"] = true
+			return "go2v.pmap_clone(" + t.expr(c.Args[0]) + ")", true
+		}
 	case "maps.Copy":
 		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
 			if _, pm2 := t.isPMap(t.typeOf(c.Args[1])); pm2 {

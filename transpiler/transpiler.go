@@ -1510,6 +1510,10 @@ func (t *pkgT) mutKw(obj types.Object) string {
 // funcBodyOverrides replaces the V body of std functions whose Go body
 // cannot carry over (pkgpath.Func@file.go).
 var funcBodyOverrides = map[string]string{
+	// MCP pagination cursors are opaque gob tokens: encoding/gob is not
+	// supported, any reversible encoding of the UID works
+	"github.com/modelcontextprotocol/go-sdk/mcp.encodeCursor@server.go": "return go2v.opaque_encode(uid)",
+	"github.com/modelcontextprotocol/go-sdk/mcp.decodeCursor@server.go": "return &PageToken{\n\tlast_uid: go2v.opaque_decode(cursor) or { return error('failed to decode cursor: ' + err.msg() + ', cursor: ' + cursor) }\n}",
 	// Stainless SDKs' copy of reflect.TypeFor: boxing a zero T into any
 	// fails for interface T in V; the type index is static anyway
 	"github.com/anthropics/anthropic-sdk-go/internal/encoding/json/shims.TypeFor@shims.go": "return go_reflect.type_of_idx(typeof[T]().idx)",
@@ -1992,6 +1996,14 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 			continue
 		}
 		rt := t.vType(r.At(i).Type())
+		if n, ok := types.Unalias(r.At(i).Type()).(*types.Named); ok && !t.ifaceSig && sig.Recv() != nil {
+			if u, isFn := n.Underlying().(*types.Signature); isFn && !isIterSeq(n) {
+				// V never matches an interface method returning a fn alias
+				// against an implementation returning the same alias:
+				// implementations spell the fn type inline
+				rt = t.vType(u)
+			}
+		}
 		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.ifaceSig {
 			// V misparses `m() fn ()` in an interface (the method reads as
 			// returning void): name the fn type

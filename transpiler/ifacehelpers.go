@@ -661,7 +661,8 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 	if !ok || nt.TypeParams().Len() > 0 || !embedForwardersNeeded(st) {
 		return
 	}
-	ms := types.NewMethodSet(nt)
+	vms := types.NewMethodSet(nt)
+	ms := types.NewMethodSet(types.NewPointer(nt))
 	for i := 0; i < ms.Len(); i++ {
 		sel := ms.At(i)
 		idx := sel.Index()
@@ -671,6 +672,13 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		m, ok := sel.Obj().(*types.Func)
 		if !ok {
 			continue
+		}
+		if vms.Lookup(m.Pkg(), m.Name()) == nil {
+			// pointer-only: forwarded for embedded named maps (PMap
+			// methods are free functions), e.g. (*Meta).SetMeta
+			if _, isPM := t.pmapMethodFunc(m); !isPM {
+				continue
+			}
 		}
 		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) && !t.translatedPkg(m.Pkg()) {
 			continue // foreign unexported methods cannot be named (translated ones are pub in V)
@@ -794,6 +802,10 @@ func (t *pkgT) forwardMut(m *types.Func) bool {
 	sig := m.Type().(*types.Signature)
 	if sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
 		return t.stdMethodMut(m) || t.ifaceMethodMut(m)
+	}
+	if _, isPM := t.pmapMethodFunc(m); isPM {
+		_, isPtr := sig.Recv().Type().(*types.Pointer)
+		return isPtr // writes the embedded map field
 	}
 	return false
 }
