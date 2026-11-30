@@ -139,7 +139,15 @@ func TranspileDir(dir string) (*Result, error) {
 		return nil, err
 	}
 	res := &Result{Files: map[string]string{}}
-	addShim := func(vmod string) error {
+	// addShim copies a vlib module, plus the vlib modules it imports (a
+	// shim may build on another, e.g. net/netip on go_net), once each.
+	shimAdded := map[string]bool{}
+	var addShim func(vmod string) error
+	addShim = func(vmod string) error {
+		if shimAdded[vmod] {
+			return nil
+		}
+		shimAdded[vmod] = true
 		ents, err := fs.ReadDir(vlib, "vlib/"+vmod)
 		if err != nil {
 			return err
@@ -150,6 +158,14 @@ func TranspileDir(dir string) (*Result, error) {
 				return err
 			}
 			res.Files[vmod+"/"+e.Name()] = string(b)
+			for _, ln := range strings.Split(string(b), "\n") {
+				f := strings.Fields(ln)
+				if len(f) >= 2 && f[0] == "import" && f[1] != vmod && hasShim(f[1]) {
+					if err := addShim(f[1]); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		return nil
 	}
