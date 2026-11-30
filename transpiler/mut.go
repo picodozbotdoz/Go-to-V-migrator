@@ -43,7 +43,7 @@ var stdMutMethods = map[string]bool{
 	"bytes.Buffer.Write": true, "bytes.Buffer.Reset": true, "bytes.Buffer.String": true,
 	"os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true, "os.File.Write": true,
 	"os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
-	"io/fs.File.Read": true, "io/fs.File.Close": true,
+	"io/fs.File.Read": true, "io/fs.File.Close": true, "os.Root.Close": true,
 }
 
 type paramInfo struct {

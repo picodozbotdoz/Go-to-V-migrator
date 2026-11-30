@@ -3349,3 +3349,104 @@ pub fn append_str(b []u8, s string) []u8 {
 	r << s.bytes()
 	return r
 }
+
+// Root is os.Root: file operations confined to a directory. Names are
+// checked lexically (absolute paths and `..` escapes are rejected); symlinks
+// are not resolved.
+pub struct Root {
+pub mut:
+	dir    string
+	closed bool
+}
+
+pub fn open_root(dir string) !&Root {
+	st := os_stat(dir)!
+	if !st.is_dir() {
+		return error('openat ${dir}: not a directory')
+	}
+	return &Root{
+		dir: dir
+	}
+}
+
+fn (r &Root) path(op string, name string) !string {
+	if r.closed {
+		return error('${op} ${name}: file already closed')
+	}
+	clean := os.norm_path(name)
+	if name.starts_with('/') || clean == '..' || clean.starts_with('../') {
+		return error('${op} ${name}: path escapes from parent')
+	}
+	return os.join_path(r.dir, name)
+}
+
+pub fn (r &Root) name() string {
+	return r.dir
+}
+
+pub fn (mut r Root) close() ! {
+	r.closed = true
+}
+
+pub fn (r &Root) open(name string) !&File {
+	return os_open(r.path('openat', name)!)
+}
+
+pub fn (r &Root) create(name string) !&File {
+	return os_create(r.path('openat', name)!)
+}
+
+pub fn (r &Root) open_file(name string, flag int, perm u32) !&File {
+	return os_open_file(r.path('openat', name)!, flag, perm)
+}
+
+pub fn (r &Root) mkdir(name string, perm u32) ! {
+	mkdir(r.path('mkdirat', name)!, perm)!
+}
+
+pub fn (r &Root) mkdir_all(name string, perm u32) ! {
+	mkdir_all(r.path('mkdirat', name)!, perm)!
+}
+
+pub fn (r &Root) remove(name string) ! {
+	p := r.path('unlinkat', name)!
+	if os.is_dir(p) && !os.is_link(p) {
+		os.rmdir(p) or { return error('unlinkat ${name}: directory not empty') }
+		return
+	}
+	os.rm(p) or { return error('unlinkat ${name}: no such file or directory') }
+}
+
+pub fn (r &Root) rename(oldname string, newname string) ! {
+	os_rename(r.path('renameat', oldname)!, r.path('renameat', newname)!)!
+}
+
+pub fn (r &Root) read_file(name string) ![]u8 {
+	p := r.path('openat', name)!
+	return os.read_bytes(p) or { return error('open ${name}: no such file or directory') }
+}
+
+pub fn (r &Root) write_file(name string, data []u8, perm u32) ! {
+	write_file(r.path('openat', name)!, data, perm)!
+}
+
+pub fn (r &Root) stat(name string) !FileInfo {
+	return os_stat(r.path('statat', name)!)
+}
+
+pub fn (r &Root) lstat(name string) !FileInfo {
+	return os_lstat(r.path('lstatat', name)!)
+}
+
+// read_dir serves fs.ReadDir(root.FS(), name).
+pub fn (r &Root) read_dir(name string) ![]DirEntry {
+	return os_read_dir(r.path('openat', name)!)
+}
+
+pub fn is_permission(e IError) bool {
+	if e is none {
+		return false
+	}
+	m := e.msg()
+	return m.contains('permission denied') || m.contains('Permission denied')
+}
