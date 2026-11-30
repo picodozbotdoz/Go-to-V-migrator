@@ -385,6 +385,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return vt + "(" + z + ")"
 	case *types.Pointer:
+		if _, tp := types.Unalias(tt.Underlying().(*types.Pointer).Elem()).(*types.TypeParam); tp {
+			return "go2v.zero[" + t.vType(tt) + "]()" // V refuses &T(nil) when T is a string alias
+		}
 		return t.vType(tt) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
 		if pm, ok := t.isPMap(tt); ok {

@@ -148,6 +148,8 @@ var stdFuncs = map[string]string{
 	"os.FindProcess":                       "go2v.find_process($0)",
 	"os.Rename":                            "go2v.os_rename($0, $1)",
 	"os.UserHomeDir":                       "go2v.user_home_dir()",
+	"os.UserCacheDir":                      "go2v.user_cache_dir()",
+	"os.UserConfigDir":                     "go2v.user_config_dir()",
 	"maps.Keys":                            "$0.keys()", // iter.Seq lowered to an array
 	"maps.Values":                          "$0.values()",
 	"crypto/subtle.ConstantTimeCompare":    "go2v.constant_time_compare($0, $1)",
@@ -250,6 +252,13 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		if st := t.typeOf(c.Args[0]); st != nil && !types.IsInterface(st) && t.reflectable(st) {
 			if _, isNil := st.(*types.Basic); !isNil || st.(*types.Basic).Kind() != types.UntypedNil {
 				return t.reflectStaticType(types.Default(st)), true
+			}
+		}
+	case "maps.Copy":
+		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
+			if _, pm2 := t.isPMap(t.typeOf(c.Args[1])); pm2 {
+				t.imports["go2v"] = true
+				return "go2v.pmap_copy(mut " + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 			}
 		}
 	case "reflect.ValueOf":
@@ -691,7 +700,7 @@ var stdResultFuncs = map[string]bool{
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
-	"os.UserHomeDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
 	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }

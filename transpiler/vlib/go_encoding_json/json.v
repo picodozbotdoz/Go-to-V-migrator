@@ -10,6 +10,7 @@ import strings
 import encoding.base64
 import go2v
 import go_io
+import go_reflect
 
 // ---- values ----
 
@@ -109,14 +110,20 @@ pub fn (e &UnsupportedTypeError) msg() string {
 pub struct MarshalerError {
 	Error
 pub:
-	type_  string
-	err    IError
-	source string
+	type_name string // set by go2v's generated encoders
+	type_     go_reflect.Type = go_reflect.Type(unsafe { nil }) // set by translated code
+	err_      IError
+	source    string
 }
 
 pub fn (e &MarshalerError) msg() string {
 	src := if e.source == '' { 'MarshalJSON' } else { e.source }
-	return 'json: error calling ' + src + ' for type ' + e.type_ + ': ' + e.err.msg()
+	tn := if e.type_name != '' || go2v.ikey(e.type_) == unsafe { nil } { e.type_name } else { e.type_.str() }
+	return 'json: error calling ' + src + ' for type ' + tn + ': ' + e.err_.msg()
+}
+
+pub fn (e &MarshalerError) unwrap1() IError {
+	return e.err_
 }
 
 pub struct InvalidUnmarshalError {

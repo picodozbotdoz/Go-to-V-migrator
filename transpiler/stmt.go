@@ -416,6 +416,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					return
 				}
 				val := t.castIfNeeded(t.valueExpr(s.Rhs[0], obj.Type(), t.mut[obj]), obj.Type())
+				if _, isSt := obj.Type().Underlying().(*types.Struct); isSt && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") {
+					if _, isID := ast.Unparen(s.Rhs[0]).(*ast.Ident); isID {
+						val = "unsafe { " + val + " }" // a mutable copy of a struct whose pointers alias (Go shallow copy)
+					}
+				}
 				if _, isMap := obj.Type().Underlying().(*types.Map); isMap && !strings.HasPrefix(val, "unsafe {") {
 					if _, isSel := ast.Unparen(s.Rhs[0]).(*ast.SelectorExpr); isSel {
 						if _, pm := t.isPMap(obj.Type()); !pm {
@@ -2616,7 +2621,30 @@ func (t *pkgT) emitBufWriteAssign(s *ast.AssignStmt, define bool) bool {
 		return false
 	}
 	c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr)
-	if !ok || len(c.Args) != 1 {
+	if !ok {
+		return false
+	}
+	if fn := t.calleeFunc(c); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "fmt" && strings.HasPrefix(fn.Name(), "Fprint") {
+		// n, err := fmt.Fprintf(w, ...): the generic-writer template
+		// swallows the error; keep it
+		call := t.expr(s.Rhs[0])
+		if !strings.HasSuffix(call, " or { 0 }") {
+			return false
+		}
+		ev, nv := t.tmp("we"), t.tmp("wn")
+		t.p("mut %s := IError(none)", ev)
+		t.p("%s := %s or { %s = err; 0 }", nv, strings.TrimSuffix(call, " or { 0 }"), ev)
+		if id, ok := s.Lhs[0].(*ast.Ident); !ok || id.Name != "_" {
+			t.assignOrDefine(s.Lhs[0], nv, define && t.isNewDef(s.Lhs[0]))
+		} else {
+			t.p("_ = %s", nv)
+		}
+		if id, ok := s.Lhs[1].(*ast.Ident); !ok || id.Name != "_" {
+			t.assignOrDefine(s.Lhs[1], ev, define && t.isNewDef(s.Lhs[1]))
+		}
+		return true
+	}
+	if len(c.Args) != 1 {
 		return false
 	}
 	sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr)
@@ -2693,4 +2721,17 @@ func sigGeneric(sig *types.Signature) bool {
 		return true
 	}
 	return false
+}
+
+// calleeFunc returns the function or method a call invokes statically.
+func (t *pkgT) calleeFunc(c *ast.CallExpr) *types.Func {
+	switch f := ast.Unparen(c.Fun).(type) {
+	case *ast.Ident:
+		fn, _ := t.info.Uses[f].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		fn, _ := t.info.Uses[f.Sel].(*types.Func)
+		return fn
+	}
+	return nil
 }

@@ -56,10 +56,10 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 				ts, ptr = append(ts, named), append(ptr, true)
 				continue
 			}
-			if types.Implements(named, iface) {
+			if implementsV(named, iface) {
 				ts, ptr = append(ts, named), append(ptr, false)
 			}
-			if types.Implements(types.NewPointer(named), iface) {
+			if implementsV(types.NewPointer(named), iface) {
 				ts, ptr = append(ts, named), append(ptr, true)
 			}
 		}
@@ -308,10 +308,10 @@ func (t *pkgT) implementersIn(pk *Package, it *types.Interface) []types.Type {
 		if _, isFn := named.Underlying().(*types.Signature); isFn {
 			continue
 		}
-		if types.Implements(named, it) {
+		if implementsV(named, it) {
 			out = append(out, named)
 		}
-		if types.Implements(types.NewPointer(named), it) {
+		if implementsV(types.NewPointer(named), it) {
 			out = append(out, types.NewPointer(named))
 		}
 	}
@@ -576,4 +576,26 @@ func goComparableType(tt types.Type, depth int) bool {
 		return goComparableStruct(u, depth+1)
 	}
 	return false
+}
+
+// implementsV is types.Implements minus methods V boxes cannot forward:
+// those promoted from template-mapped std types (bytes.Buffer embeds).
+func implementsV(t types.Type, it *types.Interface) bool {
+	if !types.Implements(t, it) {
+		return false
+	}
+	ms := types.NewMethodSet(t)
+	for i := 0; i < it.NumMethods(); i++ {
+		sel := ms.Lookup(it.Method(i).Pkg(), it.Method(i).Name())
+		if sel == nil || len(sel.Index()) < 2 {
+			continue
+		}
+		recv := sel.Obj().(*types.Func).Type().(*types.Signature).Recv()
+		if rn, ok := derefType(recv.Type()).(*types.Named); ok && rn.Obj().Pkg() != nil {
+			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
+				return false
+			}
+		}
+	}
+	return true
 }

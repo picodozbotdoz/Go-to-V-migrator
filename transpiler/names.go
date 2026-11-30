@@ -262,7 +262,16 @@ func (t *pkgT) nameMethods(named *types.Named) {
 	for i := 0; i < named.NumMethods(); i++ {
 		ms = append(ms, named.Method(i))
 	}
-	sort.SliceStable(ms, func(i, j int) bool { return ms[i].Exported() && !ms[j].Exported() })
+	// on a V-name collision (ExtraFields vs extraFields) the method some
+	// interface declares keeps the plain name, so implementers match it;
+	// otherwise exported first
+	inIface := func(m *types.Func) bool { return t.prog.ifaceMethods[m.Name()] }
+	sort.SliceStable(ms, func(i, j int) bool {
+		if a, b := inIface(ms[i]), inIface(ms[j]); a != b {
+			return a
+		}
+		return ms[i].Exported() && !ms[j].Exported()
+	})
 	for _, m := range ms {
 		nm := safeIdent(snake(m.Name()))
 		if m.Name() == "Error" && implErr {

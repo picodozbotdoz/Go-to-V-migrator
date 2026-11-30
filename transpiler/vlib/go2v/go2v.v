@@ -2509,6 +2509,34 @@ pub fn user_home_dir() !string {
 	return h
 }
 
+// user_cache_dir is os.UserCacheDir (Unix rules).
+pub fn user_cache_dir() !string {
+	if d := os.getenv_opt('XDG_CACHE_HOME') {
+		if d != '' {
+			return d
+		}
+	}
+	h := user_home_dir()!
+	$if macos {
+		return h + '/Library/Caches'
+	}
+	return h + '/.cache'
+}
+
+// user_config_dir is os.UserConfigDir (Unix rules).
+pub fn user_config_dir() !string {
+	if d := os.getenv_opt('XDG_CONFIG_HOME') {
+		if d != '' {
+			return d
+		}
+	}
+	h := user_home_dir()!
+	$if macos {
+		return h + '/Library/Application Support'
+	}
+	return h + '/.config'
+}
+
 // ---- io/fs.FileInfo, io/fs.DirEntry and FileMode ----
 
 pub const mode_dir = u32(1) << 31
@@ -3228,6 +3256,16 @@ pub fn runtime_stack(buf []u8, all bool) int {
 	return 0
 }
 
+// pmap_copy is maps.Copy for PMaps.
+pub fn pmap_copy[K, V](mut dst PMap[K, V], src &PMap[K, V]) {
+	if isnil(src) {
+		return
+	}
+	for p, k in src.keys {
+		dst.set(k, src.vals[p])
+	}
+}
+
 // pmap_plain copies m into a plain V map (a PMap passed to a generic map[K]V param).
 pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
 	mut out := map[K]V{}
@@ -3259,12 +3297,21 @@ pub fn zero[T]() T {
 	}
 }
 
+// tp_str converts a []byte|string type-parameter value to a string.
+pub fn tp_str[T](x T) string {
+	$if T is $array {
+		return x.bytestr()
+	} $else {
+		return string(x)
+	}
+}
+
 // str_bytes views a []byte|string type-parameter value as bytes.
 pub fn str_bytes[T](x T) []u8 {
-	$if T is string {
-		return x.bytes()
-	} $else {
+	$if T is $array {
 		return x
+	} $else {
+		return string(x).bytes()
 	}
 }
 

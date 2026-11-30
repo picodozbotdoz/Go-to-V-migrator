@@ -187,6 +187,11 @@ fn copy_ret(total i64, err IError) !i64 {
 	return go2v.partial([go2v.Any(total)], err)
 }
 
+// copy_buffer is io.CopyBuffer (the buffer is only a hint here).
+pub fn copy_buffer(dst Writer, src Reader, buf []u8) !i64 {
+	return copy_(dst, src)
+}
+
 pub fn copy_n(dst Writer, src Reader, n i64) !i64 {
 	mut cerr := IError(none)
 	written := copy_(dst, limit_reader(src, n)) or {

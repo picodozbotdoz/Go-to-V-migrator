@@ -11,9 +11,18 @@ import (
 // value that is not a plain identifier, dotted identifier or literal must be
 // parenthesised.
 func (t *pkgT) sendValue(e ast.Expr) string {
+	if t.derefdIdent(e) {
+		// a *T param rendered `mut p T`: send its address
+		return "unsafe { &" + t.expr(e) + " }"
+	}
 	s := t.expr(e)
 	if !isIdentLike(s) {
 		return "(" + s + ")"
+	}
+	if _, isPtr := t.typeOf(e).Underlying().(*types.Pointer); isPtr {
+		if _, id := ast.Unparen(e).(*ast.Ident); id {
+			return "unsafe { " + s + " }" // V: a pointer param "might refer to the stack"
+		}
 	}
 	return s
 }
@@ -201,7 +210,7 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 			a.ch = t.tmp("sc")
 			t.p("%s := %s", a.ch, t.expr(comm.Chan))
 			a.sv = t.tmp("sv")
-			t.p("%s := %s", a.sv, t.expr(comm.Value))
+			t.p("%s := %s", a.sv, t.sendValue(comm.Value))
 		default:
 			ch, lhs, tok := selRecv(comm)
 			a.ch, a.lhs, a.tok = t.tmp("sc"), lhs, tok

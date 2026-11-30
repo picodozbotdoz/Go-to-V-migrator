@@ -54,10 +54,10 @@ func (w *jw) tmp(base string) string {
 func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
 	switch name {
 	case "Marshal":
-		at := t.typeOf(c.Args[0])
+		at := t.jsonArgType(c.Args[0])
 		return t.jsonMarshalHelper(at) + "(" + t.jsonArg(c.Args[0], at) + ", true)", true
 	case "MarshalIndent":
-		at := t.typeOf(c.Args[0])
+		at := t.jsonArgType(c.Args[0])
 		h := t.jsonMarshalHelper(at)
 		name := "go2v_jmi_" + strings.TrimPrefix(h, "go2v_jm_")
 		t.addHelper(name, fmt.Sprintf("fn %s(v %s, prefix string, indent string) ![]u8 {\n\treturn %s.indent_bytes(%s(v, true)!, prefix, indent)\n}\n", name, t.vType(at), jmod, h))
@@ -116,6 +116,16 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 }
 
 // jsonArg renders a Marshal argument at its own static type.
+// jsonArgType is the static type a Marshal argument is encoded as: a
+// type-parameter value goes through any (dynamic encoding).
+func (t *pkgT) jsonArgType(e ast.Expr) types.Type {
+	at := t.typeOf(e)
+	if hasTypeParam(at) {
+		return types.NewInterfaceType(nil, nil)
+	}
+	return at
+}
+
 func (t *pkgT) jsonArg(e ast.Expr, at types.Type) string {
 	return t.valueExpr(e, at, false)
 }
@@ -142,7 +152,9 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 	} else {
 		// a pointer value: the helper takes the pointee by reference
 		if _, isNamed := elem.(*types.Named); !isNamed {
-			if _, isSt := elem.Underlying().(*types.Struct); !isSt {
+			_, isSt := elem.Underlying().(*types.Struct)
+			_, isPtr := elem.Underlying().(*types.Pointer)
+			if !isSt && !isPtr {
 				t.warn(e, "json: decoding through a pointer to a non-named type is not supported")
 				return "", "", false
 			}
@@ -667,13 +679,13 @@ func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
 		if m, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("raw")
-			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_: %s, err: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
-			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_: %s, err: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
 			return
 		}
 		if m, ok := jsonMethod(tt, "MarshalText", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("txt")
-			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_: %s, err: err, source: 'MarshalText' }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_name: %s, err_: err, source: 'MarshalText' }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
 			w.p("%s.write_str(mut b, %s.bytestr(), st.html)", jmod, tmp)
 			return
 		}

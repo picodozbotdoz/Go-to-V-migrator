@@ -163,10 +163,10 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 				}
 				continue
 			}
-			if !types.Implements(tn.Type(), it) && !types.Implements(types.NewPointer(tn.Type()), it) {
+			if !implementsV(tn.Type(), it) && !implementsV(types.NewPointer(tn.Type()), it) {
 				continue
 			}
-			if !types.Implements(tn.Type(), it) {
+			if !implementsV(tn.Type(), it) {
 				// pointer-only implementer: the wrapper carries the index
 				if box := t.ptrBoxName(types.NewPointer(tn.Type())); box != "" {
 					if !seen[box] {

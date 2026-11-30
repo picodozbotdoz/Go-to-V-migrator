@@ -1902,3 +1902,42 @@ pub fn (v Value) equal(u Value) bool {
 	}
 	return deep_equal(v.interface_(), u.interface_())
 }
+
+// seq2 is reflect.Value.Seq2 for slices, arrays, strings and maps
+// (map order is the go2v key order).
+pub fn (v Value) seq2() fn (fn (Value, Value) bool) {
+	return fn [v] (yield fn (Value, Value) bool) {
+		if v.kind() == k_map {
+			for k in v.map_keys() {
+				if !yield(k, v.map_index(k)) {
+					return
+				}
+			}
+			return
+		}
+		for i in 0 .. v.len() {
+			if !yield(value_of(go2v.Any(i)), v.index(i)) {
+				return
+			}
+		}
+	}
+}
+
+// seq is reflect.Value.Seq for slices, arrays, maps (keys) and ints.
+pub fn (v Value) seq() fn (fn (Value) bool) {
+	return fn [v] (yield fn (Value) bool) {
+		if v.kind() == k_map {
+			for k in v.map_keys() {
+				if !yield(k) {
+					return
+				}
+			}
+			return
+		}
+		for i in 0 .. v.len() {
+			if !yield(value_of(go2v.Any(i))) {
+				return
+			}
+		}
+	}
+}

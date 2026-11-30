@@ -216,6 +216,9 @@ func (t *pkgT) nilFor(target types.Type) string {
 	case *types.Slice, *types.Map:
 		return t.zeroValue(target)
 	case *types.Pointer:
+		if _, tp := types.Unalias(target.Underlying().(*types.Pointer).Elem()).(*types.TypeParam); tp {
+			return "go2v.zero[" + t.vType(target) + "]()" // V refuses &T(nil) when T is a string alias
+		}
 		return t.vType(target) + "(unsafe { nil })"
 	case *types.Chan:
 		return t.zeroValue(target) // V has no nil channel; an unused one stands in
@@ -834,7 +837,7 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		if _, tp := lt.(*types.TypeParam); tp && types.Identical(lt, rt) {
 			// Go compares pointers and interfaces by identity
 			t.imports["go2v"] = true
-			s := "go2v.same[" + t.vType(lt) + "](voidptr(&" + t.expr(x.X) + "), voidptr(&" + t.expr(x.Y) + "))"
+			s := "go2v.same[" + t.vType(lt) + "](unsafe { voidptr(&" + t.expr(x.X) + ") }, unsafe { voidptr(&" + t.expr(x.Y) + ") })"
 			if x.Op == token.NEQ {
 				s = "!" + s
 			}
@@ -1355,6 +1358,10 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		}
 	}
 	if tb, ok := tu.(*types.Basic); ok && tb.Info()&types.IsString != 0 {
+		if tp, isTP := from.(*types.TypeParam); isTP && typeSetHasString(tp) {
+			t.imports["go2v"] = true
+			return "go2v.tp_str(" + a + ")" // []byte | string type parameter
+		}
 		switch f := fu.(type) {
 		case *types.Slice:
 			if eb, ok := f.Elem().Underlying().(*types.Basic); ok {
