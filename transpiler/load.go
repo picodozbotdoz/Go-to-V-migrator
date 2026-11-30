@@ -60,6 +60,10 @@ var translateStd = map[string]bool{
 	"encoding/base64":       true,
 	"hash/fnv":              true,
 	"net/url":               true,
+	"regexp":                true,
+	"regexp/syntax":         true,
+	"unicode":               true,
+	"strconv":               true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -72,6 +76,9 @@ var skipFiles = map[string]bool{
 	"math/big/floatmarsh.go":  true,
 	"math/big/intmarsh.go":    true,
 	"math/big/ratmarsh.go":    true,
+	// complex numbers (V has none)
+	"strconv/atoc.go": true,
+	"strconv/ctoa.go": true,
 }
 
 // skipFuncs lists std functions, methods (pkg.Type.Method) and types left out of translation because they need

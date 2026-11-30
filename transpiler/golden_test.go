@@ -88,7 +88,7 @@ func TestGolden(t *testing.T) {
 			// V resolves module imports relative to the working directory.
 			cmd := exec.Command(v, "-enable-globals", "-w", "run", ".")
 			cmd.Dir = out
-			cmd.Env = append(os.Environ(), "VCACHE="+vcache)
+			cmd.Env = append(os.Environ(), "VCACHE="+vcache, "V_C_ERROR_BUG_REPORT_DISABLED=1")
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = &stderr

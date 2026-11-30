@@ -22,6 +22,8 @@ BIN="$TMPBASE/go2v-bin"
 ERR="$TMPBASE/go2v-err"
 VERR="$TMPBASE/go2v-verr"
 export VCACHE="${VCACHE:-$TMPBASE/vcache}"
+# never let V upload generated C to bugs.vlang.io on a C compiler error
+export V_C_ERROR_BUG_REPORT_DISABLED=1
 # V's transient build temp follows TMPDIR — keep it on root disk, off the
 # shared tmpfs (2GB /tmp overflowed under 10 concurrent agents).
 export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"

@@ -2679,3 +2679,22 @@ pub fn partial_val[T](e IError, i int, zero T) T {
 	}
 	return zero
 }
+
+// unsafe_string is unsafe.String: a string sharing the n bytes at p.
+pub fn unsafe_string(p &u8, n int) string {
+	return unsafe { tos(p, n) }
+}
+
+// sort_find is sort.Find.
+pub fn sort_find(n int, cmp fn (int) int) (int, bool) {
+	mut i, mut j := 0, n
+	for i < j {
+		h := int(u32(i + j) >> 1)
+		if cmp(h) > 0 {
+			i = h + 1
+		} else {
+			j = h
+		}
+	}
+	return i, i < n && cmp(i) == 0
+}

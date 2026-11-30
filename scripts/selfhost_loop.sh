@@ -25,6 +25,8 @@ V=${V:-v}
 cd "$(dirname "$0")/.."
 TMPBASE="$PWD/scripts/.tmp/selfhost"
 export VCACHE="${VCACHE:-$TMPBASE/vcache}"
+# never let V upload generated C to bugs.vlang.io on a C compiler error
+export V_C_ERROR_BUG_REPORT_DISABLED=1
 export TMPDIR="${TMPDIR:-$TMPBASE/tmp}"
 mkdir -p "$TMPBASE/out-self" "$TMPBASE/out-ref" "$TMPBASE/tmp"
 

@@ -181,9 +181,9 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if pt, ok := t.typeOf(x.X).(*types.Pointer); ok {
 			if _, isSlice := pt.Elem().Underlying().(*types.Slice); isSlice {
 				if _, named := pt.Elem().(*types.Named); !named {
-					// unnamed []T: V treats a reference to the slice as the
-					// slice itself (len/append/index auto-deref)
-					return t.expr(x.X)
+					// unnamed []T: the pointer is &Go2vSlice<T> (V rejects
+					// &[]T), which does not auto-deref like a slice
+					return "(*" + t.expr(x.X) + ")"
 				}
 			}
 		}
@@ -388,6 +388,42 @@ func (t *pkgT) ident(x *ast.Ident) string {
 	return t.objName(obj)
 }
 
+// methodExprLit renders a method expression (*T).M used as a value as a
+// function literal taking the receiver first.
+func (t *pkgT) methodExprLit(sel *types.Selection) (string, bool) {
+	m, isFn := sel.Obj().(*types.Func)
+	sig, isSig := sel.Type().(*types.Signature)
+	if !isFn || !isSig || sig.Variadic() || sig.Params().Len() == 0 {
+		return "", false
+	}
+	var params, args []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		nm := fmt.Sprintf("me%d_", i)
+		pt := t.vType(sig.Params().At(i).Type())
+		params = append(params, nm+" "+pt)
+		if i > 0 {
+			args = append(args, nm)
+		}
+	}
+	res := strings.TrimPrefix(t.vType(types.NewSignatureType(nil, nil, nil, nil, sig.Results(), false)), "fn ()")
+	recv := "me0_"
+	pre := ""
+	if t.mutRecvMethods[m.Origin()] {
+		// a mutating method needs a mutable receiver variable
+		recv, pre = "mr_", "mut mr_ := unsafe { me0_ }; "
+	}
+	call := recv + "." + t.objName(m) + "(" + strings.Join(args, ", ") + ")"
+	res = strings.TrimSpace(res)
+	if strings.HasPrefix(res, "!") || strings.HasPrefix(res, "?") {
+		call += "!"
+	}
+	body := "return " + call
+	if res == "" {
+		body = call
+	}
+	return "fn (" + strings.Join(params, ", ") + ") " + res + " { " + pre + body + " }", true
+}
+
 func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	if id, ok := x.X.(*ast.Ident); ok {
 		if pn, ok := t.info.Uses[id].(*types.PkgName); ok {
@@ -453,6 +489,11 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 			return t.expr(x.X) + t.promotedPath(sel, idx) + "." + t.objName(sel.Obj())
 		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
+	}
+	if sel != nil && sel.Kind() == types.MethodExpr && t.callFun != x {
+		if lit, ok := t.methodExprLit(sel); ok {
+			return lit
+		}
 	}
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
 		isCallee := t.callFun == x
@@ -761,13 +802,13 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 			}
 			return s + " !is " + n
 		}
-		// shim/mapped interfaces have no sentinel struct; V normalizes nil
-		// references to none when boxing, so isnil() is exact.
-		t.warn(e, "nil comparison of shim interface value via isnil")
+		// shim/mapped interfaces have no sentinel struct: a nil one holds
+		// a nil object pointer (isnil() of the interface itself is false)
+		t.imports["go2v"] = true
 		if eq {
-			return "isnil(" + s + ")"
+			return "go2v.ikey(" + s + ") == unsafe { nil }"
 		}
-		return "!isnil(" + s + ")"
+		return "go2v.ikey(" + s + ") != unsafe { nil }"
 	}
 	return s + " " + op + " unsafe { nil }"
 }
@@ -1315,10 +1356,19 @@ func (t *pkgT) compositeLit(cl *ast.CompositeLit) string {
 }
 
 func (t *pkgT) compositeOf(cl *ast.CompositeLit, ty types.Type) string {
+	t.compDepth++
 	s := t.compositeOf2(cl, ty)
+	t.compDepth--
 	if _, named := ty.(*types.Named); named && strings.HasPrefix(s, "[") {
 		switch ty.Underlying().(type) {
-		case *types.Slice, *types.Array:
+		case *types.Slice:
+			return t.vType(ty) + "(" + s + ")"
+		case *types.Array:
+			if t.compDepth > 0 && strings.HasSuffix(s, "]!") {
+				// the enclosing field/element type gives the alias; V's cgen
+				// breaks on Alias([..]!) inside const initializers
+				return s
+			}
 			return t.vType(ty) + "(" + s + ")"
 		}
 	}
@@ -1583,7 +1633,10 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	t.fn = &funcCtx{sig: sig, result: isResultSig(sig), parent: saved}
 	t.out = &bytes.Buffer{}
 	t.ind = savedInd + 1
+	savedCaps := t.closureCaps
+	t.closureCaps = closureCapturedObjs(t.info, fl.Body)
 	params, copies := t.paramList(sig, fl.Type.Params)
+	t.closureCaps = savedCaps
 	for _, c := range copies {
 		t.p("%s", c)
 	}

@@ -344,6 +344,14 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 				init = "init: " + z // V zero-fills interfaces with garbage
 			}
 		}
+		if _, isPtr := u.Elem().Underlying().(*types.Pointer); isPtr && t.loweredArray(u) {
+			init = "init: unsafe { nil }" // see fieldDefault
+		}
+		if t.loweredArray(u) && u.Len() == 0 {
+			// a [0]T value is never nil: slicing it must give a non-nil slice
+			t.imports["go2v"] = true
+			return "go2v.empty[" + t.elemType(u.Elem()) + "]()"
+		}
 		if t.loweredArray(u) {
 			if init != "" {
 				init = ", " + init

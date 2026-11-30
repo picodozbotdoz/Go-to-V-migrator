@@ -537,7 +537,19 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		// e.g. fnv's s[1] ^= c): V has no `^=` and reads through the
 		// pointer need unsafe, so desugar to a plain assignment.
 		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+			if st, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
+				if _, isPtr := t.typeOf(st.X).Underlying().(*types.Pointer); isPtr && s.Tok != token.AND_NOT_ASSIGN {
+					// *p op= v: V modifies through a pointer only in unsafe
+					t.p("unsafe { %s %s %s }", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					return
+				}
+			}
 			if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
+				if _, deref := ast.Unparen(ix.X).(*ast.StarExpr); deref {
+					// (*p)[i] op= v: V indexes through a pointer only in unsafe
+					t.p("unsafe { %s[%s] %s %s }", t.expr(ix.X), t.expr(ix.Index), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					return
+				}
 				if p, ok2 := t.typeOf(ix.X).(*types.Pointer); ok2 {
 					if _, isArr := p.Elem().Underlying().(*types.Array); isArr {
 						l := t.expr(ix.X) + "[" + t.expr(ix.Index) + "]"
@@ -1535,7 +1547,7 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 			if s.Tag == nil {
 				conds = append(conds, t.condOperand(e))
 			} else {
-				conds = append(conds, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
+				conds = append(conds, tag+" == "+parenIfBinary(e, t.valueExpr(e, t.typeOf(s.Tag), false)))
 			}
 		}
 		pre := t.pre
@@ -1598,7 +1610,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 			if s.Tag == nil {
 				cs = append(cs, t.condOperand(e))
 			} else {
-				cs = append(cs, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
+				cs = append(cs, tag+" == "+parenIfBinary(e, t.valueExpr(e, t.typeOf(s.Tag), false)))
 			}
 		}
 		if len(cs) > 0 {
@@ -2278,4 +2290,13 @@ func anySliceExpr(es []ast.Expr) bool {
 		})
 	}
 	return found
+}
+
+// parenIfBinary parenthesizes v, the rendering of e, when e is a binary
+// expression: `switch true { case c == '_': }` must compare true == (c == '_').
+func parenIfBinary(e ast.Expr, v string) string {
+	if _, ok := ast.Unparen(e).(*ast.BinaryExpr); ok {
+		return "(" + v + ")"
+	}
+	return v
 }

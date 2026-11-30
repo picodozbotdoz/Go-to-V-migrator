@@ -63,7 +63,9 @@ type pkgT struct {
 	swBreak        string
 	jsonTmp        int
 	jsonHelpers    map[string]string
-	swCont         string // flag set by an unlabeled continue inside a break wrapper
+	compDepth      int                   // nesting of composite literals being rendered
+	closureCaps    map[types.Object]bool // objects captured by closures/defers of the function being emitted
+	swCont         string                // flag set by an unlabeled continue inside a break wrapper
 	argOverride    []string
 	raw            ast.Expr
 	boxed          map[types.Object]bool
@@ -857,6 +859,10 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 		return "" // V zero-initialises generic fields itself
 	}
 	if a, ok := tt.Underlying().(*types.Array); ok && t.loweredArray(a) {
+		if _, isPtr := a.Elem().Underlying().(*types.Pointer); isPtr {
+			// V's cgen recurses forever zero-filling a self-referential &T
+			return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d, init: unsafe { nil }}", a.Len())
+		}
 		return "[]" + t.elemType(a.Elem()) + fmt.Sprintf("{len: %d}", a.Len())
 	}
 	if _, ok := t.isPMap(tt); ok {
@@ -1138,6 +1144,12 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 					}
 				}
 			}
+			if _, isSl := obj.Type().Underlying().(*types.Slice); isSl && len(vs.Values) == len(vs.Names) {
+				switch ast.Unparen(vs.Values[i]).(type) {
+				case *ast.Ident, *ast.SelectorExpr:
+					val = "unsafe { " + val + " }" // Go shares the backing array
+				}
+			}
 			lines := append(t.pre, t.objName(obj)+" = "+t.castIfNeeded(val, obj.Type()))
 			t.pre = nil
 			t.globalInit[obj] = lines
@@ -1334,6 +1346,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
 	t.markShimIfaceMutParams(obj)
+	t.closureCaps = closureCapturedObjs(t.info, d.Body)
 	params, pcopies := t.paramList(sig, d.Type.Params)
 	copies = append(copies, pcopies...)
 	ret := t.resultString(sig)
@@ -1434,6 +1447,31 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.fn = nil
 }
 
+// closureCapturedObjs lists the objects referenced inside function literals
+// and defer statements of body.
+func closureCapturedObjs(info *types.Info, body *ast.BlockStmt) map[types.Object]bool {
+	res := map[types.Object]bool{}
+	if body == nil {
+		return res
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncLit, *ast.DeferStmt, *ast.GoStmt:
+			ast.Inspect(n, func(m ast.Node) bool {
+				if id, isID := m.(*ast.Ident); isID {
+					if o := info.Uses[id]; o != nil {
+						res[o] = true
+					}
+				}
+				return true
+			})
+			return false
+		}
+		return true
+	})
+	return res
+}
+
 func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []string) {
 	var parts, copies []string
 	ps := sig.Params()
@@ -1480,6 +1518,14 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 			if p, ok := ty.(*types.Pointer); ok {
 				typ = t.vType(p.Elem())
 				t.markDerefd(v)
+				if typ == "strings.Builder" && t.closureCaps[v] {
+					// V closures copy a captured mut array-backed param
+					// (strings.Builder is []u8): capture a pointer instead
+					cp := t.copyName(name)
+					parts = append(parts, "mut "+cp+" "+typ)
+					copies = append(copies, fmt.Sprintf("mut %s := unsafe { &%s }", name, cp))
+					continue
+				}
 			}
 			parts = append(parts, "mut "+name+" "+typ)
 		default:

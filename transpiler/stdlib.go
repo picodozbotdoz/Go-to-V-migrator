@@ -75,6 +75,9 @@ var stdFuncs = map[string]string{
 	"math.Sin":                             "math.sin($0)",
 	"math.Cos":                             "math.cos($0)",
 	"math.Inf":                             "math.inf($0)",
+	"math.NaN":                             "math.nan()",
+	"unsafe.String":                        "go2v.unsafe_string($0, $1)",
+	"unsafe.StringData":                    "$0.str",
 	"math.IsNaN":                           "math.is_nan($0)",
 	"math.IsInf":                           "math.is_inf($0, $1)",
 	"math.Hypot":                           "math.hypot($0, $1)",
@@ -93,6 +96,7 @@ var stdFuncs = map[string]string{
 	"bytes.NewBufferString":                "go2v.new_buffer_string($0)",
 	"strings.LastIndexAny":                 "go2v.last_index_any($0, $1)",
 	"sort.Search":                          "go2v.search($0, $1)",
+	"sort.Find":                            "go2v.sort_find($0, $1)",
 	"unicode.IsGraphic":                    "go2v.is_graphic($0)",
 	"runtime.Caller":                       "go2v.caller($0)",
 	"runtime/debug.Stack":                  "go2v.debug_stack()",
@@ -295,6 +299,12 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		}
 	case "sort.Sort", "sort.Stable":
 		t.addHelper("sortsort", "fn go2v_sort_sort[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j, j - 1); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
+		switch ast.Unparen(c.Args[0]).(type) {
+		case *ast.CompositeLit, *ast.CallExpr:
+			// V passes only variables as mut; the value shares its data anyway
+			t.addHelper("sortsortval", "fn go2v_sort_sort_val[T](x T) {\n\tmut y := x\n\tgo2v_sort_sort(mut y)\n}\n")
+			return "go2v_sort_sort_val(" + t.expr(c.Args[0]) + ")", true
+		}
 		return "go2v_sort_sort(mut " + t.expr(c.Args[0]) + ")", true
 	case "strings.Replace":
 		if n, ok := constInt(t.info.Types[c.Args[3]]); ok && n < 0 {
