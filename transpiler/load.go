@@ -118,9 +118,11 @@ type Program struct {
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface
-	ctxt          build.Context
-	vmods         map[string]string // V module name -> import path
-	errs          []error
+	// partialFuncs: translated (T, error) funcs with a partial return.
+	partialFuncs map[*types.Func]bool
+	ctxt         build.Context
+	vmods        map[string]string // V module name -> import path
+	errs         []error
 
 	// state shared by all package translations (keyed by globally unique objects)
 	names         map[types.Object]string

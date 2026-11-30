@@ -2621,3 +2621,61 @@ pub fn maps_copy[K, V](mut dst map[K]V, src map[K]V) {
 		dst[k] = v
 	}
 }
+
+// Partial carries Go result values returned together with a non-nil
+// error (a short io.ReadFull keeps its byte count). V results hold either
+// values or an error, so the values ride inside the error; callers that
+// bind them unwrap with partial_val / partial_err.
+pub struct Partial {
+pub:
+	// behind a pointer: IError == would otherwise instantiate == over every
+	// Any implementer (strings.Builder's breaks the C build)
+	vals &PartialVals
+	err  IError
+}
+
+pub struct PartialVals {
+pub:
+	vals []Any
+}
+
+pub fn (p Partial) msg() string {
+	return p.err.msg()
+}
+
+pub fn (p Partial) code() int {
+	return p.err.code()
+}
+
+// pany boxes v (any expression, not only an lvalue) as Any.
+pub fn pany[T](v T) Any {
+	return Any(v)
+}
+
+// partial wraps the result values vals with err (err must be non-nil).
+pub fn partial(vals []Any, err IError) IError {
+	return IError(Partial{
+		vals: &PartialVals{
+			vals: vals
+		}
+		err:  err
+	})
+}
+
+// partial_err is the Go error behind e.
+pub fn partial_err(e IError) IError {
+	if e is Partial {
+		return e.err
+	}
+	return e
+}
+
+// partial_val is result value i carried by e, or zero when e carries none.
+pub fn partial_val[T](e IError, i int, zero T) T {
+	if e is Partial {
+		if i < e.vals.vals.len && is_type[T](e.vals.vals[i]) {
+			return unbox[T](e.vals.vals[i])
+		}
+	}
+	return zero
+}

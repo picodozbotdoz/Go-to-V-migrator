@@ -98,7 +98,7 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   semantics for the lazy-allocation idiom, which becomes a reference map (PMap).
 - Interface assertions to implementers in packages that import the asserting one go through
   hooks those packages register at module init.
-- Partial results returned together with a non-nil error are dropped (V results carry either).
+- Partial results returned together with a non-nil error ride inside a `go2v.Partial` error wrapper for `(values..., error)` signatures whose values are unnamed basics or slices; other result types still drop them.
 - `fmt.Errorf`'s `%w` builds the wrap chain only on the static path; dynamic (non-constant)
   format strings render `%w` leaf-only like `%v`, and a nil `%w` operand is tolerated.
   `errors.Unwrap` supports the single `Unwrap() error` form — multi-`%w` wrappers and

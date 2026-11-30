@@ -1546,12 +1546,12 @@ func (p *Program) collectShimMutIfaces() map[string][]*types.Interface {
 			continue
 		}
 		for _, tname := range pk.Types.Scope().Names() {
-			tn, ok := pk.Types.Scope().Lookup(tname).(*types.TypeName)
-			if !ok || !tn.Exported() {
+			tn, isTN := pk.Types.Scope().Lookup(tname).(*types.TypeName)
+			if !isTN || !tn.Exported() {
 				continue
 			}
-			iface, ok := tn.Type().Underlying().(*types.Interface)
-			if !ok {
+			iface, isIface := tn.Type().Underlying().(*types.Interface)
+			if !isIface {
 				continue
 			}
 			for i := 0; i < iface.NumMethods(); i++ {

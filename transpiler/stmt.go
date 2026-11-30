@@ -836,10 +836,16 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		t.p("%s = IError(none)", errName)
 	}
 	onErr := ""
-	if errName != "" {
+	zeros := t.resultZeros(sig)
+	if t.mayPartial(call) {
+		t.imports["go2v"] = true
+		if errName != "" {
+			onErr = errName + " = go2v.partial_err(err); "
+		}
+		zeros = t.partialZeros(sig)
+	} else if errName != "" {
 		onErr = errName + " = err; "
 	}
-	zeros := t.resultZeros(sig)
 	orBlock := " or { " + onErr + zeros + " }"
 	if zeros == "" {
 		orBlock = " or { " + strings.TrimSuffix(onErr, "; ") + " }"
@@ -921,8 +927,17 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 	define := as.Tok == token.DEFINE
 	c := t.rawExpr(call)
 	var rhs string
+	partial := t.mayPartial(call)
+	if partial {
+		t.imports["go2v"] = true
+	}
 	if t.isPropagateOnly(pat.ifs.Body, pat.errObj) {
-		rhs = t.stripTemplateOr(c) + "!"
+		if partial {
+			// strip the carried value: Go returned it zeroed here
+			rhs = t.stripTemplateOr(c) + " or { return go2v.partial_err(err) }"
+		} else {
+			rhs = t.stripTemplateOr(c) + "!"
+		}
 	} else {
 		saved := t.out
 		savedInd := t.ind
@@ -932,6 +947,11 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 			t.fn.errRename = map[types.Object]string{}
 		}
 		t.fn.errRename[pat.errObj] = "err"
+		if partial {
+			pe := t.tmp("perr")
+			t.p("%s := go2v.partial_err(err)", pe)
+			t.fn.errRename[pat.errObj] = pe
+		}
 		t.stmtList(pat.ifs.Body.List)
 		delete(t.fn.errRename, pat.errObj)
 		body := t.out.String()
@@ -1020,11 +1040,18 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	if len(vs) > 0 {
 		retVals = "return " + strings.Join(vs, ", ")
 	}
+	partial := len(vs) > 0 && partialSig(sig) && isPartialReturn(t.info, results)
+	wrapErr := func(e string) string {
+		if !partial {
+			return e
+		}
+		return t.partialWrap(sig, vs, e)
+	}
 	switch t.errKind(errE) {
 	case errNil:
 		t.p("%s", retVals)
 	case errNonNil:
-		t.p("return %s", t.errExpr(errE))
+		t.p("return %s", wrapErr(t.errExpr(errE)))
 	case errCall:
 		// return x, validate()
 		if len(vs) == 0 {
@@ -1037,7 +1064,7 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	default:
 		e := t.expr(errE)
 		t.p("if %s !is none {", e)
-		t.p("\treturn %s", e)
+		t.p("\treturn %s", wrapErr(e))
 		t.p("}")
 		t.p("%s", retVals)
 	}
