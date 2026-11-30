@@ -103,6 +103,10 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 	toV := t.vType(to)
 	toNil := t.nilIface(to)
 	if toNil == "" {
+		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && types.IsInterface(from) && !isEmptyIface(from) && !isErrorType(to) {
+			// V cannot convert between unrelated interfaces
+			return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+		}
 		return toV + "(" + v + ")"
 	}
 	if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() {

@@ -44,6 +44,7 @@ type pkgT struct {
 	hoisted      []string       // hoisted local type declarations
 	skippedSpans [][2]token.Pos // dropped top-level specs and funcs: their expressions need no helpers
 	spansSorted  bool
+	duckLetters  map[types.Object]string   // duck params -> their type parameter (isDuckParam)
 	genTypes     []string                  // generic type declarations (emitted in a file V parses first)
 	globalInit   map[types.Object][]string // init statements of __global vars
 	initFns      []string                  // translated Go init functions, in order
@@ -1815,12 +1816,10 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 		ty := v.Type()
 		typ := t.vType(ty)
-		if n, ok := ty.(*types.Named); ok && sig.Recv() != nil {
+		if sig.Recv() != nil {
 			// V fails to match an interface method whose implementation
 			// takes a fn-type alias with a struct param; spell it inline.
-			if _, isSig := n.Underlying().(*types.Signature); isSig {
-				typ = t.vType(n.Underlying())
-			}
+			typ = t.paramVType(ty)
 		}
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.vType(ty.(*types.Slice).Elem())
@@ -1830,6 +1829,10 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 			// extra type parameter (duck-typed method calls)
 			cp := t.copyName(name)
 			parts = append(parts, cp+" "+duckTP(sig, i))
+			if t.duckLetters == nil {
+				t.duckLetters = map[types.Object]string{}
+			}
+			t.duckLetters[v] = duckTP(sig, i)
 			copies = append(copies, fmt.Sprintf("mut %s := %s", name, cp))
 			continue
 		}
@@ -2037,7 +2040,12 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 // (V fails to match interface methods whose implementation takes a fn-type
 // alias), consistently in methods, interfaces, nil stubs and forwarders.
 func (t *pkgT) paramVType(ty types.Type) string {
-	if n, ok := ty.(*types.Named); ok {
+	if a, ok := ty.(*types.Alias); ok && !isIterSeq(ty) {
+		if u, isSig := types.Unalias(a).(*types.Signature); isSig {
+			return t.vType(u) // alias of a func type: spelled inline too
+		}
+	}
+	if n, ok := types.Unalias(ty).(*types.Named); ok && !isIterSeq(n) {
 		if _, isSig := n.Underlying().(*types.Signature); isSig {
 			return t.vType(n.Underlying())
 		}

@@ -480,7 +480,8 @@ func (t *pkgT) expr(e ast.Expr) string {
 			if _, done := t.helpers[fn]; !done {
 				t.addHelper(fn, "")
 				tn := tpName(tp)
-				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\tif x.type_idx() == typeof[" + tn + "]().idx {\n\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
+				// (T may be instantiated with an interface: no unboxing then)
+				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\t$if " + tn + " is $interface {\n\t\treturn unsafe { *(&" + tn + "(voidptr(&x))) }\n\t} $else {\n\t\tif x.type_idx() == typeof[" + tn + "]().idx {\n\t\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t\t}\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
 				t.imports["go2v"] = true
 			}
 			return fn + gen + "(" + sv + ")"
@@ -676,7 +677,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		isCallee := t.callFun == x
 		recv := t.expr(x.X)
 		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal && !isCallee && types.IsInterface(sel.Recv()) {
-			return t.ifaceMethodValue(recv, m, t.ifaceMethodMut(m))
+			return t.ifaceMethodValue(recv, m, t.ifaceMethodMut(m), sel.Recv())
 		}
 		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal {
 			rx := ast.Unparen(x.X)
@@ -1132,7 +1133,7 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 
 // ifaceMethodValue renders a method value bound to an interface (V has no
 // such values) as a closure over the receiver.
-func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool) string {
+func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool, recvT types.Type) string {
 	sig := m.Type().(*types.Signature)
 	tmp := t.tmp("mv")
 	if mut {
@@ -1168,7 +1169,11 @@ func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool) string {
 	if sig.Results().Len() == 0 {
 		body = call
 	}
-	return "fn [" + capt + "] (" + params.String() + ")" + t.resultString(sig) + " { " + body + " }"
+	gen := ""
+	if tp, ok := recvT.(*types.TypeParam); ok {
+		gen = "[" + tpName(tp) + "] " // V: a closure over a T value must be generic
+	}
+	return "fn [" + capt + "] " + gen + "(" + params.String() + ")" + t.resultString(sig) + " { " + body + " }"
 }
 
 // inferredTypeArgs spells out type arguments Go inferred for a generic
@@ -1441,6 +1446,9 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		// type is distinguishable (see ifacehelpers.go)
 		if cvt := t.boxWrap(from, a); cvt != "" {
 			return t.vType(to) + "(" + cvt + ")"
+		}
+		if _, tp := from.(*types.TypeParam); !tp && types.IsInterface(from) && !types.Identical(from, to) {
+			return t.ifaceConv(a, from, to) // interface to interface
 		}
 		return t.vType(to) + "(" + a + ")"
 	}
@@ -2187,7 +2195,23 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	gen := ""
 	// V treats closures inside generic functions as non-generic unless
 	// they list the type parameters they use: fn [caps] [T, U] (...)
-	if tps := funcLitTypeParams(t.info, fl); len(tps) > 0 {
+	tps := funcLitTypeParams(t.info, fl)
+	if len(t.duckLetters) > 0 && len(tps) > 0 {
+		seenD := map[string]bool{}
+		for _, x := range tps {
+			seenD[x] = true
+		}
+		ast.Inspect(fl, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				if l, ok := t.duckLetters[t.info.Uses[id]]; ok && !seenD[l] {
+					seenD[l] = true
+					tps = append(tps, l) // the closure uses a duck param
+				}
+			}
+			return true
+		})
+	}
+	if len(tps) > 0 {
 		gen = "[" + strings.Join(tps, ", ") + "] "
 		if len(caps) == 0 {
 			// `fn [] [T]` does not parse: capture a dummy

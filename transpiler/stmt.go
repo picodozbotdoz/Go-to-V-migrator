@@ -2297,7 +2297,7 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 		case *ast.SendStmt:
 			// hoist non-identifier send values; Go evaluates every select
 			// operand up front, so doing it before the select matches Go
-			pre, val := t.selectSendValue(comm.Value)
+			pre, val := t.selectSendValue(comm.Value, comm.Chan)
 			if pre != "" {
 				prologue = append(prologue, pre)
 			}
