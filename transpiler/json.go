@@ -63,6 +63,9 @@ func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
 		t.addHelper(name, fmt.Sprintf("fn %s(v %s, prefix string, indent string) ![]u8 {\n\treturn %s.indent_bytes(%s(v, true)!, prefix, indent)\n}\n", name, t.vType(at), jmod, h))
 		return name + "(" + t.jsonArg(c.Args[0], at) + ", " + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
 	case "Unmarshal":
+		if types.IsInterface(t.typeOf(c.Args[1])) {
+			return t.jsonDynCall(t.expr(c.Args[0]), c.Args[1], ""), true
+		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[1])
 		if !ok {
 			return "", false
@@ -84,11 +87,20 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 		t.addHelper(name, fmt.Sprintf("fn %s(e_ &%s.Encoder, v %s) ! {\n\tmut e := unsafe { e_ }\n\te.write_value(%s(v, e.html())!)!\n}\n", name, jmod, t.vType(at), h))
 		return name + "(" + t.expr(sel.X) + ", " + t.jsonArg(c.Args[0], at) + ")", true
 	case "Decoder.Decode":
+		recv := t.expr(sel.X)
+		if !vLvalue(recv) {
+			tmp := t.tmp("jd")
+			t.pre = append(t.pre, "mut "+tmp+" := "+recv)
+			recv = tmp
+		}
+		if types.IsInterface(t.typeOf(c.Args[0])) {
+			return t.jsonDynCall("", c.Args[0], recv), true
+		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[0])
 		if !ok {
 			return "", false
 		}
-		return h + "_s(mut " + t.expr(sel.X) + ", " + arg + ")", true
+		return h + "_s(mut " + recv + ", " + arg + ")", true
 	}
 	return "", false
 }
@@ -747,7 +759,7 @@ func (t *pkgT) jEncMap(w *jw, x string, m *types.Map) {
 	w.p("b.write_u8(`{`)")
 	if kb.Info()&types.IsString != 0 {
 		w.p("mut %s := %s.keys()", keys, x)
-		w.p("%s.sort()", keys)
+		w.p("%s.sort(a < b)", keys)
 		w.p("for %s, %s in %s {", i, k, keys)
 		w.ind++
 		w.p("if %s > 0 { b.write_u8(`,`) }", i)
@@ -964,10 +976,10 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.p("} else {")
 		w.ind++
 		elem := u.Elem()
-		if _, ok := t.jsonOwnMethods(elem); ok {
+		if _, ok := t.jsonOwnMethods(elem); ok && !isNamedFrom(elem, "time", "Time") {
 			w.p("if isnil(%s) { %s = &%s{} }", lv, lv, t.vType(elem))
 			t.jDec(w, lv, elem, j)
-		} else if _, isSt := elem.Underlying().(*types.Struct); isSt {
+		} else if _, isSt := elem.Underlying().(*types.Struct); isSt && !isNamedFrom(elem, "time", "Time") {
 			w.p("if isnil(%s) { %s = &%s{} }", lv, lv, t.vType(elem))
 			t.jDec(w, lv, elem, j)
 		} else {
@@ -979,7 +991,8 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 			}
 			w.p("if !isnil(%s) { %s = *%s }", lv, tmp, lv)
 			t.jDec(w, tmp, elem, j)
-			w.p("%s = &%s(%s)", lv, t.vType(elem), tmp)
+			t.imports["go2v"] = true
+			w.p("%s = go2v.new_val[%s](%s)", lv, t.vType(elem), tmp) // (&i64(x) would cast the number)
 		}
 		w.ind--
 		w.p("}")

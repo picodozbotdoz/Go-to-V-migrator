@@ -7,6 +7,13 @@ import strconv
 pub const ipv4len = 4
 pub const ipv6len = 16
 
+// IPv4zero / IPv4bcast / IPv6zero etc. (Go package vars).
+pub const i_pv4zero = IP([u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0])
+pub const i_pv4bcast = IP([u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 255, 255, 255, 255])
+pub const i_pv6zero = IP([]u8{len: 16})
+pub const i_pv6unspecified = IP([]u8{len: 16})
+pub const i_pv6loopback = IP([u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
+
 const v4_in_v6_prefix = [u8(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
 
 pub type IP = []u8
@@ -568,4 +575,24 @@ pub fn join_host_port(host string, port string) string {
 		return '[' + host + ']:' + port
 	}
 	return host + ':' + port
+}
+
+// UnixAddr is net.UnixAddr (Unix-domain sockets are not supported by the
+// shim's dialers; the type exists for addresses and type switches).
+@[heap]
+pub struct UnixAddr {
+pub mut:
+	name string
+	net  string
+}
+
+pub fn (a &UnixAddr) network() string {
+	return a.net
+}
+
+pub fn (a &UnixAddr) str() string {
+	if isnil(a) {
+		return '<nil>'
+	}
+	return a.name
 }

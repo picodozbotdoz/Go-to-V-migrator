@@ -60,10 +60,27 @@ var translateStd = map[string]bool{
 	"encoding/base64":       true,
 	"hash/fnv":              true,
 	"net/url":               true,
+	"internal/saferio":      true,
 	"regexp":                true,
 	"regexp/syntax":         true,
 	"unicode":               true,
 	"strconv":               true,
+	"encoding":              true,
+	"encoding/asn1":         true,
+	"unicode/utf16":         true,
+	"math/rand/v2":          true,
+	"math/rand":             true,
+	"encoding/pem":          true,
+	"encoding/binary":       true,
+	"internal/chacha8rand":  true,
+}
+
+// translateStdTree reports std packages translated from Go source as a
+// whole tree: the crypto stack (pure-Go fallbacks via the purego tag).
+// crypto/rand stays mapped onto V's crypto.rand.
+func translateStdTree(path string) bool {
+	return path == "crypto" || strings.HasPrefix(path, "crypto/") ||
+		strings.HasPrefix(path, "vendor/golang.org/x/crypto/")
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -72,13 +89,9 @@ var skipFiles = map[string]bool{
 	"go/ast/print.go": true,
 	// math/rand and encoding support in math/big.
 	"go/types/badlinkname.go": true,
-	"math/big/prime.go":       true,
 	"math/big/floatmarsh.go":  true,
 	"math/big/intmarsh.go":    true,
 	"math/big/ratmarsh.go":    true,
-	// complex numbers (V has none)
-	"strconv/atoc.go": true,
-	"strconv/ctoa.go": true,
 }
 
 // skipFuncs lists std functions, methods (pkg.Type.Method) and types left out of translation because they need
@@ -86,6 +99,10 @@ var skipFiles = map[string]bool{
 // fails at V compile time.
 var skipFuncs = map[string]bool{
 	"go/parser.ParseDir": true,
+	// complex numbers (V has none): FormatComplex is rewritten in stdCall
+	"strconv.convErr":       true,
+	"strconv.ParseComplex":  true,
+	"strconv.FormatComplex": true,
 	// fnv's 128-bit variants: New128 returns a pointer to a stack fixed
 	// array, which V cannot heap-allocate (dangles after return)
 	"hash/fnv.New128":   true,
@@ -97,8 +114,6 @@ var skipFuncs = map[string]bool{
 	"math/big.Int.Format":            true,
 	"math/big.Int.Scan":              true,
 	"math/big.Rat.Scan":              true,
-	"math/big.Int.Rand":              true,
-	"math/big.nat.random":            true,
 	"math/big.writeMultiple":         true,
 	"math/big.byteReader":            true,
 	"math/big.byteReader.ReadByte":   true,
@@ -125,6 +140,10 @@ type Program struct {
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface
+	// jsonDyn: pointee types of pointers passed (through interface-typed
+	// params) to json.Unmarshal / Decoder.Decode with an interface target
+	jsonDyn     []types.Type
+	jsonDynDone bool
 	// partialFuncs: translated (T, error) funcs with a partial return.
 	partialFuncs map[*types.Func]bool
 	ctxt         build.Context
@@ -132,18 +151,22 @@ type Program struct {
 	errs         []error
 
 	// state shared by all package translations (keyed by globally unique objects)
-	names         map[types.Object]string
-	tOf           map[*types.Package]*pkgT // translator of each translated package (wrapper injection)
-	mutRecv       map[*types.Func]bool
-	mutParam      map[types.Object]bool
-	copyParm      map[types.Object]bool
-	heapTypes     map[types.Object]bool
-	globalFns     map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
-	refMaps       map[string]bool         // map types stored as elements of other maps (pmap.go)
-	ifaceMethods  map[string]bool         // interface method names in the program (pmap.go)
-	anyKeyStructs map[string]*types.Named // struct types used as map[any]V key expressions (pmap.go)
-	anyKeyIfaces  map[string]types.Type   // non-empty interface types of those key expressions (pmap.go)
-	initCounter   int                     // synthesized go2v_init_N names
+	names          map[types.Object]string
+	tOf            map[*types.Package]*pkgT // translator of each translated package (wrapper injection)
+	mutRecv        map[*types.Func]bool
+	mutParam       map[types.Object]bool
+	copyParm       map[types.Object]bool
+	heapTypes      map[types.Object]bool
+	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
+	refMaps        map[string]bool         // map types stored as elements of other maps (pmap.go)
+	ifaceMethods   map[string]bool         // interface method names in the program (pmap.go)
+	anyKeyStructs  map[string]*types.Named // struct types used as map[any]V key expressions (pmap.go)
+	anyKeyIfaces   map[string]types.Type   // non-empty interface types of those key expressions (pmap.go)
+	initCounter    int                     // synthesized go2v_init_N names
+	slicedArrays   map[string]bool         // Go fixed arrays sliced anywhere in the program (lowered to V slices)
+	extAssigned    map[types.Object]bool   // package vars assigned from other packages
+	globalVarNames map[string]bool         // V names of package vars (program-wide: __global C names)
+	reflectState   int                     // 0 unknown, 1 off, 2 a translated package imports reflect
 }
 
 // Load type-checks the package in dir and everything it imports, from source.
@@ -196,7 +219,7 @@ func (p *Program) modeOf(bp *build.Package) pkgMode {
 	if extShims[bp.ImportPath] != "" {
 		return modeShim
 	}
-	if !bp.Goroot || translateStd[bp.ImportPath] {
+	if !bp.Goroot || translateStd[bp.ImportPath] || (translateStdTree(bp.ImportPath) && !hasShim(stdVMod(bp.ImportPath))) {
 		return modeTranslate
 	}
 	if hasShim(stdVMod(bp.ImportPath)) {
@@ -228,7 +251,10 @@ func hasShim(vmod string) bool {
 // stdVMod names the V module for a standard-library import path:
 // go/token -> go_token, sync/atomic -> go_sync_atomic.
 func stdVMod(path string) string {
-	s := strings.ReplaceAll(path, "/", "_")
+	// vendored std deps: vendor/golang.org/x/crypto/... -> go_x_crypto_...
+	path = strings.TrimPrefix(path, "vendor/golang.org/")
+	path = strings.TrimPrefix(path, "vendor/")
+	s := strings.NewReplacer("/", "_", ".", "_", "-", "_").Replace(path)
 	if !strings.HasPrefix(s, "go_") {
 		s = "go_" + s
 	}

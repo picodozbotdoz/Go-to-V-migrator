@@ -133,6 +133,18 @@ pub fn (ctxt &Context) import_(path string, src_dir string, mode ImportMode) !&P
 				goroot = true
 			}
 		}
+		if dir == '' && ctxt.goroot != '' && src_dir != '' {
+			// std packages import their vendored deps (GOROOT/src/vendor)
+			src := os.join_path(ctxt.goroot, 'src') + '/'
+			if (src_dir + '/').starts_with(src) {
+				d := os.join_path(ctxt.goroot, 'src', 'vendor', path)
+				if os.is_dir(d) {
+					dir = d
+					goroot = true
+					import_path = 'vendor/' + path
+				}
+			}
+		}
 		if dir == '' {
 			// Module-mode resolution runs from Context.dir (like Go's `go
 			// list` working directory), falling back to src_dir.

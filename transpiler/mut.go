@@ -4,6 +4,8 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"io/fs"
+	"strings"
 )
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
@@ -14,6 +16,7 @@ var stdMutCalls = map[string]bool{
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
 	"io.Reader.Read":             true, // shim interface: read(mut p []u8)
+	"io.ReaderAt.ReadAt":         true, // shim interface: read_at(mut p []u8, off i64)
 	"os.File.Read":               true,
 	"net.Conn.Read":              true,
 	"net/http.Handler.ServeHTTP": true, // shim interface: serve_http(mut w ResponseWriter, r &Request)
@@ -53,6 +56,11 @@ func (t *pkgT) analyzeMut() {
 	t.mutParam = map[types.Object]bool{}
 	t.copyParm = t.prog.copyParm
 	t.globals = map[types.Object]bool{}
+	for o := range t.prog.extAssigned {
+		if o.Pkg() == t.pkg {
+			t.globals[o] = true // assigned from another package
+		}
+	}
 	t.mutRecvMethods = t.prog.mutRecv
 	t.funcValues = map[*types.Func]bool{}
 	t.mutParam = t.prog.mutParam
@@ -70,6 +78,33 @@ func (t *pkgT) analyzeMut() {
 					if _, isLit := ast.Unparen(v).(*ast.FuncLit); isLit && i < len(vs.Names) {
 						if obj := t.info.Defs[vs.Names[i]]; obj != nil {
 							t.globals[obj] = true
+						}
+					}
+					arrOfSliced := false
+					if i < len(vs.Names) {
+						if obj := t.info.Defs[vs.Names[i]]; obj != nil {
+							if at, ok := obj.Type().Underlying().(*types.Array); ok && !t.loweredArray(at) {
+								if et, ok := at.Elem().Underlying().(*types.Array); ok && t.loweredArray(et) {
+									// V emits a fixed array of dynamic arrays as a
+									// static C initializer, which C rejects
+									arrOfSliced = true
+								}
+							}
+						}
+					}
+					if t.callsFunc(v) || t.refsPkgVar(v) || arrOfSliced {
+						// V orders consts by direct references only; a
+						// function-call initializer may read other package
+						// vars (edwards25519's identity needs feOne), so it
+						// runs in the module init in Go's InitOrder
+						names := vs.Names
+						if len(vs.Values) == len(vs.Names) {
+							names = vs.Names[i : i+1]
+						}
+						for _, nm := range names {
+							if obj := t.info.Defs[nm]; obj != nil {
+								t.globals[obj] = true
+							}
 						}
 					}
 				}
@@ -183,6 +218,9 @@ func (t *pkgT) analyzeMut() {
 			t.globals[obj] = true
 			return
 		}
+		if t.markForeignGlobal(obj) {
+			return
+		}
 		t.mut[obj] = true
 	}
 	// markContent marks the root of e as having its contents mutated.
@@ -279,6 +317,8 @@ func (t *pkgT) analyzeMut() {
 								}
 							}
 							markAssigned(t.info.Uses[id])
+						} else if sel, ok := l.(*ast.SelectorExpr); ok && t.isPkgQualified(sel) {
+							markAssigned(t.info.Uses[sel.Sel]) // pkg.Var = ...
 						} else {
 							markContent(l)
 						}
@@ -310,7 +350,19 @@ func (t *pkgT) analyzeMut() {
 					}
 				case *ast.UnaryExpr:
 					if s.Op == token.AND {
-						if _, isLit := s.X.(*ast.CompositeLit); !isLit {
+						sliceElem := false
+						if ix, ok := ast.Unparen(s.X).(*ast.IndexExpr); ok {
+							// &x[i] of a slice: emitted as unsafe { &x[i] },
+							// which needs no mut slice (it shares storage)
+							// (params only: locals may still be written as x[i] by
+							// helpers such as errors.As targets)
+							if _, isSl := t.typeOf(ix.X).Underlying().(*types.Slice); isSl {
+								if root, _ := t.rootIdent(ix.X); root != nil {
+									_, sliceElem = params[t.info.Uses[root]]
+								}
+							}
+						}
+						if _, isLit := s.X.(*ast.CompositeLit); !isLit && !sliceElem {
 							markContent(s.X)
 							if id, ok := ast.Unparen(s.X).(*ast.Ident); ok {
 								if obj := t.info.Uses[id]; obj != nil && obj.Parent() != t.pkg.Scope() {
@@ -506,7 +558,9 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 	if sel, ok := fun.(*ast.SelectorExpr); ok {
 		if s := t.info.Selections[sel]; s != nil && s.Kind() == types.MethodVal {
 			m := s.Obj().(*types.Func)
-			if t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m) || (types.IsInterface(s.Recv()) && t.ifaceMethodMut(m)) {
+			_, tpRecv := s.Recv().(*types.TypeParam)
+			if t.mutRecvMethods[m.Origin()] || t.stdMethodMut(m) || ((types.IsInterface(s.Recv()) || isIfaceMethod(m)) && t.ifaceMethodMut(m)) || tpRecv {
+				// (a type parameter's instantiation may take a mut receiver)
 				markContent(sel.X)
 			}
 		} else if id, ok := sel.X.(*ast.Ident); ok {
@@ -514,7 +568,7 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 				if stdMutCalls[pn.Imported().Path()+"."+sel.Sel.Name] && len(c.Args) > 0 {
 					markContent(c.Args[0])
 				}
-				if pn.Imported().Path() == jsonPkg && sel.Sel.Name == "Unmarshal" && len(c.Args) == 2 {
+				if pn.Imported().Path() == jsonPkg && sel.Sel.Name == "Unmarshal" && len(c.Args) == 2 && !types.IsInterface(t.typeOf(c.Args[1])) {
 					markContent(c.Args[1]) // decodes through the pointer
 				}
 			}
@@ -556,9 +610,12 @@ func (t *pkgT) stdMethodMut(m *types.Func) bool {
 		return false
 	}
 	if types.IsInterface(named) {
-		// shim interfaces declare their methods mut
+		// shim interfaces: as declared in the shim's V source
 		pk := t.prog.pkgOf(named.Obj().Pkg())
-		return pk != nil && pk.Mode == modeShim
+		if pk == nil || pk.Mode != modeShim {
+			return false
+		}
+		return shimIfaceMethodMut(pk.VMod, named.Obj().Name(), t.objName(m))
 	}
 	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
 		_, isPtr := sig.Recv().Type().(*types.Pointer)
@@ -651,4 +708,139 @@ func (t *pkgT) fmtMethodMut(tt types.Type) bool {
 		}
 	}
 	return false
+}
+
+// markForeignGlobal records an assignment to another package's variable:
+// its owner must keep it a V global (not a const).
+func (t *pkgT) markForeignGlobal(obj types.Object) bool {
+	v, ok := obj.(*types.Var)
+	if !ok || v.Pkg() == nil || v.Pkg() == t.pkg || v.Parent() != v.Pkg().Scope() {
+		return false
+	}
+	if t.prog.extAssigned == nil {
+		t.prog.extAssigned = map[types.Object]bool{}
+	}
+	t.prog.extAssigned[obj] = true
+	if ot := t.prog.tOf[v.Pkg()]; ot != nil && ot.globals != nil {
+		ot.globals[obj] = true
+	}
+	return true
+}
+
+// isPkgQualified reports whether sel is a package-qualified identifier.
+func (t *pkgT) isPkgQualified(sel *ast.SelectorExpr) bool {
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, isPkg := t.info.Uses[id].(*types.PkgName)
+	return isPkg
+}
+
+var shimIfaceMut = map[string]map[string]bool{}
+
+// shimIfaceMethodMut reports whether shim interface iface in module vmod
+// declares method under its `mut:` section. Unknown methods count as mut.
+func shimIfaceMethodMut(vmod, iface, method string) bool {
+	key := vmod + "." + iface
+	ms, ok := shimIfaceMut[key]
+	if !ok {
+		ms = map[string]bool{}
+		ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
+		for _, e := range ents {
+			b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+			if err != nil {
+				continue
+			}
+			lines := strings.Split(string(b), "\n")
+			for i, l := range lines {
+				if strings.TrimSpace(l) != "pub interface "+iface+" {" {
+					continue
+				}
+				inMut := false
+				for _, ml := range lines[i+1:] {
+					tl := strings.TrimSpace(ml)
+					if tl == "}" {
+						break
+					}
+					if tl == "mut:" {
+						inMut = true
+						continue
+					}
+					if j := strings.Index(tl, "("); j > 0 {
+						ms[tl[:j]] = inMut
+					}
+				}
+			}
+		}
+		shimIfaceMut[key] = ms
+	}
+	isMut, found := ms[method]
+	return isMut || !found
+}
+
+// callsFunc reports whether e calls a declared function or method (not a
+// conversion or builtin), so evaluating it may read package state.
+func (t *pkgT) callsFunc(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		c, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		if tv, ok := t.info.Types[c.Fun]; ok && tv.IsType() {
+			return true
+		}
+		var id *ast.Ident
+		switch f := ast.Unparen(c.Fun).(type) {
+		case *ast.Ident:
+			id = f
+		case *ast.SelectorExpr:
+			id = f.Sel
+		case *ast.IndexExpr:
+			if x, ok := f.X.(*ast.Ident); ok {
+				id = x
+			}
+		}
+		if id != nil {
+			if _, isB := t.info.Uses[id].(*types.Builtin); isB {
+				return true
+			}
+			if fn, isF := t.info.Uses[id].(*types.Func); isF && fn.Pkg() != nil && fn.Pkg() != t.pkg && !t.isTranslated(fn.Pkg().Path()) {
+				return true // mapped/shim std calls read no Go package vars
+			}
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
+// refsPkgVar reports whether e reads a package-level variable of this
+// package. V's const sort ignores references inside unsafe blocks (which
+// go2v uses for aliasing), so such initializers run in the module init in
+// Go's InitOrder instead.
+func (t *pkgT) refsPkgVar(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, isLit := n.(*ast.FuncLit); isLit {
+			return false
+		}
+		if id, ok := n.(*ast.Ident); ok {
+			if v, ok := t.info.Uses[id].(*types.Var); ok && v.Pkg() == t.pkg && v.Parent() == t.pkg.Scope() {
+				found = true
+			}
+		}
+		return true
+	})
+	return found
 }

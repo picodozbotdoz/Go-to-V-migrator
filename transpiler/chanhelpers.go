@@ -66,7 +66,21 @@ func (t *pkgT) ensureChSendHelper() {
 // divergent on closed channels.
 func (t *pkgT) emitSend(s *ast.SendStmt) {
 	t.ensureChSendHelper()
-	t.p("go2v_chsend(%s, %s)", t.expr(s.Chan), t.expr(s.Value))
+	ch := t.typeOf(s.Chan).Underlying().(*types.Chan)
+	if _, isPtr := ch.Elem().Underlying().(*types.Pointer); isPtr {
+		// V generics turn chan &X into chan mut X: send inline
+		c := t.expr(s.Chan)
+		if !isIdentLike(c) {
+			tmp := t.tmp("ch")
+			t.pre = append(t.pre, tmp+" := "+c)
+			c = tmp
+		}
+		v := t.valueExpr(s.Value, ch.Elem(), false)
+		t.p("if %s.closed { panic('send on closed channel') }", c)
+		t.p("%s <- %s", c, v)
+		return
+	}
+	t.p("go2v_chsend(%s, %s)", t.expr(s.Chan), t.valueExpr(s.Value, ch.Elem(), false))
 }
 
 // isPlainIdent reports whether s is a bare V identifier (no dots, no digits

@@ -71,6 +71,11 @@ pub fn read_all(r_ Reader) ![]u8 {
 	return out
 }
 
+pub interface ReaderAt {
+mut:
+	read_at(mut p []u8, off i64) !int
+}
+
 pub interface ByteReader {
 mut:
 	read_byte() !u8
@@ -335,4 +340,109 @@ pub fn multi_reader(rs ...Reader) Reader {
 	return Reader(&MultiReaderT{
 		rs: rs
 	})
+}
+
+
+// ---- io.Pipe ----
+
+@[heap]
+struct PipeState {
+mut:
+	ch       chan []u8
+	ack      chan int
+	rerr     IError = IError(none) // error reads report after close
+	werr     IError = IError(none) // error writes report after reader close
+	wclosed  bool
+	rclosed  bool
+	leftover []u8
+}
+
+@[heap]
+pub struct PipeReader {
+mut:
+	p &PipeState
+}
+
+@[heap]
+pub struct PipeWriter {
+mut:
+	p &PipeState
+}
+
+// pipe is io.Pipe: each Write hands its data to Reads and blocks until
+// they have consumed all of it.
+pub fn pipe() (&PipeReader, &PipeWriter) {
+	st := &PipeState{
+		ch:  chan []u8{}
+		ack: chan int{}
+	}
+	return &PipeReader{
+		p: st
+	}, &PipeWriter{
+		p: st
+	}
+}
+
+pub fn (mut r PipeReader) read(mut b []u8) !int {
+	mut p := r.p
+	if p.rclosed {
+		return err_closed_pipe
+	}
+	if p.leftover.len == 0 {
+		chunk := <-p.ch or {
+			if p.rerr !is none {
+				return p.rerr
+			}
+			return eof
+		}
+		p.leftover = chunk
+	}
+	n := copy(mut b, p.leftover)
+	p.leftover = p.leftover[n..]
+	if p.leftover.len == 0 {
+		p.ack <- 0
+	}
+	return n
+}
+
+pub fn (mut r PipeReader) close() ! {
+	r.close_with_error(IError(none))!
+}
+
+pub fn (mut r PipeReader) close_with_error(err IError) ! {
+	mut p := r.p
+	if !p.rclosed {
+		p.rclosed = true
+		p.werr = if err is none { err_closed_pipe } else { err }
+		p.ack.close()
+	}
+}
+
+pub fn (mut w PipeWriter) write(b []u8) !int {
+	mut p := w.p
+	if p.wclosed {
+		return err_closed_pipe
+	}
+	if p.rclosed {
+		return p.werr
+	}
+	if b.len == 0 {
+		return 0
+	}
+	p.ch <- b.clone()
+	_ := <-p.ack or { return p.werr }
+	return b.len
+}
+
+pub fn (mut w PipeWriter) close() ! {
+	w.close_with_error(IError(none))!
+}
+
+pub fn (mut w PipeWriter) close_with_error(err IError) ! {
+	mut p := w.p
+	if !p.wclosed {
+		p.wclosed = true
+		p.rerr = err
+		p.ch.close()
+	}
 }

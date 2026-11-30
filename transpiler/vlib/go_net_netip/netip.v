@@ -106,3 +106,32 @@ pub fn (a Addr) str() string {
 	}
 	return s
 }
+
+pub fn (a Addr) as_slice() []u8 {
+	return a.ip.clone()
+}
+
+pub fn (a Addr) as16() [16]u8 {
+	mut r := [16]u8{}
+	if a.ip.len == 4 {
+		r[10] = 0xff
+		r[11] = 0xff
+		for i in 0 .. 4 {
+			r[12 + i] = a.ip[i]
+		}
+	} else if a.ip.len == 16 {
+		for i in 0 .. 16 {
+			r[i] = a.ip[i]
+		}
+	}
+	return r
+}
+
+pub fn addr_from_slice(s []u8) (Addr, bool) {
+	if s.len != 4 && s.len != 16 {
+		return Addr{}, false
+	}
+	return Addr{
+		ip: s.clone()
+	}, true
+}

@@ -6,6 +6,7 @@
 module go_time
 
 import time
+import go2v
 import sync
 
 pub type Duration_ = i64
@@ -405,6 +406,17 @@ pub const local = &Location{
 	offset: time.offset()
 }
 
+// load_location supports UTC and Local; other zones need tzdata parsing
+// (not implemented) and report an error like Go without tzdata.
+pub fn load_location(name string) !&Location {
+	match name {
+		'', 'UTC' { return utc }
+		'Local' { return local }
+		else {}
+	}
+	return error('unknown time zone ' + name)
+}
+
 pub fn fixed_zone(name string, offset int) &Location {
 	return &Location{
 		name:   name
@@ -423,7 +435,7 @@ pub mut:
 	loc  &Location = unsafe { nil }
 }
 
-fn (t Time_) location() &Location {
+fn (t Time_) loc() &Location {
 	if isnil(t.loc) {
 		return utc
 	}
@@ -626,8 +638,14 @@ pub fn (t Time_) in_(loc &Location) Time_ {
 	}
 }
 
-pub fn (t Time_) location_() &Location {
-	return t.location()
+pub fn (t Time_) location() &Location {
+	return t.loc()
+}
+
+// zone is Time.Zone: the zone abbreviation and its offset east of UTC.
+pub fn (t Time_) zone() (string, int) {
+	l := t.loc()
+	return l.name, l.offset
 }
 
 pub fn (t Time_) add(d Duration_) Time_ {
@@ -650,7 +668,7 @@ pub fn (t Time_) add(d Duration_) Time_ {
 pub fn (t Time_) add_date(years int, months int, days int) Time_ {
 	y, m, d := t.date()
 	h, mi, s := t.clock()
-	return date(y + years, Month(int(m) + months), d + days, h, mi, s, int(t.nsec), t.location())
+	return date(y + years, Month(int(m) + months), d + days, h, mi, s, int(t.nsec), t.loc())
 }
 
 pub fn (t Time_) sub(u Time_) Duration_ {
@@ -872,3 +890,9 @@ pub fn (_ Duration_) go2v_stringer() {}
 pub fn (_ Month) go2v_stringer() {}
 
 pub fn (_ Weekday) go2v_stringer() {}
+
+// go2v_any_anchor makes V generate the go2v.Any conversions of these
+// types (needed when an interface holding them converts to go2v.Any).
+pub fn go2v_any_anchor() []go2v.Any {
+	return [go2v.Any(Duration_(0)), go2v.Any(Month(0)), go2v.Any(Weekday(0))]
+}

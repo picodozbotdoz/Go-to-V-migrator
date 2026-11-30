@@ -5,6 +5,8 @@ import math
 import time
 import strings
 import os
+import rand
+import crypto.rand as crand
 
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
@@ -44,6 +46,10 @@ pub fn mkey[T](x T) string {
 	} $else $if T is $float {
 		return '${x}'
 	} $else $if T is bool {
+		return '${x}'
+	} $else $if T.unaliased_typ is $array {
+		return '${x}' // Go array keys compare by value
+	} $else $if T.unaliased_typ is $array_fixed {
 		return '${x}'
 	} $else {
 		return u64(ikey(x)).str()
@@ -174,7 +180,19 @@ pub fn unbox2[I, T](x I) T {
 
 // unref2 returns the pointer of dynamic type &T held by interface value x.
 pub fn unref2[I, T](x I) &T {
-	return unsafe { &T(ikey(x)) }
+	// through a struct: V's &T(p) is a value cast when T aliases a slice
+	// or string
+	p := ikey(x)
+	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+}
+
+struct PtrCell[T] {
+	p &T = unsafe { nil }
+}
+
+// str avoids V's generated str(), which miscompiles when T is a pointer.
+fn (c PtrCell[T]) str() string {
+	return 'PtrCell'
 }
 
 // is_error reports whether x holds a V builtin error value.
@@ -466,6 +484,17 @@ pub fn sprintf(format string, args []Any) string {
 			i++
 		}
 		mut width := 0
+		if i < format.len && format[i] == `*` {
+			i++
+			if ai < args.len {
+				width = star_arg(args[ai])
+				ai++
+			}
+			if width < 0 {
+				minus = true
+				width = -width
+			}
+		}
 		for i < format.len && format[i] >= `0` && format[i] <= `9` {
 			width = width * 10 + int(format[i] - `0`)
 			i++
@@ -474,6 +503,16 @@ pub fn sprintf(format string, args []Any) string {
 		if i < format.len && format[i] == `.` {
 			i++
 			prec = 0
+			if i < format.len && format[i] == `*` {
+				i++
+				if ai < args.len {
+					prec = star_arg(args[ai])
+					ai++
+				}
+				if prec < 0 {
+					prec = -1
+				}
+			}
 			for i < format.len && format[i] >= `0` && format[i] <= `9` {
 				prec = prec * 10 + int(format[i] - `0`)
 				i++
@@ -1736,6 +1775,14 @@ pub fn nil_pmap[K, V]() &PMap[K, V] {
 }
 
 // new_buffer_string mirrors bytes.NewBufferString.
+// new_buffer is bytes.NewBuffer: the buffer starts with b's contents and
+// keeps b's capacity.
+pub fn new_buffer(b []u8) &strings.Builder {
+	mut sb := strings.new_builder(if b.cap > 0 { b.cap } else { 0 })
+	sb.write(b) or {}
+	return new_val[strings.Builder](sb)
+}
+
 pub fn new_buffer_string(s string) &strings.Builder {
 	mut b := strings.new_builder(s.len)
 	b.write_string(s)
@@ -1801,6 +1848,36 @@ pub fn reslice[T](a []T, lo int, hi int) []T {
 	arr.len = hi
 	b := unsafe { *(&[]T(&arr)) }
 	return b[lo..hi]
+}
+
+// view is Go's a[lo:hi] on a slice: it shares a's storage and keeps Go's
+// capacity (cap(a)-lo), so an append that fits writes in place and hi may
+// run past len up to cap. (V's own a[lo..hi] has cap == len and copies on
+// append.)
+@[inline]
+pub fn view[T](a []T, lo int, hi int) []T {
+	if lo < 0 || hi < lo || hi > a.cap {
+		panic('runtime error: slice bounds out of range [' + lo.str() + ':' + hi.str() + '] with capacity ' + a.cap.str())
+	}
+	s := if lo <= a.len { unsafe { a[lo..lo] } } else { unsafe { a[a.len..a.len] } }
+	mut arr := unsafe { *(&array(&s)) }
+	if lo > a.len {
+		arr.data = unsafe { &u8(a.data) + u64(lo) * u64(a.element_size) }
+		arr.offset = a.offset + lo * a.element_size
+	}
+	arr.len = hi - lo
+	arr.cap = a.cap - lo
+	unsafe { arr.flags.clear(.is_slice) }
+	return unsafe { *(&[]T(&arr)) }
+}
+
+// view_from is Go's a[lo:].
+@[inline]
+pub fn view_from[T](a []T, lo int) []T {
+	if lo < 0 || lo > a.len {
+		panic('runtime error: slice bounds out of range [' + lo.str() + ':' + a.len.str() + ']')
+	}
+	return view(a, lo, a.len)
 }
 
 // empty returns a non-nil empty slice (Go's make([]T, 0) or []T{}): V's
@@ -2379,6 +2456,20 @@ pub fn os_rename(from string, to string) ! {
 	}
 }
 
+// RuntimeFunc is runtime.Func (go2v has no PC tables: func_for_pc is nil).
+pub struct RuntimeFunc {
+pub:
+	name string
+}
+
+pub fn func_for_pc(pc u64) &RuntimeFunc {
+	return unsafe { nil }
+}
+
+pub fn getwd() !string {
+	return os.getwd()
+}
+
 pub fn user_home_dir() !string {
 	h := os.getenv('HOME')
 	if h == '' {
@@ -2685,6 +2776,28 @@ pub fn unsafe_string(p &u8, n int) string {
 	return unsafe { tos(p, n) }
 }
 
+// unsafe_slice is unsafe.Slice: a slice header over n elements at p that
+// never frees, grows or reallocates the borrowed memory.
+pub fn unsafe_slice[T](p &T, n int) []T {
+	if n == 0 {
+		return []T{}
+	}
+	return unsafe {
+		array{
+			data:         voidptr(p)
+			len:          n
+			cap:          n
+			element_size: int(sizeof(T))
+			flags:        .noslices | .noshrink | .nogrow | .nofree
+		}
+	}
+}
+
+// slice_data is unsafe.SliceData.
+pub fn slice_data[T](s []T) &T {
+	return unsafe { &T(s.data) }
+}
+
 // sort_find is sort.Find.
 pub fn sort_find(n int, cmp fn (int) int) (int, bool) {
 	mut i, mut j := 0, n
@@ -2697,4 +2810,308 @@ pub fn sort_find(n int, cmp fn (int) int) (int, bool) {
 		}
 	}
 	return i, i < n && cmp(i) == 0
+}
+
+// star_arg reads a `*` width or precision argument.
+fn star_arg(a Any) int {
+	if a is int {
+		return a
+	}
+	if a is i64 {
+		return int(a)
+	}
+	if a is u64 {
+		return int(a)
+	}
+	return 0
+}
+
+// math/rand top-level functions (V's default generator, seeded at start).
+pub fn rand_intn(n int) int {
+	if n <= 0 {
+		panic('invalid argument to Intn')
+	}
+	return rand.intn(n) or { 0 }
+}
+
+pub fn rand_int() int {
+	return rand.int() & 0x7fffffff
+}
+
+pub fn rand_int63() i64 {
+	return rand.i64() & 0x7fffffffffffffff
+}
+
+// rand_u64 is math/rand.Uint64.
+pub fn rand_u64() u64 {
+	return rand.u64()
+}
+
+pub fn rand_f64() f64 {
+	return rand.f64()
+}
+
+// buf_write_u8 is bytes.Buffer.WriteByte (always a nil error).
+pub fn buf_write_u8(mut b strings.Builder, c u8) IError {
+	b.write_u8(c)
+	return none
+}
+
+// Go2vPtrBoxBuilder holds a *bytes.Buffer / *strings.Builder in an
+// interface (V's Builder is an array alias, which breaks interface
+// equality codegen when stored directly).
+pub struct Go2vPtrBoxBuilder {
+pub mut:
+	p &strings.Builder = unsafe { nil }
+}
+
+pub fn (mut b Go2vPtrBoxBuilder) write(p []u8) !int {
+	return b.p.write(p)
+}
+
+pub fn (mut b Go2vPtrBoxBuilder) write_string(s string) !int {
+	b.p.write_string(s)
+	return s.len
+}
+
+pub fn (b Go2vPtrBoxBuilder) str() string {
+	return b.p.bytestr()
+}
+
+// read consumes from the front, as bytes.Buffer.Read does.
+pub fn (mut b Go2vPtrBoxBuilder) read(mut p []u8) !int {
+	if b.p.len == 0 {
+		if p.len == 0 {
+			return 0
+		}
+		return error('EOF')
+	}
+	n := if p.len < b.p.len { p.len } else { b.p.len }
+	for i in 0 .. n {
+		p[i] = (*b.p)[i]
+	}
+	unsafe { b.p.delete_many(0, n) }
+	return n
+}
+
+pub fn (b Go2vPtrBoxBuilder) go2v_stringer() {}
+
+// crypto_rand_read is crypto/rand.Read: fills b from the OS CSPRNG.
+pub fn crypto_rand_read(b []u8) !int {
+	r := crand.read(b.len)!
+	mut bb := unsafe { b }
+	for i in 0 .. r.len {
+		bb[i] = r[i]
+	}
+	return b.len
+}
+
+pub struct CryptoRandReader {}
+
+pub fn (mut r CryptoRandReader) read(mut p []u8) !int {
+	return crypto_rand_read(p)
+}
+
+pub fn crypto_rand_reader() &CryptoRandReader {
+	return &CryptoRandReader{}
+}
+
+// OsSignal is os.Signal (syscall.Signal values implement it).
+pub interface OsSignal {
+	go2v_signal_num() int
+}
+
+// OsProcess is os.Process.
+@[heap]
+pub struct OsProcess {
+pub mut:
+	pid int
+	vp  &os.Process = unsafe { nil }
+}
+
+pub fn (mut p OsProcess) kill() ! {
+	if isnil(p.vp) {
+		C.kill(p.pid, 9)
+		return
+	}
+	p.vp.signal_kill()
+}
+
+pub fn (mut p OsProcess) signal(sig OsSignal) ! {
+	if C.kill(p.pid, sig.go2v_signal_num()) != 0 {
+		return error('os: process already finished')
+	}
+}
+
+pub fn (mut p OsProcess) release() ! {}
+
+pub fn (mut p OsProcess) wait() !&OsProcessState {
+	if isnil(p.vp) {
+		return error('os: process not started by this program')
+	}
+	p.vp.wait()
+	return &OsProcessState{
+		pid_:  p.pid
+		code:  if p.vp.status == .aborted { -1 } else { p.vp.code }
+		state: p.vp.status == .exited
+	}
+}
+
+pub fn find_process(pid int) !&OsProcess {
+	return &OsProcess{
+		pid: pid
+	}
+}
+
+// OsProcessState is os.ProcessState.
+pub struct OsProcessState {
+pub mut:
+	pid_  int
+	code  int
+	state bool // exited normally
+}
+
+pub fn (s &OsProcessState) exit_code() int {
+	if isnil(s) {
+		return -1
+	}
+	return s.code
+}
+
+pub fn (s &OsProcessState) success() bool {
+	return s.code == 0
+}
+
+pub fn (s &OsProcessState) exited() bool {
+	return s.state
+}
+
+pub fn (s &OsProcessState) pid() int {
+	return s.pid_
+}
+
+pub fn (s &OsProcessState) str() string {
+	if !s.state {
+		return 'signal: killed'
+	}
+	return 'exit status ${s.code}'
+}
+
+fn C.kill(pid int, sig int) int
+
+// environ is os.Environ: KEY=value strings.
+pub fn environ() []string {
+	mut r := []string{}
+	for k, v in os.environ() {
+		r << '${k}=${v}'
+	}
+	return r
+}
+
+// lock_os_thread is runtime.LockOSThread/UnlockOSThread: V threads are OS
+// threads already, so there is nothing to pin.
+pub fn lock_os_thread() {}
+
+// slice_at_least returns s, panicking like Go's slice-to-array conversion
+// when it is shorter than n.
+pub fn slice_at_least[T](s []T, n int) []T {
+	if s.len < n {
+		panic('runtime error: cannot convert slice with length ${s.len} to array or pointer to array with length ${n}')
+	}
+	return s
+}
+
+// RuntimeCleanup is runtime.Cleanup. go2v runs no cleanups: V's GC has no
+// finalizer hook here, so AddCleanup only keeps Go's API.
+pub struct RuntimeCleanup {}
+
+pub fn (c RuntimeCleanup) stop() {}
+
+pub fn add_cleanup() RuntimeCleanup {
+	return RuntimeCleanup{}
+}
+
+// os_expand mirrors Go's os.Expand: $var and ${var} are replaced by mapping(var).
+pub fn os_expand(s string, mapping fn (string) string) string {
+	mut buf := []u8{}
+	mut i := 0
+	for j := 0; j < s.len; j++ {
+		if s[j] == `$` && j + 1 < s.len {
+			buf << s[i..j].bytes()
+			name, w := os_expand_shell_name(s[j + 1..])
+			if name == '' && w > 0 {
+				// invalid syntax: eat the characters
+			} else if name == '' {
+				buf << s[j]
+			} else {
+				buf << mapping(name).bytes()
+			}
+			j += w
+			i = j + 1
+		}
+	}
+	if i == 0 {
+		return s
+	}
+	buf << s[i..].bytes()
+	return buf.bytestr()
+}
+
+fn os_expand_is_special(c u8) bool {
+	return c in [`*`, `#`, `$`, `@`, `!`, `?`, `-`] || (c >= `0` && c <= `9`)
+}
+
+fn os_expand_is_alnum(c u8) bool {
+	return c == `_` || (c >= `0` && c <= `9`) || (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`)
+}
+
+fn os_expand_shell_name(s string) (string, int) {
+	if s[0] == `{` {
+		if s.len > 2 && os_expand_is_special(s[1]) && s[2] == `}` {
+			return s[1..2], 3
+		}
+		for i := 1; i < s.len; i++ {
+			if s[i] == `}` {
+				if i == 1 {
+					return '', 2
+				}
+				return s[1..i], i + 1
+			}
+		}
+		return '', 1
+	}
+	if os_expand_is_special(s[0]) {
+		return s[0..1], 1
+	}
+	mut i := 0
+	for i < s.len && os_expand_is_alnum(s[i]) {
+		i++
+	}
+	return s[..i], i
+}
+
+// err_not_exist is os.ErrNotExist / fs.ErrNotExist.
+pub const err_not_exist = error('file does not exist')
+
+struct SeqAcc[T] {
+mut:
+	items []T
+}
+
+// seq_collect runs a Go push iterator (iter.Seq body) to completion and
+// returns its values: go2v lowers iter.Seq[T] to []T.
+pub fn seq_collect[T](f fn (fn (T) bool)) []T {
+	mut acc := &SeqAcc[T]{}
+	f(fn [mut acc] [T](x T) bool {
+		acc.items << x
+		return true
+	})
+	return acc.items
+}
+
+// ErrV boxes an error slot of a multi-value result (V rejects IError
+// inside a multi-return).
+pub struct ErrV {
+pub:
+	e IError = IError(none)
 }

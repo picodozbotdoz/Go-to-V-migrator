@@ -518,15 +518,17 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		if pm, ok := t.isPMap(tt); ok {
 			if _, done := t.helpers[name]; !done {
 				t.addHelper(name, "")
-				// unsorted: identity keys have no stable order
-				t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut parts := []string{}\n\tfor pk, v in m.rvals() {\n\t\tk := m.keys[pk] or { continue }\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, t.vType(tt), t.fmtOf("k", pm.Key(), verb, plus, f), t.fmtOf("v", pm.Elem(), verb, plus, f))
+				// unsorted: identity keys have no stable order. Generic over
+				// the map: each package synthesizes its own PMap struct, and
+				// a foreign struct field holds the foreign one.
+				t.helpers[name] = fmt.Sprintf("fn %s[M](m M) string {\n\tmut parts := []string{}\n\tfor pk, v in m.rvals() {\n\t\tk := m.keys[pk] or { continue }\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, t.fmtOf("k", pm.Key(), verb, plus, f), t.fmtOf("v", pm.Elem(), verb, plus, f))
 			}
 			return name + "(" + x + ")"
 		}
 		if _, done := t.helpers[name]; !done {
 			t.addHelper(name, "")
 			arg := t.vType(tt)
-			body := fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort()\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, arg, t.fmtOf("k", u.Key(), verb, plus, f), t.fmtOf("m[k]", u.Elem(), verb, plus, f))
+			body := fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort(a < b)\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, arg, t.fmtOf("k", u.Key(), verb, plus, f), t.fmtOf("m[k]", u.Elem(), verb, plus, f))
 			t.helpers[name] = body
 		}
 		return name + "(" + x + ")"
@@ -962,7 +964,7 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 			arg := t.vType(tt)
 			kExpr := t.fmtOf("k", u.Key(), 'v', false, f)
 			vExpr := t.fmtOf("m[k]", u.Elem(), 'v', false, f)
-			t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort()\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, arg, kExpr, vExpr, goTypeName(tt))
+			t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort(a < b)\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, arg, kExpr, vExpr, goTypeName(tt))
 		}
 		return name + "(" + x + ")"
 	case *types.Struct:
@@ -1054,7 +1056,8 @@ func (t *pkgT) hasMethod(tt types.Type, name string) bool {
 	for i := 0; i < ms.Len(); i++ {
 		if ms.At(i).Obj().Name() == name {
 			sig := ms.At(i).Obj().Type().(*types.Signature)
-			return sig.Params().Len() == 0 && sig.Results().Len() == 1
+			// only Error() string / String() string make fmt call them
+			return sig.Params().Len() == 0 && sig.Results().Len() == 1 && types.Identical(sig.Results().At(0).Type(), types.Typ[types.String])
 		}
 	}
 	return false
@@ -1225,6 +1228,9 @@ func (t *pkgT) sprintf(c *ast.CallExpr, fmtArg ast.Expr, args []ast.Expr) string
 		return t.dynSprintf(c, fmtArg, args)
 	}
 	pieces, ok := parseFormat(constant.StringVal(tv.Value))
+	if !ok && strings.ContainsAny(constant.StringVal(tv.Value), "*[") {
+		return t.dynSprintf(c, fmtArg, args) // run-time widths and arg indexes
+	}
 	if !ok {
 		t.warn(c, "unsupported format string")
 		return "'UNSUPPORTED_FORMAT'"

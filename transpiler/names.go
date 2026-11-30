@@ -93,6 +93,15 @@ func pascal(s string) string {
 	return out
 }
 
+// cReservedGlobal are C names V's own generated code declares as locals
+// (a `static bool once` in init functions shadows a global named once).
+var cReservedGlobal = map[string]bool{"once": true, "res": true, "indents": true}
+
+// vSpecialMethod are method names V gives fixed meanings (str() string for
+// printing, msg()/code() for IError): other Go methods mapping to them get
+// a trailing underscore.
+var vSpecialMethod = map[string]bool{"str": true, "msg": true, "code": true}
+
 func safeIdent(s string) string {
 	if vKeywords[s] || vReservedFuncs[s] {
 		return s + "_"
@@ -145,10 +154,25 @@ func (t *pkgT) assignPackage() {
 				// reserved for cross-module global accessor pairs
 				v += "_"
 			}
-			for n.pkgUsed[v] {
+			_, isVar := obj.(*types.Var)
+			if isVar && t.pkg.Name() != "main" {
+				// V forbids any param/receiver/local named like a __global
+				// anywhere in the program (`d` in edwards25519 vs a `d`
+				// receiver in sha3): give package vars their own namespace
+				v = "g_" + v
+			}
+			// package vars may become V __globals, whose C names are not
+			// module-qualified: keep them unique program-wide
+			for n.pkgUsed[v] || (isVar && (t.prog.globalVarNames[v] || cReservedGlobal[v])) {
 				v += "_"
 			}
 			n.pkgUsed[v] = true
+			if isVar {
+				if t.prog.globalVarNames == nil {
+					t.prog.globalVarNames = map[string]bool{}
+				}
+				t.prog.globalVarNames[v] = true
+			}
 			n.names[obj] = v
 		}
 	}
@@ -169,11 +193,21 @@ func (t *pkgT) assignPackage() {
 				continue
 			}
 			et := f.Type()
-			if _, isPtr := et.(*types.Pointer); isPtr || types.IsInterface(et) {
+			if isRefEmbed(et) {
 				// embedded pointer (and interface) fields are plain reference fields named
 				// like regular fields (see fieldName)
 				if _, done := n.names[f]; !done {
-					n.names[f] = fieldName(f)
+					fnm := fieldName(f)
+					// V forbids a field and a method of the same name
+					// (struct{ DefaultReader } promotes defaultReader())
+					ms := types.NewMethodSet(types.NewPointer(tn.Type()))
+					for k := 0; k < ms.Len(); k++ {
+						if safeIdent(snake(ms.At(k).Obj().Name())) == fnm {
+							fnm += "_f"
+							break
+						}
+					}
+					n.names[f] = fnm
 				}
 				continue
 			}
@@ -192,7 +226,7 @@ func fieldName(f *types.Var) string {
 		// Embedded pointer fields are emitted as plain reference fields
 		// (V embeds always hold values), and V field names must be
 		// snake_case, so they take the regular field name.
-		if _, ok := f.Type().(*types.Pointer); ok || types.IsInterface(f.Type()) {
+		if isRefEmbed(f.Type()) {
 			return safeIdent(snake(f.Name()))
 		}
 		// V embeds by type name.
@@ -224,6 +258,8 @@ func (t *pkgT) nameMethods(named *types.Named) {
 			nm = "msg"
 		} else if m.Name() == "String" && m.Type().(*types.Signature).Params().Len() == 0 {
 			nm = "str"
+		} else if vSpecialMethod[nm] {
+			nm += "_" // Go Str(x)/Msg(x)/Code(): V reserves these signatures
 		}
 		for used[nm] {
 			nm += "_"
@@ -400,6 +436,9 @@ func (t *pkgT) objName(obj types.Object) string {
 					return "str"
 				}
 			}
+			if nm := safeIdent(snake(o.Name())); vSpecialMethod[nm] {
+				return nm + "_"
+			}
 		}
 		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil {
 			rt := sig.Recv().Type()
@@ -451,4 +490,22 @@ func labelName(name string) string {
 		n += "_"
 	}
 	return n
+}
+
+// isRefEmbed reports whether an embedded field of type et becomes a plain
+// named V field: pointers and interfaces (V embeds hold struct values
+// only), and named non-struct types (V embeds structs only).
+func isRefEmbed(et types.Type) bool {
+	if _, isPtr := et.(*types.Pointer); isPtr || types.IsInterface(et) {
+		return true
+	}
+	_, isSt := et.Underlying().(*types.Struct)
+	return !isSt
+}
+
+// isIfaceMethod reports whether m is declared by an interface (possibly
+// promoted into a struct through an embedded interface field).
+func isIfaceMethod(m *types.Func) bool {
+	r := m.Type().(*types.Signature).Recv()
+	return r != nil && types.IsInterface(r.Type())
 }

@@ -67,7 +67,10 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 		if t.ifaceMethodMut(m) {
 			recv = "mut _ " + nm
 		}
-		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), t.sigString2(m.Type().(*types.Signature), false, true))
+		t.sigMut0 = t.shimIfaceMutParam(m, 0)
+		sigS := t.sigString2(m.Type().(*types.Signature), false, true)
+		t.sigMut0 = false
+		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), sigS)
 		t.p("\tpanic('runtime error: invalid memory address or nil pointer dereference')")
 		t.p("}")
 		t.p("")
@@ -82,7 +85,15 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 // type to, preserving nil.
 func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 	fromNil := t.nilIface(from)
-	if fromNil == "" || types.Identical(from, to) {
+	if types.Identical(from, to) {
+		return v
+	}
+	if fromNil == "" {
+		if toV := t.vType(to); t.nilIface(to) == "" && toV != t.vType(from) && toV != "go2v.Any" && !isErrorType(to) && !strings.HasPrefix(v, toV+"(") {
+			// shim to shim interface (hash.Hash -> io.Writer): V casts
+			// to an embedded interface
+			return toV + "(" + v + ")"
+		}
 		return v
 	}
 	toV := t.vType(to)

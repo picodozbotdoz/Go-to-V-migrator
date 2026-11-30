@@ -6,6 +6,7 @@ import time
 import go_time
 import go_context
 import go_io
+import go_syscall
 
 pub interface Addr {
 	network() string
@@ -33,9 +34,10 @@ pub fn (a &TCPAddr) str() string {
 }
 
 pub interface Conn {
-	go_io.Reader
-	go_io.Writer
-	go_io.Closer
+	go_io.ReadWriteCloser // embedded whole so a Conn converts to io.ReadWriter / ReadWriteCloser in V
+	go_io.ReadWriter
+	go_io.ReadCloser
+	go_io.WriteCloser
 mut:
 	local_addr() Addr
 	remote_addr() Addr
@@ -243,10 +245,38 @@ pub fn (d &Dialer) dial_context(ctx go_context.Context, network string, address 
 pub struct ListenConfig {
 pub mut:
 	keep_alive go_time.Duration_
+	// control runs after the socket is bound and listening (V's net
+	// module binds inside listen_tcp), so options that must precede
+	// bind (IPV6_V6ONLY) apply too late; others take effect.
+	control ?fn (string, string, go_syscall.RawConn) !
+}
+
+struct ListenRawConn {
+	fd int
+}
+
+fn (mut r ListenRawConn) control(f fn (fd usize)) ! {
+	f(usize(r.fd))
+}
+
+fn (mut r ListenRawConn) read(f fn (fd usize) bool) ! {
+	f(usize(r.fd))
+}
+
+fn (mut r ListenRawConn) write(f fn (fd usize) bool) ! {
+	f(usize(r.fd))
 }
 
 pub fn (lc &ListenConfig) listen(ctx go_context.Context, network string, address string) !Listener {
-	return listen(network, address)
+	l := listen(network, address)!
+	if ctl := lc.control {
+		if l is TCPListener {
+			ctl(network, address, go_syscall.RawConn(&ListenRawConn{
+				fd: l.l.sock.handle
+			}))!
+		}
+	}
+	return l
 }
 
 pub fn lookup_ip(host string) ![]IP {

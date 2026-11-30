@@ -1292,3 +1292,9 @@ pub fn marshal_raw(b strings.Builder) []u8 {
 
 // go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).
 pub fn (_ Number) go2v_stringer() {}
+
+// go2v_any_anchor makes V generate the go2v.Any conversions of these
+// types (needed when an interface holding them converts to go2v.Any).
+pub fn go2v_any_anchor() []go2v.Any {
+	return [go2v.Any(Number(''))]
+}
