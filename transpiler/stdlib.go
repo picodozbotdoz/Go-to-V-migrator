@@ -131,6 +131,7 @@ var stdFuncs = map[string]string{
 	"os.OpenFile":                          "go2v.os_open_file($0, $1, u32($2))",
 	"os.CreateTemp":                        "go2v.os_create_temp($0, $1)",
 	"os.Getpid":                            "go2v.getpid()",
+	"os.FindProcess":                       "go2v.find_process($0)",
 	"os.Rename":                            "go2v.os_rename($0, $1)",
 	"os.UserHomeDir":                       "go2v.user_home_dir()",
 	"maps.Keys":                            "$0.keys()", // iter.Seq lowered to an array
@@ -543,6 +544,9 @@ var stdMethods = map[string]string{
 	"io/fs.FileMode.Type":      "($r & go2v.mode_type)",
 	"io/fs.FileMode.String":    "go2v.file_mode_str($r)",
 	"os.File.Stat":             "$r.stat()",
+	"os.Process.Signal":        "go_syscall.process_signal($r.pid, $0.go2v_signal_num())",
+	"os.Process.Kill":          "$r.kill()",
+	"os.Process.Release":       "$r.release()",
 	// (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo)
 	"io/fs.FileInfo.IsDir":     "$r.is_dir()",
 	"io/fs.FileInfo.Size":      "$r.size",
@@ -600,6 +604,7 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 // stdResultFuncs lists Go stdlib functions returning error whose V mapping
 // is a V result (!T) expression. Others (like fmt.Println) ignore errors.
 var stdResultFuncs = map[string]bool{
+	"os.FindProcess": true, "os.Process.Signal": true, "os.Process.Kill": true, "os.Process.Release": true,
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
@@ -869,8 +874,20 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 			return okv, true
 		}
 		if _, named := t.typeOf(target).(*types.Named); named && t.needsErrBox(derefType(tt).(*types.Named)) {
-			t.warn(c, "errors.As target of boxed non-struct error type not supported")
-			return "", false
+			box, ok := t.errBoxOf(tt)
+			if !ok {
+				t.warn(c, "errors.As target of boxed non-struct error type not supported")
+				return "", false
+			}
+			// non-struct error values travel in IError as <T>ErrBox{v}
+			t.pre = append(t.pre,
+				v+" := go_errors.as_["+box+"]("+errArg(0)+")",
+				okv+" := "+v+" != none",
+				"if "+okv+" {",
+				t.expr(target)+" = ("+v+" or { "+box+"{} }).v",
+				"}",
+			)
+			return okv, true
 		}
 		// pointer to struct error type: walk the tree for that dynamic type
 		t.pre = append(t.pre,

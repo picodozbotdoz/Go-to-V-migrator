@@ -537,6 +537,9 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			t.warn(nil, "formatting %s (internals of a non-translated package) approximated", tt)
 			return "'{}'"
 		}
+		if foreignFields(tt, u) {
+			return "'{}'"
+		}
 		name := t.fmtHelperName(tt, verb, plus, f)
 		if _, done := t.helpers[name]; !done {
 			t.addHelper(name, "")
@@ -969,6 +972,9 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 		return name + "(" + x + ")"
 	case *types.Struct:
 		if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil && (!t.isTranslated(named.Obj().Pkg().Path()) || (named.Obj().Pkg() != t.pkg && !named.Obj().Exported())) {
+			return "'{}'"
+		}
+		if foreignFields(tt, u) {
 			return "'{}'"
 		}
 		name := t.fmtHelperName(tt, 'v', false, f)
@@ -1838,4 +1844,16 @@ func (t *pkgT) dynWrapper(ct types.Type, val string) string {
 		t.helpers[d] = b.String()
 	}
 	return "go2v.Any(" + w + "{v: " + val + "})"
+}
+
+// foreignFields reports `type T other.S`: the fields belong to another
+// package, whose V field names (renamed against its own methods) T's V
+// struct does not share.
+func foreignFields(tt types.Type, u *types.Struct) bool {
+	named, ok := tt.(*types.Named)
+	if !ok || u.NumFields() == 0 || named.Obj().Pkg() == nil {
+		return false
+	}
+	fp := u.Field(0).Pkg()
+	return fp != nil && fp != named.Obj().Pkg()
 }

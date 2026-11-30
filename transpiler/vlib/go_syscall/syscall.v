@@ -205,3 +205,15 @@ pub fn getpid() int {
 }
 
 fn C.getpid() int
+
+// process_signal is os.(*Process).Signal: ESRCH reads as Go's
+// ErrProcessDone message, other failures carry the Errno.
+pub fn process_signal(pid int, sig_num int) ! {
+	if C.kill(pid, sig_num) != 0 {
+		e := errno()
+		if e == 3 {
+			return error('os: process already finished')
+		}
+		return ErrnoErrBox{e}
+	}
+}

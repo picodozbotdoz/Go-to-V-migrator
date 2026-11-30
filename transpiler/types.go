@@ -25,6 +25,8 @@ var stdTypes = map[string]string{
 	"io/fs.FileInfo":  "go2v.FileInfo",
 	"io/fs.FileMode":  "u32",
 	"os.File":         "go2v.File",
+	"os.Process":      "go2v.OsProcess",
+	"os.Signal":       "go2v.OsSignal",
 	"fmt.Stringer":    "go2v.Stringer",
 	"runtime.Func":    "go2v.RuntimeFunc",
 	"runtime.Cleanup": "go2v.RuntimeCleanup",

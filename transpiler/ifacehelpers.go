@@ -100,12 +100,23 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	name := "Go2vPtrBox" + sb.String()
 	key := "pbox_" + name + "|" + opk.Path()
 	owner := t
+	local2 := local
+	inRequester := false
 	if opk != t.pkg {
-		name = t.modRef(opk) + "." + name
-		if ot := t.prog.pkgTOf(opk); ot != nil {
-			owner = ot
+		if t.typeArgsFrom(nt, opk) {
+			// a generic instance over this package's types: the owner
+			// may not import us (cycle), so the box lives here
+			inRequester = true
+			local2 = t.vType(nt)
+			key = "pbox_" + name + "|" + t.pkg.Path() + "|req"
+		} else {
+			name = t.modRef(opk) + "." + name
+			if ot := t.prog.pkgTOf(opk); ot != nil {
+				owner = ot
+			}
 		}
 	}
+	local = local2
 	if _, done := owner.helpers[key]; done {
 		return name
 	}
@@ -120,6 +131,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		sel := ms.At(i)
 		m, ok := sel.Obj().(*types.Func)
 		if !ok {
+			continue
+		}
+		if inRequester && !m.Exported() {
 			continue
 		}
 		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
@@ -713,4 +727,40 @@ func (t *pkgT) forwardMut(m *types.Func) bool {
 		return t.stdMethodMut(m) || t.ifaceMethodMut(m)
 	}
 	return false
+}
+
+// typeArgsFrom reports whether nt is a generic instance whose type
+// arguments name a translated package other than opk (V modules may not
+// import each other in a cycle).
+func (t *pkgT) typeArgsFrom(nt *types.Named, opk *types.Package) bool {
+	found := false
+	var walk func(tt types.Type, depth int)
+	walk = func(tt types.Type, depth int) {
+		if found || depth > 8 || tt == nil {
+			return
+		}
+		switch x := tt.(type) {
+		case *types.Named:
+			if p := x.Obj().Pkg(); p != nil && p != opk && t.translatedPkg(p) && !t.stdPkg(p) {
+				found = true
+				return
+			}
+			for i := 0; i < x.TypeArgs().Len(); i++ {
+				walk(x.TypeArgs().At(i), depth+1)
+			}
+		case *types.Pointer:
+			walk(x.Elem(), depth+1)
+		case *types.Slice:
+			walk(x.Elem(), depth+1)
+		case *types.Array:
+			walk(x.Elem(), depth+1)
+		case *types.Map:
+			walk(x.Key(), depth+1)
+			walk(x.Elem(), depth+1)
+		}
+	}
+	for i := 0; i < nt.TypeArgs().Len(); i++ {
+		walk(nt.TypeArgs().At(i), 0)
+	}
+	return found
 }
