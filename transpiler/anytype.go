@@ -86,7 +86,15 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 	// *os.File (go2v.File) behind mapped interfaces such as io/fs.File
 	if pk := t.prog.byPath["os"]; pk != nil && pk.Types != nil && !iface.Empty() {
 		if tn, ok := pk.Types.Scope().Lookup("File").(*types.TypeName); ok {
-			if named, ok := tn.Type().(*types.Named); ok && types.Implements(types.NewPointer(named), iface) {
+			vHas := true // only methods go2v.File defines
+			for i := 0; i < iface.NumMethods(); i++ {
+				switch iface.Method(i).Name() {
+				case "Read", "ReadAt", "Write", "WriteString", "Seek", "Close", "Stat", "Sync", "Name", "Fd", "Chmod":
+				default:
+					vHas = false
+				}
+			}
+			if named, ok := tn.Type().(*types.Named); ok && vHas && types.Implements(types.NewPointer(named), iface) {
 				ts, ptr = append(ts, named), append(ptr, true)
 			}
 		}
