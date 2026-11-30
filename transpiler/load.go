@@ -397,6 +397,15 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 	if pk.Mode != modeTranslate {
 		mode = parser.SkipObjectResolution
 	}
+	if src, ok := srcOverlays[bp.ImportPath]; ok {
+		// replaced by a small Go source (see srcOverlays)
+		names = nil
+		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, "go2v_overlay.go"), src, mode)
+		if err != nil {
+			return nil, err
+		}
+		pk.Files = append(pk.Files, f)
+	}
 	for _, n := range names {
 		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), nil, mode)
 		if err != nil {
@@ -452,4 +461,36 @@ func init() {
 	for _, m := range strings.Fields("archive arrays benchmark bitfield build builtin cli clipboard compress context coroutines crypto datatypes db dl dlmalloc encoding eventbus fasthttp flag fontstash gg goroutines gx hash i18n image io ios js json log macos maps math mcp ncurses net orm os pico_http_parser picoev picohttpparser pool rand readline regex runtime semver sokol stbi strconv strings sync term time toml v v2 v3 veb wasm x yaml") {
 		vlibModules[m] = true
 	}
+}
+
+// srcOverlays replaces third-party packages by Go source written against
+// the standard library: drop-in reimplementations whose real code is
+// beyond V (unsafe/reflect-driven codecs).
+var srcOverlays = map[string]string{
+	// segmentio/encoding/json is an API-compatible fast encoding/json
+	"github.com/segmentio/encoding/json": `package json
+
+import (
+	std "encoding/json"
+	"io"
+)
+
+type Decoder struct{ d *std.Decoder }
+
+func NewDecoder(r io.Reader) *Decoder { return &Decoder{d: std.NewDecoder(r)} }
+
+func (dec *Decoder) Decode(v any) error { return dec.d.Decode(v) }
+
+func (dec *Decoder) UseNumber() { dec.d.UseNumber() }
+
+func (dec *Decoder) DisallowUnknownFields() { dec.d.DisallowUnknownFields() }
+
+// DontMatchCaseInsensitiveStructFields: encoding/json always matches
+// case-insensitively.
+func (dec *Decoder) DontMatchCaseInsensitiveStructFields() {}
+
+func Marshal(v any) ([]byte, error) { return std.Marshal(v) }
+
+func Unmarshal(data []byte, v any) error { return std.Unmarshal(data, v) }
+`,
 }
