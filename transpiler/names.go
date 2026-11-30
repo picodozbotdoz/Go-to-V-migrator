@@ -246,11 +246,11 @@ func (t *pkgT) nameMethods(named *types.Named) {
 
 // assignLocals names all locals within a function declaration, uniquely.
 func (t *pkgT) assignLocals(fn ast.Node) {
+	// Locals only; package-level names are checked through pkgUsed instead
+	// of being copied into every function's set (quadratic on big packages).
 	used := map[string]bool{}
 	t.localUsed = used
-	for k := range t.nm.pkgUsed {
-		used[k] = true
-	}
+	pkgUsed := t.nm.pkgUsed
 	ast.Inspect(fn, func(nd ast.Node) bool {
 		// blank named results still need a V variable
 		var ft *ast.FuncType
@@ -266,7 +266,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 					if o := t.info.Defs[nm]; o != nil && nm.Name == "_" {
 						if _, done := t.nm.names[o]; !done {
 							v := "ret_"
-							for i := 2; used[v]; i++ {
+							for i := 2; used[v] || pkgUsed[v]; i++ {
 								v = fmt.Sprintf("ret%d_", i)
 							}
 							used[v] = true
@@ -282,7 +282,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 				id := as.Lhs[0].(*ast.Ident)
 				base := safeIdent(snake(id.Name))
 				v := base
-				for i := 2; used[v]; i++ {
+				for i := 2; used[v] || pkgUsed[v]; i++ {
 					v = fmt.Sprintf("%s_%d", base, i)
 				}
 				used[v] = true
@@ -344,7 +344,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 		}
 		base := safeIdent(snake(id.Name))
 		v := base
-		for i := 2; used[v]; i++ {
+		for i := 2; used[v] || pkgUsed[v]; i++ {
 			v = fmt.Sprintf("%s_%d", base, i)
 		}
 		used[v] = true
@@ -430,7 +430,7 @@ func (t *pkgT) switchNamed(ts *ast.TypeSwitchStmt) bool {
 // copyName names the local copy of parameter name (V params are immutable).
 func (t *pkgT) copyName(name string) string {
 	v := name + "_"
-	for t.localUsed[v] {
+	for t.localUsed[v] || t.nm.pkgUsed[v] {
 		v += "_"
 	}
 	if t.localUsed != nil {

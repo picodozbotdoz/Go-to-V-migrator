@@ -62,6 +62,7 @@ type pkgT struct {
 	patterns       map[ast.Stmt]*errPattern
 	swBreak        string
 	jsonTmp        int
+	jsonHelpers    map[string]string
 	swCont         string // flag set by an unlabeled continue inside a break wrapper
 	argOverride    []string
 	raw            ast.Expr
@@ -433,10 +434,12 @@ func (t *pkgT) run() (*Result, error) {
 
 func (t *pkgT) helperImports() []string {
 	var all []string
-	joined := strings.Join(t.hoisted, "\n")
+	var jb strings.Builder
+	jb.WriteString(strings.Join(t.hoisted, "\n"))
 	for _, k := range t.helperNm {
-		joined += t.helpers[k]
+		jb.WriteString(t.helpers[k])
 	}
+	joined := jb.String()
 	cands := []string{"strings", "strconv", "math", "os", "go2v"}
 	for _, pk := range t.prog.Pkgs {
 		if pk.VMod != "main" && pk != t.vpkg {
@@ -1516,15 +1519,34 @@ func (t *pkgT) shimIfaceMutParam(m *types.Func, idx int) bool {
 	// The receiver type as Go declares it already carries the right method
 	// set (*T includes value-receiver methods); also try the pointer for
 	// value-receiver implementers, which V always passes as references.
+	if t.prog.shimMutIfaces == nil {
+		t.prog.shimMutIfaces = t.prog.collectShimMutIfaces()
+	}
+	cands := t.prog.shimMutIfaces[m.Name()]
+	if len(cands) == 0 {
+		return false
+	}
 	recvT := sig.Recv().Type()
 	ptrT := types.NewPointer(derefType(recvT))
-	for _, pk := range t.prog.Pkgs {
+	for _, iface := range cands {
+		if types.Implements(recvT, iface) || types.Implements(ptrT, iface) {
+			return true
+		}
+	}
+	return false
+}
+
+// collectShimMutIfaces indexes, by method name, the exported shim
+// interfaces whose method of that name mutates its receiver
+// (stdMutCalls), so shimIfaceMutParam need not rescan every shim scope.
+func (p *Program) collectShimMutIfaces() map[string][]*types.Interface {
+	res := map[string][]*types.Interface{}
+	for _, pk := range p.Pkgs {
 		if pk.Mode != modeShim || pk.Types == nil {
 			continue
 		}
 		for _, tname := range pk.Types.Scope().Names() {
-			tobj := pk.Types.Scope().Lookup(tname)
-			tn, ok := tobj.(*types.TypeName)
+			tn, ok := pk.Types.Scope().Lookup(tname).(*types.TypeName)
 			if !ok || !tn.Exported() {
 				continue
 			}
@@ -1532,22 +1554,15 @@ func (t *pkgT) shimIfaceMutParam(m *types.Func, idx int) bool {
 			if !ok {
 				continue
 			}
-			if !(types.Implements(recvT, iface) || types.Implements(ptrT, iface)) {
-				continue
-			}
 			for i := 0; i < iface.NumMethods(); i++ {
 				im := iface.Method(i)
-				if im.Name() != m.Name() {
-					continue
-				}
-				key := pk.Path + "." + tn.Name() + "." + im.Name()
-				if stdMutCalls[key] {
-					return true
+				if stdMutCalls[pk.Path+"."+tn.Name()+"."+im.Name()] {
+					res[im.Name()] = append(res[im.Name()], iface)
 				}
 			}
 		}
 	}
-	return false
+	return res
 }
 
 // skippedStdMethod reports whether m matches a skipFuncs entry

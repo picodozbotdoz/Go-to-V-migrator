@@ -549,7 +549,52 @@ func (t *pkgT) jEnc(w *jw, x string, tt types.Type) {
 		w.p("%s.go2v_jenc(mut b, mut st)!", x)
 		return
 	}
+	if fn, ok := t.jsonHelper("jenc", tt); ok {
+		w.p("%s(%s, mut b, mut st)!", fn, x)
+		return
+	}
 	t.jEncUnder(w, x, tt)
+}
+
+// jsonHelper memoizes the encoder (kind "jenc") or decoder ("jdec") of a
+// named type without own methods (std, generic or function-local) or of an
+// anonymous struct as a free function in t. Inlining those at every use
+// blows up on deep std graphs (an http.Request field drags in tls/x509
+// types at every reference) and never terminates on recursive types.
+func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
+	switch tt.(type) {
+	case *types.Named:
+		switch tt.Underlying().(type) {
+		case *types.Interface, *types.Basic, *types.Pointer:
+			return "", false
+		}
+	case *types.Struct:
+	default:
+		return "", false
+	}
+	if isNamedFrom(tt, "time", "Time") || isNamedFrom(tt, jsonPkg, "RawMessage") || isNamedFrom(tt, jsonPkg, "Number") {
+		return "", false // tiny special cases, kept inline
+	}
+	key := kind + ":" + types.TypeString(tt, nil)
+	if t.jsonHelpers == nil {
+		t.jsonHelpers = map[string]string{}
+	}
+	if fn, ok := t.jsonHelpers[key]; ok {
+		return fn, true
+	}
+	fn := fmt.Sprintf("go2v_%s_h%d", kind, len(t.jsonHelpers))
+	t.jsonHelpers[key] = fn
+	t.addHelper(key, "")
+	vt := t.vType(tt)
+	body := &jw{t: t, ind: 1}
+	if kind == "jenc" {
+		t.jEncUnder(body, "v", tt)
+		t.helpers[key] = fmt.Sprintf("fn %s(v %s, mut b strings.Builder, mut st %s.EncState) ! {\n%s}\n", fn, vt, jmod, body.b.String())
+	} else {
+		t.jDecUnder(body, "v", tt, "j")
+		t.helpers[key] = fmt.Sprintf("fn %s(mut v %s, j %s.JVal, mut st %s.DecState) {\n%s}\n", fn, vt, jmod, jmod, body.b.String())
+	}
+	return fn, true
 }
 
 // jEncUnder encodes x by the rules of tt itself (marshalers, special
@@ -875,6 +920,10 @@ func (t *pkgT) jDec(w *jw, lv string, tt types.Type, j string) {
 	if n, ok := t.jsonOwnMethods(tt); ok {
 		t.ensureJSONMethods(n)
 		w.p("%s.go2v_jdec(%s, mut st)", lv, j)
+		return
+	}
+	if fn, ok := t.jsonHelper("jdec", tt); ok {
+		w.p("%s(mut %s, %s, mut st)", fn, lv, j)
 		return
 	}
 	t.jDecUnder(w, lv, tt, j)

@@ -115,9 +115,12 @@ type Program struct {
 	Root   *Package
 	Pkgs   []*Package // translated + shim packages, dependencies first
 	byPath map[string]*Package
-	ctxt   build.Context
-	vmods  map[string]string // V module name -> import path
-	errs   []error
+	// shimMutIfaces: method name -> shim interfaces whose method of that
+	// name mutates the receiver (built lazily by shimIfaceMutParam).
+	shimMutIfaces map[string][]*types.Interface
+	ctxt          build.Context
+	vmods         map[string]string // V module name -> import path
+	errs          []error
 
 	// state shared by all package translations (keyed by globally unique objects)
 	names         map[types.Object]string
