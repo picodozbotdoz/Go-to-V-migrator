@@ -150,6 +150,11 @@ var stdHelpers = map[string]string{
 // stdCall translates calls into stdlib packages.
 func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	key := path + "." + name
+	if path == jsonPkg {
+		if s, ok := t.jsonCall(name, c); ok {
+			return s, true
+		}
+	}
 	if s, ok := t.errStdCall(key, c); ok {
 		return s, true
 	}
@@ -441,6 +446,11 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 	named, ok := rt.(*types.Named)
 	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg() == t.pkg || t.isTranslated(named.Obj().Pkg().Path()) {
 		return "", false
+	}
+	if named.Obj().Pkg().Path() == jsonPkg {
+		if r, ok := t.jsonMethodCall(named, m, sel, c); ok {
+			return r, true
+		}
 	}
 	key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + m.Name()
 	tmpl, ok := stdMethods[key]

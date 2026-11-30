@@ -1019,7 +1019,12 @@ func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool, f fmtFlag
 		}
 		nilCheck = "\tif v is " + n + " {\n\t\treturn " + niled + "\n\t}\n"
 	}
-	t.helpers[name] = fmt.Sprintf("fn %s(v %s) string {\n%s%s\treturn '?'\n}\n", name, t.vType(tt), nilCheck, strings.Join(ifs, ""))
+	fallback := "'?'"
+	if t.vType(tt) == "go2v.Any" && (verb == 'v' || verb == 's') {
+		// []any / map[string]any (JSON-shaped values) format at run time
+		fallback = fmt.Sprintf("go2v.fmt_any_fallback(v, `%c`, %v)", verb, plus)
+	}
+	t.helpers[name] = fmt.Sprintf("fn %s(v %s) string {\n%s%s\treturn %s\n}\n", name, t.vType(tt), nilCheck, strings.Join(ifs, ""), fallback)
 	return name + "(" + x + ")"
 }
 

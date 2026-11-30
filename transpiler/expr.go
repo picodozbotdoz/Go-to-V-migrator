@@ -1046,6 +1046,11 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	}
 	if ts, ok := tu.(*types.Slice); ok {
 		if fb, ok := fu.(*types.Basic); ok && fb.Info()&types.IsString != 0 {
+			if !isIdentLike(a) && !strings.HasSuffix(a, ")") {
+				a = "(" + a + ")" // '"' + s + '"'.bytes() would convert only the last operand
+			} else if _, bin := ast.Unparen(c.Args[0]).(*ast.BinaryExpr); bin {
+				a = "(" + a + ")"
+			}
 			if eb, ok := ts.Elem().Underlying().(*types.Basic); ok && eb.Kind() == types.Rune {
 				return a + ".runes()"
 			}

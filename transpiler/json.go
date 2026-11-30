@@ -1,0 +1,1092 @@
+package transpiler
+
+// encoding/json support. go2v knows every static type, so JSON encoding and
+// decoding are generated per type instead of using reflection:
+//
+//   - each named type of a translated package that JSON reaches gets the
+//     methods go2v_jenc (encode into a strings.Builder) and go2v_jdec
+//     (decode from a parsed go_encoding_json.JVal), emitted into its own
+//     module; the methods also make values held in `any` encodable, since
+//     the shim's enc_any dispatches on the Go2vJson interface;
+//   - unnamed types (slices, maps, pointers, anonymous structs) are encoded
+//     and decoded inline by the code that reaches them;
+//   - every json.Marshal / MarshalIndent / Unmarshal / Encoder.Encode /
+//     Decoder.Decode call site becomes a call of a small helper generated
+//     for the static type of its argument.
+//
+// The runtime half (parser with Go's syntax errors, string and float
+// encodings, Indent, Encoder/Decoder, error types) is the go_encoding_json
+// shim in vlib/. Named struct types with json tags get their methods even
+// when no call site names them, so they still encode from inside `any`.
+
+import (
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/types"
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const jsonPkg = "encoding/json"
+const jmod = "go_encoding_json"
+
+// jw accumulates generated V lines.
+type jw struct {
+	b   strings.Builder
+	ind int
+	t   *pkgT
+}
+
+func (w *jw) p(format string, a ...any) {
+	w.b.WriteString(strings.Repeat("\t", w.ind))
+	fmt.Fprintf(&w.b, format, a...)
+	w.b.WriteString("\n")
+}
+
+func (w *jw) tmp(base string) string {
+	w.t.jsonTmp++
+	return fmt.Sprintf("j%s%d", base, w.t.jsonTmp)
+}
+
+// jsonCall rewrites encoding/json package functions whose behavior depends
+// on the static type of an argument.
+func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
+	switch name {
+	case "Marshal":
+		at := t.typeOf(c.Args[0])
+		return t.jsonMarshalHelper(at) + "(" + t.jsonArg(c.Args[0], at) + ", true)", true
+	case "MarshalIndent":
+		at := t.typeOf(c.Args[0])
+		h := t.jsonMarshalHelper(at)
+		name := "go2v_jmi_" + strings.TrimPrefix(h, "go2v_jm_")
+		t.addHelper(name, fmt.Sprintf("fn %s(v %s, prefix string, indent string) ![]u8 {\n\treturn %s.indent_bytes(%s(v, true)!, prefix, indent)\n}\n", name, t.vType(at), jmod, h))
+		return name + "(" + t.jsonArg(c.Args[0], at) + ", " + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
+	case "Unmarshal":
+		h, arg, ok := t.jsonDecodeTarget(c.Args[1])
+		if !ok {
+			return "", false
+		}
+		return h + "(" + t.expr(c.Args[0]) + ", " + arg + ")", true
+	}
+	return "", false
+}
+
+// jsonMethodCall rewrites (*Encoder).Encode and (*Decoder).Decode.
+func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
+	switch named.Obj().Name() + "." + m.Name() {
+	case "Encoder.Encode":
+		at := t.typeOf(c.Args[0])
+		h := t.jsonMarshalHelper(at)
+		name := "go2v_je_" + strings.TrimPrefix(h, "go2v_jm_")
+		t.addHelper(name, fmt.Sprintf("fn %s(mut e %s.Encoder, v %s) ! {\n\te.write_value(%s(v, e.html())!)!\n}\n", name, jmod, t.vType(at), h))
+		return name + "(mut " + t.expr(sel.X) + ", " + t.jsonArg(c.Args[0], at) + ")", true
+	case "Decoder.Decode":
+		h, arg, ok := t.jsonDecodeTarget(c.Args[0])
+		if !ok {
+			return "", false
+		}
+		return h + "_s(mut " + t.expr(sel.X) + ", " + arg + ")", true
+	}
+	return "", false
+}
+
+// jsonArg renders a Marshal argument at its own static type.
+func (t *pkgT) jsonArg(e ast.Expr, at types.Type) string {
+	return t.valueExpr(e, at, false)
+}
+
+// jsonDecodeTarget handles the pointer argument of Unmarshal/Decode: it
+// returns the decode helper for the pointee and the V argument.
+func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
+	pt, ok := t.typeOf(e).Underlying().(*types.Pointer)
+	if !ok {
+		t.warn(e, "json: decode target is not a pointer")
+		return "", "", false
+	}
+	elem := pt.Elem()
+	h := t.jsonUnmarshalHelper(elem)
+	var arg string
+	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op.String() == "&" {
+		if jsonByRef(elem) {
+			arg = "&" + t.lvalueExpr(u.X)
+		} else {
+			arg = "mut " + t.lvalueExpr(u.X)
+		}
+	} else if jsonByRef(elem) {
+		arg = t.expr(e)
+	} else {
+		// a pointer value: the helper takes the pointee by reference
+		if _, isNamed := elem.(*types.Named); !isNamed {
+			if _, isSt := elem.Underlying().(*types.Struct); !isSt {
+				t.warn(e, "json: decoding through a pointer to a non-named type is not supported")
+				return "", "", false
+			}
+		}
+		arg = "mut " + t.expr(e)
+	}
+	return h, arg, true
+}
+
+func (t *pkgT) jsonKey(tt types.Type) string {
+	return mangle(t.vType(tt))
+}
+
+// jsonMarshalHelper returns the top-level encode helper for tt.
+func (t *pkgT) jsonMarshalHelper(tt types.Type) string {
+	name := "go2v_jm_" + t.jsonKey(tt)
+	if _, ok := t.helpers[name]; ok {
+		return name
+	}
+	t.addHelper(name, "")
+	w := &jw{t: t, ind: 1}
+	t.jEnc(w, "v", tt)
+	t.helpers[name] = fmt.Sprintf("fn %s(v %s, html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: html\n\t}\n%s\treturn b\n}\n", name, t.vType(tt), jmod, w.b.String())
+	return name
+}
+
+// jsonUnmarshalHelper returns the top-level decode helper for tt (data
+// form) and, with suffix _s, its Decoder form.
+func (t *pkgT) jsonUnmarshalHelper(tt types.Type) string {
+	name := "go2v_ju_" + t.jsonKey(tt)
+	if _, ok := t.helpers[name]; ok {
+		return name
+	}
+	t.addHelper(name, "")
+	w := &jw{t: t, ind: 1}
+	vt := t.vType(tt)
+	param := "mut v " + vt
+	if jsonByRef(tt) {
+		// V allows mut parameters only for aggregates: basics go by pointer
+		param = "v &" + vt
+		w.p("mut tv := *v")
+		t.jDec(w, "tv", tt, "j")
+		w.p("unsafe { *v = tv }")
+	} else {
+		t.jDec(w, "v", tt, "j")
+	}
+	body := w.b.String()
+	t.helpers[name] = fmt.Sprintf("fn %s(data []u8, %s) ! {\n\tj := %s.parse(data)!\n\tmut st := %s.DecState{}\n%s\tst.finish()!\n}\n\n"+
+		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{}\n%s\tst.finish()!\n}\n",
+		name, param, jmod, jmod, body, name, jmod, param, jmod, body)
+	return name
+}
+
+// ---- type classification ----
+
+func jsonTypeName(tt types.Type) string {
+	return types.TypeString(tt, func(p *types.Package) string { return p.Name() })
+}
+
+func isNamedFrom(tt types.Type, path, name string) bool {
+	n, ok := tt.(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == path && n.Obj().Name() == name
+}
+
+// jsonMethod finds a method of T or *T by name with the given arity.
+func jsonMethod(tt types.Type, name string, params, results int) (*types.Func, bool) {
+	for _, recv := range []types.Type{tt, types.NewPointer(tt)} {
+		if _, isPtr := tt.(*types.Pointer); isPtr && recv != tt {
+			continue
+		}
+		ms := types.NewMethodSet(recv)
+		for i := 0; i < ms.Len(); i++ {
+			f, ok := ms.At(i).Obj().(*types.Func)
+			if !ok || f.Name() != name {
+				continue
+			}
+			sig := f.Type().(*types.Signature)
+			if sig.Params().Len() == params && sig.Results().Len() == results {
+				return f, true
+			}
+		}
+	}
+	return nil, false
+}
+
+// jsonOwnMethods reports whether tt is a named type that carries
+// generated go2v_jenc/go2v_jdec methods.
+func (t *pkgT) jsonOwnMethods(tt types.Type) (*types.Named, bool) {
+	n, ok := tt.(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || n.TypeParams().Len() > 0 || n.TypeArgs().Len() > 0 {
+		return nil, false
+	}
+	if n.Obj().Parent() != n.Obj().Pkg().Scope() {
+		return nil, false // function-local type
+	}
+	owner := t.prog.pkgTOf(n.Obj().Pkg())
+	if owner == nil {
+		return nil, false
+	}
+	if _, isIface := n.Underlying().(*types.Interface); isIface {
+		return nil, false
+	}
+	return n, true
+}
+
+// ensureJSONMethods emits go2v_jenc / go2v_jdec for n into its owning
+// package (once).
+func (t *pkgT) ensureJSONMethods(n *types.Named) {
+	owner := t.prog.pkgTOf(n.Obj().Pkg())
+	key := "jsonm_" + n.Obj().Name()
+	if _, ok := owner.helpers[key]; ok {
+		return
+	}
+	owner.addHelper(key, "")
+	vt := owner.vType(n)
+	enc := &jw{t: owner, ind: 1}
+	owner.jEncUnder(enc, "v", n)
+	dec := &jw{t: owner, ind: 1}
+	owner.jDecUnder(dec, "v", n, "j")
+	owner.helpers[key] = fmt.Sprintf("pub fn (v %s) go2v_jenc(mut b strings.Builder, mut st %s.EncState) ! {\n%s}\n\n"+
+		"pub fn (mut v %s) go2v_jdec(j %s.JVal, mut st %s.DecState) {\n%s}\n",
+		vt, jmod, enc.b.String(), vt, jmod, jmod, dec.b.String())
+}
+
+// emitTaggedJSONTypes gives every package-level named struct type with a
+// json tag its methods, so values of it encode from inside `any`.
+func (t *pkgT) emitTaggedJSONTypes() {
+	if !t.prog.usesJSON() {
+		return
+	}
+	scope := t.pkg.Scope()
+	for _, nm := range scope.Names() {
+		tn, ok := scope.Lookup(nm).(*types.TypeName)
+		if !ok || tn.IsAlias() {
+			continue
+		}
+		n, ok := tn.Type().(*types.Named)
+		if !ok || n.TypeParams().Len() > 0 {
+			continue
+		}
+		st, ok := n.Underlying().(*types.Struct)
+		if !ok {
+			continue
+		}
+		for i := 0; i < st.NumFields(); i++ {
+			if _, has := reflect.StructTag(st.Tag(i)).Lookup("json"); has {
+				t.ensureJSONMethods(n)
+				break
+			}
+		}
+	}
+}
+
+// usesJSON reports whether any package of the program imports encoding/json.
+func (p *Program) usesJSON() bool {
+	_, ok := p.byPath[jsonPkg]
+	return ok
+}
+
+// ---- struct fields (Go's typeFields) ----
+
+type jseg struct {
+	name string     // V field name (or embedded type name)
+	ptr  bool       // embedded pointer: may be nil
+	elem types.Type // pointee type of an embedded pointer
+	goName string   // Go field name, for error paths
+}
+
+type jfield struct {
+	name      string
+	tagged    bool
+	path      []jseg
+	v         *types.Var
+	index     []int
+	omitEmpty bool
+	omitZero  bool
+	asString  bool
+}
+
+func (t *pkgT) jsonFields(st *types.Struct) []jfield {
+	type item struct {
+		st    *types.Struct
+		path  []jseg
+		index []int
+	}
+	var out []jfield
+	cur := []item{{st: st}}
+	visited := map[*types.Struct]bool{}
+	for len(cur) > 0 {
+		var next []item
+		var level []jfield
+		for _, it := range cur {
+			if visited[it.st] {
+				continue
+			}
+			visited[it.st] = true
+			for i := 0; i < it.st.NumFields(); i++ {
+				f := it.st.Field(i)
+				tag := reflect.StructTag(it.st.Tag(i)).Get("json")
+				if tag == "-" {
+					continue
+				}
+				name, opts, _ := strings.Cut(tag, ",")
+				ft := f.Type()
+				if f.Embedded() {
+					et := derefType(ft)
+					if !f.Exported() {
+						if _, isSt := et.Underlying().(*types.Struct); !isSt {
+							continue
+						}
+					}
+				} else if !f.Exported() {
+					continue
+				}
+				index := append(append([]int{}, it.index...), i)
+				if f.Embedded() && name == "" {
+					et := derefType(ft)
+					if est, ok := et.Underlying().(*types.Struct); ok && !t.jsonSpecial(et) {
+						_, isPtr := ft.(*types.Pointer)
+						seg := jseg{name: t.embedFieldName(f), ptr: isPtr, elem: et, goName: f.Name()}
+						next = append(next, item{st: est, path: append(append([]jseg{}, it.path...), seg), index: index})
+						continue
+					}
+				}
+				tagged := name != ""
+				if name == "" {
+					name = f.Name()
+				}
+				jf := jfield{name: name, tagged: tagged, v: f, index: index,
+					path: append(append([]jseg{}, it.path...), jseg{name: t.objName(f), goName: f.Name()})}
+				for _, o := range strings.Split(opts, ",") {
+					switch o {
+					case "omitempty":
+						jf.omitEmpty = true
+					case "omitzero":
+						jf.omitZero = true
+					case "string":
+						switch u := ft.Underlying().(type) {
+						case *types.Basic:
+							_ = u
+							jf.asString = true
+						}
+					}
+				}
+				level = append(level, jf)
+			}
+		}
+		out = append(out, level...)
+		cur = next
+	}
+	// dominance: per name keep the shallowest field; at equal depth a single
+	// tagged field wins, otherwise all are dropped
+	byName := map[string][]jfield{}
+	var names []string
+	for _, f := range out {
+		if _, seen := byName[f.name]; !seen {
+			names = append(names, f.name)
+		}
+		byName[f.name] = append(byName[f.name], f)
+	}
+	var res []jfield
+	for _, nm := range names {
+		fs := byName[nm]
+		minDepth := len(fs[0].index)
+		for _, f := range fs {
+			if len(f.index) < minDepth {
+				minDepth = len(f.index)
+			}
+		}
+		var cands []jfield
+		for _, f := range fs {
+			if len(f.index) == minDepth {
+				cands = append(cands, f)
+			}
+		}
+		if len(cands) == 1 {
+			res = append(res, cands[0])
+			continue
+		}
+		var tagged []jfield
+		for _, f := range cands {
+			if f.tagged {
+				tagged = append(tagged, f)
+			}
+		}
+		if len(tagged) == 1 {
+			res = append(res, tagged[0])
+		}
+	}
+	sort.SliceStable(res, func(i, j int) bool {
+		a, b := res[i].index, res[j].index
+		for k := 0; k < len(a) && k < len(b); k++ {
+			if a[k] != b[k] {
+				return a[k] < b[k]
+			}
+		}
+		return len(a) < len(b)
+	})
+	return res
+}
+
+// embedFieldName is the V name of an embedded field: value embeds are
+// named after their type, pointer embeds are plain fields.
+func (t *pkgT) embedFieldName(f *types.Var) string {
+	if _, isPtr := f.Type().(*types.Pointer); isPtr {
+		return t.objName(f)
+	}
+	s := t.vType(f.Type())
+	if i := strings.LastIndex(s, "."); i >= 0 {
+		s = s[i+1:]
+	}
+	if i := strings.Index(s, "["); i >= 0 {
+		s = s[:i]
+	}
+	return s
+}
+
+// jsonSpecial reports types encoded by dedicated rules rather than as
+// structs (time.Time, RawMessage, Number, marshaler implementations).
+func (t *pkgT) jsonSpecial(tt types.Type) bool {
+	if isNamedFrom(tt, "time", "Time") || isNamedFrom(tt, jsonPkg, "RawMessage") || isNamedFrom(tt, jsonPkg, "Number") {
+		return true
+	}
+	if _, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok {
+		return true
+	}
+	return false
+}
+
+func jsonQuoteKey(s string) string {
+	b, _ := json.Marshal(s)
+	return vStrLit(string(b))
+}
+
+// vStrLit renders s as a V single-quoted string literal.
+func vStrLit(s string) string {
+	var b strings.Builder
+	b.WriteByte('\'')
+	for _, r := range s {
+		switch r {
+		case '\'':
+			b.WriteString("\\'")
+		case '\\':
+			b.WriteString("\\\\")
+		case '$':
+			b.WriteString("\\$")
+		case '\n':
+			b.WriteString("\\n")
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('\'')
+	return b.String()
+}
+
+// ---- encoding ----
+
+// jEnc writes code encoding the V expression x of Go type tt into b.
+func (t *pkgT) jEnc(w *jw, x string, tt types.Type) {
+	if n, ok := t.jsonOwnMethods(tt); ok {
+		t.ensureJSONMethods(n)
+		w.p("%s.go2v_jenc(mut b, mut st)!", x)
+		return
+	}
+	t.jEncUnder(w, x, tt)
+}
+
+// jEncUnder encodes x by the rules of tt itself (marshalers, special
+// types, then the underlying type), never through tt's own method.
+func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
+	switch {
+	case isNamedFrom(tt, jsonPkg, "RawMessage"):
+		w.p("if %s.len == 0 { b.write_string('null') } else { %s.compact(mut b, %s)! }", x, jmod, x)
+		return
+	case isNamedFrom(tt, jsonPkg, "Number"):
+		w.p("if string(%s) == '' { b.write_u8(`0`) } else { b.write_string(string(%s)) }", x, x)
+		return
+	case isNamedFrom(tt, "time", "Time"):
+		w.p("b.write_u8(`\"`)")
+		w.p("b.write_string(%s.format(go_time.rfc3339_nano))", x)
+		w.p("b.write_u8(`\"`)")
+		return
+	}
+	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
+		if m, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok && t.isTranslatedObj(m) {
+			tmp := w.tmp("raw")
+			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_: %s, err: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_: %s, err: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
+			return
+		}
+		if m, ok := jsonMethod(tt, "MarshalText", 0, 2); ok && t.isTranslatedObj(m) {
+			tmp := w.tmp("txt")
+			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_: %s, err: err, source: 'MarshalText' }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s.write_str(mut b, %s.bytestr(), st.html)", jmod, tmp)
+			return
+		}
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		t.jEncBasic(w, x, u, false)
+	case *types.Pointer:
+		w.p("if isnil(%s) {", x)
+		w.p("\tb.write_string('null')")
+		w.p("} else {")
+		w.ind++
+		t.jEnc(w, "(*"+x+")", u.Elem())
+		w.ind--
+		w.p("}")
+	case *types.Slice:
+		if isByteElem(u.Elem()) {
+			w.p("if isnil(%s.data) { b.write_string('null') } else { %s.write_bytes(mut b, %s) }", x, jmod, x)
+			return
+		}
+		w.p("if isnil(%s.data) {", x)
+		w.p("\tb.write_string('null')")
+		w.p("} else {")
+		w.ind++
+		t.jEncList(w, x, u.Elem())
+		w.ind--
+		w.p("}")
+	case *types.Array:
+		t.jEncList(w, x, u.Elem())
+	case *types.Map:
+		t.jEncMap(w, x, u)
+	case *types.Struct:
+		t.jEncStruct(w, x, u)
+	case *types.Interface:
+		if isErrorType(tt) {
+			w.p("if %s is none { b.write_string('null') } else { b.write_string('{}') }", x)
+			return
+		}
+		if u.Empty() {
+			w.p("%s.enc_any(mut b, %s, mut st)!", jmod, x)
+			return
+		}
+		w.p("%s.enc_any(mut b, go2v.Any(%s), mut st)!", jmod, x)
+	default:
+		w.p("return IError(&%s.UnsupportedTypeError{ type_: %s })", jmod, vStrLit(jsonTypeName(tt)))
+	}
+}
+
+func isByteElem(tt types.Type) bool {
+	b, ok := tt.Underlying().(*types.Basic)
+	if !ok || b.Kind() != types.Uint8 {
+		return false
+	}
+	if _, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok {
+		return false
+	}
+	_, ok = jsonMethod(tt, "MarshalText", 0, 2)
+	return !ok
+}
+
+func (t *pkgT) isTranslatedObj(o types.Object) bool {
+	return o.Pkg() != nil && t.prog.pkgTOf(o.Pkg()) != nil
+}
+
+func (t *pkgT) jEncBasic(w *jw, x string, b *types.Basic, quoted bool) {
+	q := func(code string) {
+		if quoted {
+			w.p("b.write_u8(`\"`)")
+		}
+		w.p("%s", code)
+		if quoted {
+			w.p("b.write_u8(`\"`)")
+		}
+	}
+	info := b.Info()
+	switch {
+	case info&types.IsBoolean != 0:
+		q(fmt.Sprintf("b.write_string(if %s { 'true' } else { 'false' })", x))
+	case info&types.IsInteger != 0 && info&types.IsUnsigned != 0:
+		q(fmt.Sprintf("b.write_string(u64(%s).str())", x))
+	case info&types.IsInteger != 0:
+		q(fmt.Sprintf("b.write_string(i64(%s).str())", x))
+	case info&types.IsFloat != 0:
+		bits := 64
+		if b.Kind() == types.Float32 {
+			bits = 32
+		}
+		q(fmt.Sprintf("%s.write_float(mut b, f64(%s), %d)!", jmod, x, bits))
+	case info&types.IsString != 0:
+		if quoted {
+			tmp := w.tmp("q")
+			w.p("mut %s := strings.new_builder(16)", tmp)
+			w.p("%s.write_str(mut %s, string(%s), st.html)", jmod, tmp, x)
+			w.p("%s.write_str(mut b, %s.str(), st.html)", jmod, tmp)
+			return
+		}
+		w.p("%s.write_str(mut b, string(%s), st.html)", jmod, x)
+	default:
+		w.p("return IError(&%s.UnsupportedTypeError{ type_: %s })", jmod, vStrLit(b.Name()))
+	}
+}
+
+func (t *pkgT) jEncList(w *jw, x string, elem types.Type) {
+	i, e := w.tmp("i"), w.tmp("e")
+	w.p("b.write_u8(`[`)")
+	w.p("for %s, %s in %s {", i, e, x)
+	w.ind++
+	w.p("if %s > 0 { b.write_u8(`,`) }", i)
+	t.jEnc(w, e, elem)
+	w.ind--
+	w.p("}")
+	w.p("b.write_u8(`]`)")
+}
+
+func (t *pkgT) jEncMap(w *jw, x string, m *types.Map) {
+	kb, ok := m.Key().Underlying().(*types.Basic)
+	if !ok || (kb.Info()&(types.IsString|types.IsInteger)) == 0 {
+		w.p("return IError(&%s.UnsupportedTypeError{ type_: %s })", jmod, vStrLit(jsonTypeName(m)))
+		return
+	}
+	keys, k, i := w.tmp("keys"), w.tmp("k"), w.tmp("i")
+	w.p("b.write_u8(`{`)")
+	if kb.Info()&types.IsString != 0 {
+		w.p("mut %s := %s.keys()", keys, x)
+		w.p("%s.sort()", keys)
+		w.p("for %s, %s in %s {", i, k, keys)
+		w.ind++
+		w.p("if %s > 0 { b.write_u8(`,`) }", i)
+		w.p("%s.write_str(mut b, string(%s), st.html)", jmod, k)
+		w.p("b.write_u8(`:`)")
+		ev := w.tmp("v")
+		w.p("%s := %s[%s]", ev, x, k)
+		t.jEnc(w, ev, m.Elem())
+	} else {
+		// integer keys sort by their decimal text, like Go
+		w.p("mut %s := %s.keys()", keys, x)
+		w.p("%s.sort_with_compare(fn (a &%s, b &%s) int { return compare_strings(i64(*a).str(), i64(*b).str()) })", keys, t.vType(m.Key()), t.vType(m.Key()))
+		w.p("for %s, %s in %s {", i, k, keys)
+		w.ind++
+		w.p("if %s > 0 { b.write_u8(`,`) }", i)
+		w.p("b.write_u8(`\"`)")
+		if kb.Info()&types.IsUnsigned != 0 {
+			w.p("b.write_string(u64(%s).str())", k)
+		} else {
+			w.p("b.write_string(i64(%s).str())", k)
+		}
+		w.p("b.write_string('\":')")
+		ev := w.tmp("v")
+		w.p("%s := %s[%s]", ev, x, k)
+		t.jEnc(w, ev, m.Elem())
+	}
+	w.ind--
+	w.p("}")
+	w.p("b.write_u8(`}`)")
+}
+
+// jEmptyCond is Go's isEmptyValue for omitempty.
+func (t *pkgT) jEmptyCond(x string, tt types.Type) string {
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsBoolean != 0:
+			return "!" + x
+		case u.Info()&types.IsString != 0:
+			return x + ".len == 0"
+		case u.Info()&types.IsNumeric != 0:
+			return x + " == 0"
+		}
+	case *types.Slice, *types.Map:
+		return x + ".len == 0"
+	case *types.Array:
+		if u.Len() == 0 {
+			return "true"
+		}
+		return "false"
+	case *types.Pointer:
+		return "isnil(" + x + ")"
+	case *types.Interface:
+		if isErrorType(tt) {
+			return x + " is none"
+		}
+		if u.Empty() {
+			return x + " is go2v.Nil"
+		}
+	}
+	return "false"
+}
+
+// jZeroCond is Go 1.24's omitzero test: IsZero() if the type has one,
+// otherwise the zero value.
+func (t *pkgT) jZeroCond(x string, tt types.Type) string {
+	if m, ok := jsonMethod(tt, "IsZero", 0, 1); ok {
+		if isNamedFrom(tt, "time", "Time") {
+			return x + ".is_zero()"
+		}
+		if t.isTranslatedObj(m) {
+			return x + "." + t.objName(m) + "()"
+		}
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Struct:
+		var conds []string
+		for i := 0; i < u.NumFields(); i++ {
+			f := u.Field(i)
+			name := t.objName(f)
+			if f.Embedded() {
+				if _, isPtr := f.Type().(*types.Pointer); !isPtr {
+					name = t.embedFieldName(f)
+				}
+			}
+			conds = append(conds, "("+t.jZeroCond(x+"."+name, f.Type())+")")
+		}
+		if len(conds) == 0 {
+			return "true"
+		}
+		return strings.Join(conds, " && ")
+	case *types.Array:
+		return "false"
+	}
+	return t.jEmptyCond(x, tt)
+}
+
+func (t *pkgT) jEncStruct(w *jw, x string, st *types.Struct) {
+	fields := t.jsonFields(st)
+	w.p("b.write_u8(`{`)")
+	dynamic := false
+	for _, f := range fields {
+		if f.omitEmpty || f.omitZero || jsonHasPtrSeg(f) {
+			dynamic = true
+		}
+	}
+	first := ""
+	if dynamic {
+		first = w.tmp("first")
+		w.p("mut %s := true", first)
+	}
+	for n, f := range fields {
+		var conds []string
+		access := x
+		for k, seg := range f.path {
+			access += "." + seg.name
+			if seg.ptr && k < len(f.path)-1 {
+				conds = append(conds, "!isnil("+access+")")
+			}
+		}
+		if f.omitEmpty {
+			conds = append(conds, "!("+t.jEmptyCond(access, f.v.Type())+")")
+		}
+		if f.omitZero {
+			conds = append(conds, "!("+t.jZeroCond(access, f.v.Type())+")")
+		}
+		if len(conds) > 0 {
+			w.p("if %s {", strings.Join(conds, " && "))
+			w.ind++
+		}
+		if dynamic {
+			w.p("if !%s { b.write_u8(`,`) }", first)
+			w.p("%s = false", first)
+		} else if n > 0 {
+			w.p("b.write_u8(`,`)")
+		}
+		w.p("b.write_string(%s)", jsonQuoteKey(f.name)[:len(jsonQuoteKey(f.name))-1]+":'")
+		if f.asString {
+			if b, ok := f.v.Type().Underlying().(*types.Basic); ok {
+				t.jEncBasic(w, access, b, true)
+			}
+		} else {
+			t.jEnc(w, access, f.v.Type())
+		}
+		if len(conds) > 0 {
+			w.ind--
+			w.p("}")
+		}
+	}
+	if dynamic {
+		w.p("_ = %s", first)
+	}
+	w.p("b.write_u8(`}`)")
+}
+
+func jsonHasPtrSeg(f jfield) bool {
+	for k, s := range f.path {
+		if s.ptr && k < len(f.path)-1 {
+			return true
+		}
+	}
+	return false
+}
+
+// ---- decoding ----
+
+// jDec writes code decoding the JVal expression j into the V lvalue lv of
+// Go type tt. Type errors are recorded in st and decoding continues.
+func (t *pkgT) jDec(w *jw, lv string, tt types.Type, j string) {
+	if n, ok := t.jsonOwnMethods(tt); ok {
+		t.ensureJSONMethods(n)
+		w.p("%s.go2v_jdec(%s, mut st)", lv, j)
+		return
+	}
+	t.jDecUnder(w, lv, tt, j)
+}
+
+func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
+	tn := vStrLit(jsonTypeName(tt))
+	switch {
+	case isNamedFrom(tt, jsonPkg, "RawMessage"):
+		w.p("%s = %s.RawMessage(%s.raw.bytes())", lv, jmod, j)
+		return
+	case isNamedFrom(tt, jsonPkg, "Number"):
+		w.p("if %s.kind == .number { %s = %s.Number(%s.s) } else if %s.kind == .string_ { %s = %s.Number(%s.s) } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, jmod, j, j, lv, jmod, j, j, j, tn)
+		return
+	case isNamedFrom(tt, "time", "Time"):
+		w.p("if %s.kind == .string_ {", j)
+		w.p("\t%s = go_time.parse(go_time.rfc3339, %s.s) or { st.set_err(err); %s }", lv, j, lv)
+		w.p("} else if %s.kind != .null { st.type_err(%s, %s) }", j, j, tn)
+		return
+	}
+	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
+		if m, ok := jsonMethod(tt, "UnmarshalJSON", 1, 1); ok && t.isTranslatedObj(m) {
+			w.p("%s.%s(%s.raw.bytes()) or { st.set_err(err) }", lv, t.objName(m), j)
+			return
+		}
+		if m, ok := jsonMethod(tt, "UnmarshalText", 1, 1); ok && t.isTranslatedObj(m) {
+			w.p("if %s.kind == .string_ { %s.%s(%s.s.bytes()) or { st.set_err(err) } } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, t.objName(m), j, j, j, tn)
+			return
+		}
+	}
+	vt := t.vType(tt)
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		t.jDecBasic(w, lv, vt, u, j, tn)
+	case *types.Pointer:
+		w.p("if %s.kind == .null {", j)
+		w.p("\t%s = unsafe { nil }", lv)
+		w.p("} else {")
+		w.ind++
+		elem := u.Elem()
+		if _, ok := t.jsonOwnMethods(elem); ok {
+			w.p("if isnil(%s) { %s = &%s{} }", lv, lv, t.vType(elem))
+			t.jDec(w, lv, elem, j)
+		} else if _, isSt := elem.Underlying().(*types.Struct); isSt {
+			w.p("if isnil(%s) { %s = &%s{} }", lv, lv, t.vType(elem))
+			t.jDec(w, lv, elem, j)
+		} else {
+			tmp := w.tmp("pv")
+			if _, isNamed := elem.(*types.Named); isNamed {
+				w.p("mut %s := %s", tmp, t.zeroValue(elem))
+			} else {
+				w.p("mut %s := %s", tmp, t.zeroValue(elem))
+			}
+			w.p("if !isnil(%s) { %s = *%s }", lv, tmp, lv)
+			t.jDec(w, tmp, elem, j)
+			w.p("%s = &%s(%s)", lv, t.vType(elem), tmp)
+		}
+		w.ind--
+		w.p("}")
+	case *types.Slice:
+		w.p("if %s.kind == .null {", j)
+		w.p("\t%s.clear()", lv)
+		if isByteElem(u.Elem()) {
+			w.p("} else if %s.kind == .string_ {", j)
+			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); %s }", lv, jmod, j, lv)
+		}
+		w.p("} else if %s.kind == .array {", j)
+		w.ind++
+		tmp, ji := w.tmp("arr"), w.tmp("x")
+		_ = tmp
+		tmp = lv
+		w.p("%s.clear()", lv) // V miscompiles assigning a fresh array to a mut array parameter
+		w.p("for %s in %s.arr {", ji, j)
+		w.ind++
+		e := w.tmp("e")
+		w.p("mut %s := %s", e, t.zeroValue(u.Elem()))
+		t.jDec(w, e, u.Elem(), ji)
+		w.p("%s << %s", tmp, e)
+		w.ind--
+		w.p("}")
+		w.ind--
+		w.p("} else {")
+		w.p("\tst.type_err(%s, %s)", j, tn)
+		w.p("}")
+	case *types.Array:
+		w.p("if %s.kind == .array {", j)
+		w.ind++
+		ii := w.tmp("i")
+		w.p("for %s in 0 .. %d {", ii, u.Len())
+		w.ind++
+		w.p("if %s < %s.arr.len {", ii, j)
+		w.ind++
+		t.jDec(w, lv+"["+ii+"]", u.Elem(), j+".arr["+ii+"]")
+		w.ind--
+		w.p("} else {")
+		w.p("\t%s[%s] = %s", lv, ii, t.zeroValue(u.Elem()))
+		w.p("}")
+		w.ind--
+		w.p("}")
+		w.ind--
+		w.p("} else if %s.kind != .null {", j)
+		w.p("\tst.type_err(%s, %s)", j, tn)
+		w.p("}")
+	case *types.Map:
+		kb, ok := u.Key().Underlying().(*types.Basic)
+		if !ok || (kb.Info()&(types.IsString|types.IsInteger)) == 0 {
+			w.p("st.type_err(%s, %s)", j, tn)
+			return
+		}
+		w.p("if %s.kind == .null {", j)
+		w.p("\t%s = %s{}", lv, vt)
+		w.p("} else if %s.kind == .object {", j)
+		w.ind++
+		ki, kk := w.tmp("i"), w.tmp("k")
+		w.p("for %s, %s in %s.keys {", ki, kk, j)
+		w.ind++
+		e := w.tmp("e")
+		w.p("mut %s := %s", e, t.zeroValue(u.Elem()))
+		t.jDec(w, e, u.Elem(), j+".vals["+ki+"]")
+		kv := t.vType(u.Key())
+		if kb.Info()&types.IsString != 0 {
+			w.p("%s[%s(%s)] = %s", lv, kv, kk, e)
+		} else {
+			n, okv := w.tmp("n"), w.tmp("ok")
+			if kb.Info()&types.IsUnsigned != 0 {
+				w.p("%s, %s := %s.uint_of(%s, 64)", n, okv, jmod, kk)
+			} else {
+				w.p("%s, %s := %s.int_of(%s, 64)", n, okv, jmod, kk)
+			}
+			w.p("if %s { %s[%s(%s)] = %s } else { st.type_err(%s.JVal{ kind: .number }, %s) }", okv, lv, kv, n, e, jmod, vStrLit(jsonTypeName(u.Key())))
+		}
+		w.ind--
+		w.p("}")
+		w.ind--
+		w.p("} else {")
+		w.p("\tst.type_err(%s, %s)", j, tn)
+		w.p("}")
+	case *types.Struct:
+		t.jDecStruct(w, lv, tt, u, j, tn)
+	case *types.Interface:
+		if u.Empty() {
+			w.p("%s = %s.to_any(%s)", lv, jmod, j)
+			return
+		}
+		w.p("if %s.kind != .null { st.type_err(%s, %s) }", j, j, tn)
+	default:
+		w.p("st.type_err(%s, %s)", j, tn)
+	}
+}
+
+func (t *pkgT) jDecBasic(w *jw, lv, vt string, b *types.Basic, j, tn string) {
+	info := b.Info()
+	switch {
+	case info&types.IsBoolean != 0:
+		w.p("if %s.kind == .bool_ { %s = %s(%s.b) } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, vt, j, j, j, tn)
+	case info&types.IsInteger != 0:
+		bits := 64
+		switch b.Kind() {
+		case types.Int8, types.Uint8:
+			bits = 8
+		case types.Int16, types.Uint16:
+			bits = 16
+		case types.Int32, types.Uint32:
+			bits = 32
+		}
+		fn := "int_of"
+		if info&types.IsUnsigned != 0 {
+			fn = "uint_of"
+		}
+		n, ok := w.tmp("n"), w.tmp("ok")
+		w.p("if %s.kind == .number {", j)
+		w.p("\t%s, %s := %s.%s(%s.s, %d)", n, ok, jmod, fn, j, bits)
+		w.p("\tif %s { %s = %s(%s) } else { st.num_err(%s, %s) }", ok, lv, vt, n, j, tn)
+		w.p("} else if %s.kind != .null { st.type_err(%s, %s) }", j, j, tn)
+	case info&types.IsFloat != 0:
+		w.p("if %s.kind == .number { %s = %s(%s.s.f64()) } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, vt, j, j, j, tn)
+	case info&types.IsString != 0:
+		w.p("if %s.kind == .string_ { %s = %s(%s.s) } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, vt, j, j, j, tn)
+	default:
+		w.p("st.type_err(%s, %s)", j, tn)
+	}
+}
+
+// jDecQuoted decodes a `,string` field: the JSON string holds the literal.
+func (t *pkgT) jDecQuoted(w *jw, lv string, ft types.Type, j string) {
+	b := ft.Underlying().(*types.Basic)
+	inner := w.tmp("inner")
+	w.p("if %s.kind == .string_ {", j)
+	w.ind++
+	if b.Info()&types.IsString != 0 {
+		w.p("%s := %s.parse(%s.s.bytes()) or { %s.JVal{} }", inner, jmod, j, jmod)
+	} else {
+		w.p("%s := %s.parse(%s.s.bytes()) or { %s.JVal{ kind: .string_ } }", inner, jmod, j, jmod)
+	}
+	t.jDecBasic(w, lv, t.vType(ft), b, inner, vStrLit(jsonTypeName(ft)))
+	w.ind--
+	w.p("} else if %s.kind != .null {", j)
+	w.p("\tst.set_err(error('json: invalid use of ,string struct tag, trying to unmarshal unquoted value into %s'))", jsonTypeName(ft))
+	w.p("}")
+}
+
+func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, tn string) {
+	fields := t.jsonFields(st)
+	structName := jsonTypeName(tt)
+	if n, ok := tt.(*types.Named); ok {
+		structName = n.Obj().Name()
+	}
+	w.p("if %s.kind == .object {", j)
+	w.ind++
+	saved := w.tmp("sv")
+	w.p("%s := st.struct_", saved)
+	ki, kk := w.tmp("i"), w.tmp("k")
+	w.p("for %s, %s in %s.keys {", ki, kk, j)
+	w.ind++
+	if len(fields) == 0 {
+		w.p("_ = %s", kk)
+		w.p("_ = %s", ki)
+	} else {
+		var exact, fold []string
+		for n, f := range fields {
+			exact = append(exact, fmt.Sprintf("%s == %s { %d }", kk, vStrLit(f.name), n))
+			fold = append(fold, fmt.Sprintf("%s.to_lower() == %s { %d }", kk, vStrLit(strings.ToLower(f.name)), n))
+		}
+		idx := w.tmp("f")
+		w.p("%s := if %s else { -1 }", idx, strings.Join(append(exact, fold...), " else if "))
+		jv := w.tmp("jv")
+		w.p("%s := %s.vals[%s]", jv, j, ki)
+		w.p("match %s {", idx)
+		w.ind++
+		for n, f := range fields {
+			w.p("%d {", n)
+			w.ind++
+			access := lv
+			pushed := 0
+			for k, seg := range f.path {
+				access += "." + seg.name
+				if k < len(f.path)-1 {
+					if seg.ptr {
+						w.p("if isnil(%s) { %s = &%s{} }", access, access, t.vType(seg.elem))
+					}
+					w.p("st.path << %s", vStrLit(seg.goName))
+					pushed++
+				}
+			}
+			w.p("st.struct_ = %s", vStrLit(structName))
+			w.p("st.path << %s", vStrLit(f.name))
+			pushed++
+			if f.asString {
+				t.jDecQuoted(w, access, f.v.Type(), jv)
+			} else {
+				t.jDec(w, access, f.v.Type(), jv)
+			}
+			for k := 0; k < pushed; k++ {
+				w.p("st.path.delete_last()")
+			}
+			w.p("st.struct_ = %s", saved)
+			w.ind--
+			w.p("}")
+		}
+		w.p("else {}")
+		w.ind--
+		w.p("}")
+	}
+	w.ind--
+	w.p("}")
+	w.ind--
+	w.p("} else if %s.kind != .null {", j)
+	w.p("\tst.type_err(%s, %s)", j, tn)
+	w.p("}")
+}
+
+var _ = strconv.Quote
+
+// jsonByRef reports decode targets V cannot take as mut parameters.
+func jsonByRef(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Basic)
+	return ok
+}
