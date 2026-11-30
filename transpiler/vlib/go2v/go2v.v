@@ -3240,6 +3240,25 @@ pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
 	return out
 }
 
+// zero returns the Go zero value of a type parameter (V's T{} cannot
+// build interfaces or nil pointers; a nil any is Nil).
+pub fn zero[T]() T {
+	$if T is $interface {
+		mut z := unsafe { [1]T{} }
+		if typeof[T]().idx == typeof[Any]().idx {
+			n := Any(Nil{})
+			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
+		}
+		return z[0]
+	} $else $if T is $pointer {
+		return unsafe { nil }
+	} $else $if T is string {
+		return ''
+	} $else {
+		return T{}
+	}
+}
+
 // str_bytes views a []byte|string type-parameter value as bytes.
 pub fn str_bytes[T](x T) []u8 {
 	$if T is string {

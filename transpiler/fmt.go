@@ -794,9 +794,9 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 	}
 	var out []types.Type
 	seen := map[string]bool{}
-	for _, tv := range t.info.Types {
+	for e, tv := range t.info.Types {
 		tt := tv.Type
-		if tt == nil {
+		if tt == nil || t.inSkippedSpec(e) {
 			continue
 		}
 		switch tt.Underlying().(type) {

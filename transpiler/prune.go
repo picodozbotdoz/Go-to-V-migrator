@@ -129,6 +129,13 @@ func (p *Program) prune() {
 	seenNode := map[ast.Node]bool{}
 	var work []types.Object
 	mark := func(o types.Object) {
+		// instantiated generic funcs/methods resolve to their declaration
+		switch x := o.(type) {
+		case *types.Func:
+			o = x.Origin()
+		case *types.Var:
+			o = x.Origin()
+		}
 		if o == nil || live[o] {
 			return
 		}

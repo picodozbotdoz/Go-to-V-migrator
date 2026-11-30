@@ -270,8 +270,8 @@ func (t *pkgT) reflectInits() []string {
 		}
 	}
 	var exprTypes []types.Type
-	for _, tv := range t.info.Types {
-		if tv.Type == nil || tv.IsVoid() || tv.IsBuiltin() {
+	for e, tv := range t.info.Types {
+		if tv.Type == nil || tv.IsVoid() || tv.IsBuiltin() || t.inSkippedSpec(e) {
 			continue
 		}
 		if tv.IsType() {

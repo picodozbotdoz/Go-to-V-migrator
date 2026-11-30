@@ -252,6 +252,18 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 				return t.reflectStaticType(types.Default(st)), true
 			}
 		}
+	case "reflect.ValueOf":
+		// &x of a non-struct: V boxes a pointer to an interface or basic
+		// as the pointee's type, losing *T: build the pointer Value
+		// explicitly
+		if u, ok := ast.Unparen(c.Args[0]).(*ast.UnaryExpr); ok && u.Op == token.AND {
+			it := t.typeOf(u.X)
+			_, isTP := it.(*types.TypeParam)
+			_, isSt := it.Underlying().(*types.Struct)
+			if it != nil && !isSt && (isTP || t.reflectable(it)) {
+				return "go_reflect.new_at(" + t.reflectStaticType(it) + ", unsafe { voidptr(&" + t.expr(u.X) + ") })", true
+			}
+		}
 	case "fmt.Println":
 		return "println(" + t.sprintC(c, c.Args, true) + ")", true
 	case "fmt.Print":

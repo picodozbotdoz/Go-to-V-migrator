@@ -357,7 +357,8 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		// generic zero: V has no cast form for a type parameter; the
 		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
 		// type params). Covers map reads with comma-ok inside generics.
-		return t.vType(tp) + "{}"
+		t.imports["go2v"] = true
+		return "go2v.zero[" + t.vType(tp) + "]()"
 	}
 	if named, ok := types.Unalias(tt).(*types.Named); ok && named.Obj().Pkg() != nil {
 		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {

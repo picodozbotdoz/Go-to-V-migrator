@@ -844,8 +844,8 @@ func (t *pkgT) callsFunc(e ast.Expr) bool {
 			if _, isB := t.info.Uses[id].(*types.Builtin); isB {
 				return true
 			}
-			if fn, isF := t.info.Uses[id].(*types.Func); isF && fn.Pkg() != nil && fn.Pkg() != t.pkg && !t.isTranslated(fn.Pkg().Path()) {
-				return true // mapped/shim std calls read no Go package vars
+			if fn, isF := t.info.Uses[id].(*types.Func); isF && fn.Pkg() != nil && fn.Pkg() != t.pkg && !t.isTranslated(fn.Pkg().Path()) && fn.Pkg().Path() != "reflect" {
+				return true // mapped/shim std calls read no Go package vars (reflect reads the registry filled by module inits)
 			}
 		}
 		found = true

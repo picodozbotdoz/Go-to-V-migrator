@@ -323,7 +323,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 					// generic map read: a missing key yields the type
 					// parameter's zero, which in V is the composite form U{}
 					// (a go2v.Nil cast only works for interface type params)
-					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.vType(tp) + "{} })"
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.zeroValue(tp) + " })"
 				}
 				if z := t.nilIfaceValue(mt.Elem()); z != "" && !lv {
 					// a missing key yields Go's nil, not V's zero interface

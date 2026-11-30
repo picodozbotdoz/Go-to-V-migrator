@@ -801,7 +801,11 @@ func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) 
 		if define && !t.isNewDef(vl) {
 			o = "="
 		}
-		t.p("%s %s %s[%s] or { %s }", vName, o, m, k, t.zeroValue(mt.Elem()))
+		z := t.zeroValue(mt.Elem())
+		if _, isPtr := mt.Elem().(*types.Pointer); isPtr && hasTypeParam(mt.Elem()) {
+			z = "unsafe { nil }" // V mis-instantiates &G[T](nil) in generic or-blocks
+		}
+		t.p("%s %s %s[%s] or { %s }", vName, o, m, k, z)
 	}
 }
 
