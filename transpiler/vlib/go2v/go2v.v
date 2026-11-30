@@ -3303,6 +3303,12 @@ pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
 	return out
 }
 
+// Cell reinterprets memory as a T (see transpiler/cells.go).
+pub struct Cell[T] {
+pub mut:
+	v T
+}
+
 // any_tix is x.type_idx() as a plain function (see transpiler/erased.go).
 pub fn any_tix(x Any) int {
 	return x.type_idx()
