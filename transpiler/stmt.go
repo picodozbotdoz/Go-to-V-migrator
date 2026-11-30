@@ -439,6 +439,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				t.p("_ = %s", t.expr(s.Rhs[0]))
 				return
 			}
+			if _, isPtr := lt.Underlying().(*types.Pointer); isPtr && t.derefdIdent(s.Rhs[0]) && t.fn != nil && t.fn.sig != nil && sigGeneric(t.fn.sig) {
+				// a *T param rendered `mut e T`: V generics need the address
+				t.emitStore(s.Lhs[0], "&"+t.expr(s.Rhs[0]))
+				return
+			}
 			t.emitStore(s.Lhs[0], t.valueExpr(s.Rhs[0], lt, true))
 			return
 		}
@@ -725,6 +730,11 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 		if tv := t.info.Types[arg]; tv.Type != nil {
 			if b, ok := tv.Type.Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
 				t.p(format, target, t.expr(arg)+".bytes()")
+				return true
+			}
+			if tp, ok := tv.Type.(*types.TypeParam); ok && typeSetHasString(tp) {
+				t.imports["go2v"] = true
+				t.p(format, target, "go2v.str_bytes("+t.expr(arg)+")")
 				return true
 			}
 		}
@@ -1783,6 +1793,26 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 		t.ind--
 		t.p("}")
 	}
+	// Go: a switch with a default whose clauses all terminate (or fall
+	// through) is a terminating statement; the if chain is not for V
+	hasDefault, allTerm := false, true
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			hasDefault = true
+		}
+		if n := len(cc.Body); n > 0 {
+			if b, ok := cc.Body[n-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+				continue
+			}
+		}
+		if !terminates(cc.Body) {
+			allTerm = false
+		}
+	}
+	if hasDefault && allTerm && !switchHasBreak(s.Body) {
+		t.p("panic('unreachable')")
+	}
 }
 
 func switchHasBreak(b *ast.BlockStmt) bool {
@@ -2619,4 +2649,37 @@ func (t *pkgT) emitBufWriteAssign(s *ast.AssignStmt, define bool) bool {
 		t.assignOrDefine(s.Lhs[1], "IError(none)", define && t.isNewDef(s.Lhs[1]))
 	}
 	return true
+}
+
+// typeSetHasString reports whether tp's constraint admits a string type
+// ([]byte | string): such values need a byte view to be appended.
+func typeSetHasString(tp *types.TypeParam) bool {
+	it, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		u, ok := it.EmbeddedType(i).(*types.Union)
+		if !ok {
+			if b, ok := it.EmbeddedType(i).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+				return true
+			}
+			continue
+		}
+		for j := 0; j < u.Len(); j++ {
+			if b, ok := u.Term(j).Type().Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sigGeneric reports whether sig belongs to a generic function or a method
+// of a generic type.
+func sigGeneric(sig *types.Signature) bool {
+	if sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0 {
+		return true
+	}
+	return false
 }

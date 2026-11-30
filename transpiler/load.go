@@ -130,16 +130,16 @@ var skipFuncs = map[string]bool{
 	"math/big.byteReader.ReadByte":   true,
 	"math/big.byteReader.UnreadByte": true,
 	// archive/zip's fs.FS view (fs.File is not mapped)
-	"archive/zip.Reader.Open":          true,
-	"archive/zip.openDir":              true,
-	"archive/zip.openDir.Close":        true,
-	"archive/zip.openDir.Stat":         true,
-	"archive/zip.openDir.Read":         true,
-	"archive/zip.openDir.ReadDir":      true,
-	"archive/zip.fileInfoDirEntry":     true,
-	"archive/zip.fileListEntry.stat":   true,
-	"archive/zip.Writer.AddFS":         true,
-	"archive/zip.fileListEntry.String": true,
+	"archive/zip.Reader.Open":           true,
+	"archive/zip.openDir":               true,
+	"archive/zip.openDir.Close":         true,
+	"archive/zip.openDir.Stat":          true,
+	"archive/zip.openDir.Read":          true,
+	"archive/zip.openDir.ReadDir":       true,
+	"archive/zip.fileInfoDirEntry":      true,
+	"archive/zip.fileListEntry.stat":    true,
+	"archive/zip.Writer.AddFS":          true,
+	"archive/zip.fileListEntry.String":  true,
 	"archive/zip.headerFileInfo.String": true,
 }
 
@@ -180,6 +180,9 @@ type Program struct {
 	mutParam       map[types.Object]bool
 	copyParm       map[types.Object]bool
 	heapTypes      map[types.Object]bool
+	pruned         map[types.Object]bool // third-party declarations dropped by prune
+	prunedSpecs    map[ast.Node]bool
+	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
 	refMaps        map[string]bool         // map types stored as elements of other maps (pmap.go)
 	ifaceMethods   map[string]bool         // interface method names in the program (pmap.go)
@@ -200,7 +203,7 @@ func Load(dir string) (*Program, error) {
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
 		names: map[types.Object]string{}, tOf: map[*types.Package]*pkgT{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
-		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{},
+		heapTypes: map[types.Object]bool{}, pruned: map[types.Object]bool{}, prunedSpecs: map[ast.Node]bool{}, globalFns: map[types.Object]bool{},
 		refMaps: map[string]bool{}, ifaceMethods: map[string]bool{},
 		anyKeyStructs: map[string]*types.Named{}, anyKeyIfaces: map[string]types.Type{}}
 	p.ctxt = build.Default
@@ -219,6 +222,7 @@ func Load(dir string) (*Program, error) {
 	if len(p.errs) > 0 {
 		return nil, p.errs[0]
 	}
+	p.prune()
 	return p, nil
 }
 

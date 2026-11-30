@@ -45,6 +45,7 @@ pub interface Marshaler {
 }
 
 pub interface Unmarshaler {
+mut:
 	unmarshal_json(data []u8) !
 }
 

@@ -309,3 +309,57 @@ pub fn lookup_host(host string) ![]string {
 	ips := lookup_ip(host)!
 	return ips.map(it.str())
 }
+
+// Error is Go's net.Error.
+pub interface Error_ {
+	IError
+	timeout() bool
+	temporary() bool
+}
+
+pub struct IPAddr {
+pub mut:
+	ip   IP
+	zone string
+}
+
+pub fn (a &IPAddr) network() string {
+	return 'ip'
+}
+
+pub fn (a &IPAddr) str() string {
+	if a.zone != '' {
+		return a.ip.str() + '%' + a.zone
+	}
+	return a.ip.str()
+}
+
+// Resolver resolves names through the system resolver (Go's fields are ignored).
+@[heap]
+pub struct Resolver {
+pub mut:
+	prefer_go     bool
+	strict_errors bool
+}
+
+pub const default_resolver = &Resolver{}
+
+pub fn (r &Resolver) lookup_ip_addr(ctx go_context.Context, host string) ![]IPAddr {
+	ips := lookup_ip(host)!
+	return ips.map(IPAddr{
+		ip: it
+	})
+}
+
+pub fn (r &Resolver) lookup_ip(ctx go_context.Context, network string, host string) ![]IP {
+	ips := lookup_ip(host)!
+	return match network {
+		'ip4' { ips.filter(it.to4().len > 0) }
+		'ip6' { ips.filter(it.to4().len == 0) }
+		else { ips }
+	}
+}
+
+pub fn (r &Resolver) lookup_host(ctx go_context.Context, host string) ![]string {
+	return lookup_host(host)
+}

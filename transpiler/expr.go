@@ -1256,6 +1256,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 		}
 		s := t.valueExpr(a, pt, false)
+		if pv != nil && pt != nil && hasTypeParam(pv.Type()) {
+			if _, isMap := pv.Type().Underlying().(*types.Map); isMap {
+				if _, pm := t.isPMap(pt); pm {
+					if _, gpm := t.isPMap(pv.Type()); !gpm {
+						s = "go2v.pmap_plain(" + s + ")" // generic map[K]V param: V instantiates a plain map
+					}
+				}
+			}
+		}
 		// a mut temp holding a slice expression must stay a view: V clones
 		// slice expressions on mut assignment, but Go slice arguments alias
 		// the caller's array (element writes must reach it)

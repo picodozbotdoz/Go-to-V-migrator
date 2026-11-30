@@ -214,7 +214,7 @@ func (t *pkgT) reflectInits() []string {
 	var queue []types.Type
 	add := func(tt types.Type) {
 		tt = types.Unalias(tt)
-		if tt == nil || !t.reflectable(tt) {
+		if tt == nil || !t.reflectable(tt) || t.prog.mentionsPruned(tt) {
 			return
 		}
 		if b, ok := tt.(*types.Basic); ok && b.Kind() != types.UnsafePointer {

@@ -180,6 +180,7 @@ pub mut:
 	ctx            go_context.Context = go_context.background()
 	path_values    map[string]string
 	pattern        string
+	get_body       fn () !go_io.ReadCloser = unsafe { nil }
 }
 
 pub fn no_body() go_io.ReadCloser {
@@ -935,7 +936,7 @@ pub fn go2v_g_default_transport() RoundTripper {
 @[heap]
 pub struct Client {
 pub mut:
-	transport ?RoundTripper
+	transport RoundTripper = RoundTripper(unsafe { nil })
 	timeout   go_time.Duration_
 }
 
@@ -1001,8 +1002,9 @@ fn do_fetch_proxy(r &Request, timeout go_time.Duration_, proxy string) !&Respons
 	}
 }
 
-pub fn (mut c Client) do(r &Request) !&Response {
-	if mut t := c.transport {
+pub fn (c &Client) do(r &Request) !&Response {
+	if go2v.ikey(c.transport) != unsafe { nil } {
+		mut t := c.transport
 		return t.round_trip(r) or {
 			return error('${method_title(r.method)} "${r.url.str()}": ${err.msg()}')
 		}
@@ -1012,27 +1014,27 @@ pub fn (mut c Client) do(r &Request) !&Response {
 	}
 }
 
-pub fn (mut c Client) get(url string) !&Response {
+pub fn (c &Client) get(url string) !&Response {
 	req := new_request('GET', url, unsafe { nil })!
 	return c.do(req)
 }
 
-pub fn (mut c Client) head(url string) !&Response {
+pub fn (c &Client) head(url string) !&Response {
 	req := new_request('HEAD', url, unsafe { nil })!
 	return c.do(req)
 }
 
-pub fn (mut c Client) post(url string, content_type string, body go_io.Reader) !&Response {
+pub fn (c &Client) post(url string, content_type string, body go_io.Reader) !&Response {
 	req := new_request('POST', url, body)!
 	req.header.set('Content-Type', content_type)
 	return c.do(req)
 }
 
-pub fn (mut c Client) post_form(url string, data go_net_url.Values) !&Response {
+pub fn (c &Client) post_form(url string, data go_net_url.Values) !&Response {
 	return c.post(url, 'application/x-www-form-urlencoded', go_io.Reader(go2v.new_str_reader(data.encode())))
 }
 
-pub fn (mut c Client) close_idle_connections() {
+pub fn (c &Client) close_idle_connections() {
 }
 
 pub fn get(url string) !&Response {

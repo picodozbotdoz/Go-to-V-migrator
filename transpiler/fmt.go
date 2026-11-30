@@ -601,6 +601,11 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				joined = "[" + strings.Join(parts, ", ") + "].join(' ')"
 			}
 			body := fmt.Sprintf("fn %s(s_ %s) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, t.vType(tt), joined)
+			if _, named := tt.(*types.Named); !named {
+				// anonymous structs: each module hoists its own Anon struct,
+				// so a foreign struct's field holds a different V type
+				body = fmt.Sprintf("fn %s[S](s_ S) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, joined)
+			}
 			t.helpers[name] = body
 		}
 		return name + "(" + x + ")"
@@ -804,7 +809,7 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 		if _, pm := t.isPMap(tt); pm {
 			continue
 		}
-		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) || hasTypeParam(tt) {
+		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) || hasTypeParam(tt) || t.prog.mentionsPruned(tt) {
 			continue
 		}
 		if !types.AssignableTo(tt, iface) || !t.visibleType(tt) {

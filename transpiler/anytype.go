@@ -247,9 +247,10 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 		// converters from their own module init
 		// (__global names are program-wide: qualify by module)
 		g := name + "_hooks_" + t.vpkg.VMod
-		hooks = fmt.Sprintf("__global %s []fn (%s) ?%s\n\npub fn %s_register(f fn (%s) ?%s) {\n\t%s << f\n}\n\n", g, sv, iv, name, sv, iv, g)
-		isBody.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif r := f(x) {\n\t\t\t_ = r\n\t\t\treturn true\n\t\t}\n\t}\n", g))
-		conv.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif r := f(x) {\n\t\t\treturn r\n\t\t}\n\t}\n", g))
+		// hooks return a 0/1-element array: ?IError would read as a Result
+		hooks = fmt.Sprintf("__global %s []fn (%s) []%s\n\npub fn %s_register(f fn (%s) []%s) {\n\t%s << f\n}\n\n", g, sv, iv, name, sv, iv, g)
+		isBody.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif f(x).len > 0 {\n\t\t\treturn true\n\t\t}\n\t}\n", g))
+		conv.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tr := f(x)\n\t\tif r.len > 0 {\n\t\t\treturn r[0]\n\t\t}\n\t}\n", g))
 	}
 	t.helpers[name] = hooks + fmt.Sprintf("fn %s_is(x %s) bool {\n%s\treturn false\n}\n\nfn %s_to(x %s) %s {\n%s\treturn %s\n}\n", name, sv, isBody.String(), name, sv, iv, conv.String(), zero)
 	return name
@@ -332,9 +333,9 @@ func (t *pkgT) ifaceHookInits() []string {
 					extract = "unsafe { " + bn + "{p: " + extract + "} }"
 				}
 			}
-			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
+			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn [%s(%s)]\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
 		}
-		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) ?%s {\n%s\treturn none\n}\n", fn, sv, iv, body.String()))
+		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) []%s {\n%s\treturn []%s{}\n}\n", fn, sv, iv, body.String(), iv))
 		lines = append(lines, h.owner.vpkg.VMod+"."+h.helper+"_register("+fn+")")
 	}
 	return lines

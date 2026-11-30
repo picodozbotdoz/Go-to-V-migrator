@@ -165,7 +165,7 @@ func (t *pkgT) jsonMarshalHelper(tt types.Type) string {
 	t.addHelper(name, "")
 	w := &jw{t: t, ind: 1}
 	t.jEnc(w, "v", tt)
-	t.helpers[name] = fmt.Sprintf("fn %s(v %s, html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: html\n\t}\n%s\treturn b\n}\n", name, t.vType(tt), jmod, w.b.String())
+	t.helpers[name] = fmt.Sprintf("fn %s(v %s, esc_html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: esc_html\n\t}\n%s\treturn b\n}\n", name, t.vType(tt), jmod, w.b.String())
 	return name
 }
 
@@ -255,6 +255,9 @@ func (t *pkgT) jsonOwnMethods(tt types.Type) (*types.Named, bool) {
 // package (once).
 func (t *pkgT) ensureJSONMethods(n *types.Named) {
 	owner := t.prog.pkgTOf(n.Obj().Pkg())
+	if t.prog.pruned[n.Origin().Obj()] {
+		return
+	}
 	key := "jsonm_" + n.Obj().Name()
 	if _, ok := owner.helpers[key]; ok {
 		return

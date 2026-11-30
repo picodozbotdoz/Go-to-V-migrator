@@ -275,6 +275,12 @@ func (t *pkgT) nameMethods(named *types.Named) {
 		for used[nm] {
 			nm += "_"
 		}
+		if !m.Exported() && !t.isTranslated(m.Pkg().Path()) {
+			// unexported methods of shim types do not exist in V: they
+			// must not push fields aside (http.Client.transport)
+			t.nm.names[m] = nm
+			continue
+		}
 		used[nm] = true
 		t.nm.names[m] = nm
 	}
@@ -425,6 +431,10 @@ func (t *pkgT) objName(obj types.Object) string {
 	if f, ok := obj.(*types.Func); ok && f.Pkg() == nil && f.Name() == "Error" {
 		return "msg" // error.Error() -> IError.msg()
 	}
+	if v, ok := obj.(*types.Var); ok && v.IsField() && v.Origin() != v {
+		// fields of generic instances: named like the declared field
+		return t.objName(v.Origin())
+	}
 	switch o := obj.(type) {
 	case *types.Label:
 		// V emits labels into C verbatim: keep them off C keywords
@@ -524,8 +534,14 @@ func isRefEmbed(et types.Type) bool {
 		return true
 	}
 	_, isSt := et.Underlying().(*types.Struct)
+	if n, ok := et.(*types.Named); ok && isSt && n.Obj().Pkg() != nil && nonStructStd[n.Obj().Pkg().Path()+"."+n.Obj().Name()] {
+		return true // V alias of an array: V cannot embed it
+	}
 	return !isSt
 }
+
+// nonStructStd: Go struct types mapped to V types that are not structs.
+var nonStructStd = map[string]bool{"bytes.Buffer": true, "strings.Builder": true}
 
 // isIfaceMethod reports whether m is declared by an interface (possibly
 // promoted into a struct through an embedded interface field).

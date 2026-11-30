@@ -3228,6 +3228,32 @@ pub fn runtime_stack(buf []u8, all bool) int {
 	return 0
 }
 
+// pmap_plain copies m into a plain V map (a PMap passed to a generic map[K]V param).
+pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
+	mut out := map[K]V{}
+	if isnil(m) {
+		return out
+	}
+	for p, k in m.keys {
+		out[k] = m.vals[p]
+	}
+	return out
+}
+
+// str_bytes views a []byte|string type-parameter value as bytes.
+pub fn str_bytes[T](x T) []u8 {
+	$if T is string {
+		return x.bytes()
+	} $else {
+		return x
+	}
+}
+
+// scan_unsupported stands in for fmt.Sscan* (pointer targets cannot be written generically).
+pub fn scan_unsupported() !int {
+	return error('go2v: fmt.Sscan* is not supported')
+}
+
 // http_dump_unsupported stands in for net/http/httputil's Dump* helpers.
 pub fn http_dump_unsupported() ![]u8 {
 	return error('httputil: request/response dumps are not supported by go2v')
