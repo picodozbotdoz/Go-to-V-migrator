@@ -19,6 +19,10 @@ var stdValues = map[string]string{
 	"os.Stderr":         "go2v.stderr_file()",
 	"os.ErrNotExist":    "go2v.err_not_exist",
 	"io/fs.ErrNotExist": "go2v.err_not_exist",
+	"os.ErrClosed":      "go2v.err_closed",
+	"io/fs.ErrClosed":   "go2v.err_closed",
+	"os.ErrExist":       "go2v.err_exist",
+	"io/fs.ErrExist":    "go2v.err_exist",
 	// "crypto/rand.Reader": "go2v.crypto_rand_reader()",
 }
 
@@ -108,6 +112,9 @@ var stdFuncs = map[string]string{
 	"runtime.Caller":         "go2v.caller($0)",
 	"runtime.Version":        "'go1.25-go2v'",
 	"log.New":                "go_io.log_new($0, $1, $2)",
+	"net/http/httputil.DumpRequestOut": "go2v.http_dump_unsupported()",
+	"net/http/httputil.DumpRequest":    "go2v.http_dump_unsupported()",
+	"net/http/httputil.DumpResponse":   "go2v.http_dump_unsupported()",
 	"runtime.Stack":          "go2v.runtime_stack($0, $1)",
 	"runtime.Callers":        "go2v.callers($0, $1)",
 	"runtime.KeepAlive":      "go2v.keep_alive($0)",
@@ -250,6 +257,15 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "print(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
 	case "fmt.Sprintf":
 		return t.sprintf(c, c.Args[0], c.Args[1:]), true
+	case "fmt.Appendf":
+		t.imports["go2v"] = true
+		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintf(c, c.Args[1], c.Args[2:]) + ")", true
+	case "fmt.Append":
+		t.imports["go2v"] = true
+		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintC(c, c.Args[1:], false) + ")", true
+	case "fmt.Appendln":
+		t.imports["go2v"] = true
+		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintC(c, c.Args[1:], true) + " + '\\n')", true
 	case "log.Printf", "log.Fatalf", "log.Panicf":
 		return t.logCall(key, t.sprintf(c, c.Args[0], c.Args[1:])), true
 	case "log.Println", "log.Fatalln", "log.Panicln":
@@ -660,7 +676,7 @@ var stdResultFuncs = map[string]bool{
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
-	"os.UserHomeDir": true, "log.Logger.Output": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.UserHomeDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
 	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }

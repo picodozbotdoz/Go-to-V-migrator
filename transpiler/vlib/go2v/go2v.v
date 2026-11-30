@@ -2960,21 +2960,22 @@ pub mut:
 	vp  &os.Process = unsafe { nil }
 }
 
-pub fn (mut p OsProcess) kill() ! {
+pub fn (p &OsProcess) kill() ! {
 	if isnil(p.vp) {
 		C.kill(p.pid, 9)
 		return
 	}
-	p.vp.signal_kill()
+	mut vp := p.vp
+	vp.signal_kill()
 }
 
-pub fn (mut p OsProcess) signal(sig OsSignal) ! {
+pub fn (p &OsProcess) signal(sig OsSignal) ! {
 	if C.kill(p.pid, sig.go2v_signal_num()) != 0 {
 		return error('os: process already finished')
 	}
 }
 
-pub fn (mut p OsProcess) release() ! {}
+pub fn (p &OsProcess) release() ! {}
 
 pub fn (mut p OsProcess) wait() !&OsProcessState {
 	if isnil(p.vp) {
@@ -3124,6 +3125,10 @@ fn os_expand_shell_name(s string) (string, int) {
 // err_not_exist is os.ErrNotExist / fs.ErrNotExist.
 pub const err_not_exist = error('file does not exist')
 
+pub const err_closed = error('file already closed')
+
+pub const err_exist = error('file already exists')
+
 struct SeqAcc[T] {
 mut:
 	items []T
@@ -3138,6 +3143,42 @@ pub fn seq_collect[T](f fn (fn (T) bool)) []T {
 		return true
 	})
 	return acc.items
+}
+
+pub struct SeqPair[K, V] {
+pub:
+	k K
+	v V
+}
+
+struct Seq2Acc[K, V] {
+mut:
+	items []SeqPair[K, V]
+}
+
+// seq2_collect runs an iter.Seq2-shaped push iterator eagerly.
+pub fn seq2_collect[K, V](f fn (fn (K, V) bool)) []SeqPair[K, V] {
+	mut acc := &Seq2Acc[K, V]{}
+	f(fn [mut acc] [K, V](k K, v V) bool {
+		acc.items << SeqPair[K, V]{k, v}
+		return true
+	})
+	return acc.items
+}
+
+struct Seq0Acc {
+mut:
+	n int
+}
+
+// seq0_collect runs a func(yield func() bool) iterator eagerly.
+pub fn seq0_collect(f fn (fn () bool)) []int {
+	mut acc := &Seq0Acc{}
+	f(fn [mut acc] () bool {
+		acc.n++
+		return true
+	})
+	return []int{len: acc.n}
 }
 
 // ErrV boxes an error slot of a multi-value result (V rejects IError
@@ -3185,4 +3226,22 @@ pub fn json_type_param_unsupported() ! {
 // runtime_stack mirrors runtime.Stack: no traceback is available.
 pub fn runtime_stack(buf []u8, all bool) int {
 	return 0
+}
+
+// http_dump_unsupported stands in for net/http/httputil's Dump* helpers.
+pub fn http_dump_unsupported() ![]u8 {
+	return error('httputil: request/response dumps are not supported by go2v')
+}
+
+// unbox_from is unbox2 with the interface type inferred (V misparses some
+// type arguments in second position).
+pub fn unbox_from[T](x Any) T {
+	return unsafe { *(&T(ikey(x))) }
+}
+
+// append_str appends s's bytes to b (fmt.Append*).
+pub fn append_str(b []u8, s string) []u8 {
+	mut r := unsafe { b }
+	r << s.bytes()
+	return r
 }

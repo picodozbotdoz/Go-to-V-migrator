@@ -61,6 +61,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		// legacy representation is kept
 		return ""
 	}
+	if nt.Obj().Pkg() != nil && skipFuncs[nt.Obj().Pkg().Path()+"."+nt.Obj().Name()] {
+		return "" // left out of translation
+	}
 	if t.vType(el) == "strings.Builder" {
 		// *bytes.Buffer / *strings.Builder: V cannot hold its array alias
 		// in interfaces that get compared (alias == on arrays)
@@ -144,8 +147,8 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if mpk := m.Pkg(); mpk != nil && !m.Exported() && mpk != opk && !t.translatedPkg(mpk) {
 			continue // unexported methods of shim/mapped interfaces (reflect.Type.uncommon)
 		}
-		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
-			continue // unexported foreign methods cannot be named (promoted interface methods get pub forwarders)
+		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) && !t.translatedPkg(mpk) {
+			continue // unexported foreign methods cannot be named (translated ones are pub in V)
 		}
 		if owner.skippedStdMethod(m) {
 			continue // excluded by skipFuncs: absent from the V type too
@@ -639,8 +642,8 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		if !ok {
 			continue
 		}
-		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
-			continue // foreign unexported methods cannot be named (interface methods can)
+		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) && !t.translatedPkg(m.Pkg()) {
+			continue // foreign unexported methods cannot be named (translated ones are pub in V)
 		}
 		if m.Pkg() != nil && !m.Exported() && !t.translatedPkg(m.Pkg()) {
 			continue // unexported methods of shim/mapped interfaces (reflect.Type.uncommon)

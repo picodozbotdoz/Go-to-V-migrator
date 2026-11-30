@@ -138,7 +138,7 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
 				continue
 			}
-			if _, pm := t.isPMap(tn.Type()); pm {
+			if _, pm := t.isPMap(tn.Type()); pm && !it.Empty() {
 				continue // boxed as <Name>IBox in interfaces
 			}
 			if skipFuncs[pk.Path+"."+tn.Name()] {

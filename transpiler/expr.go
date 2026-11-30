@@ -118,7 +118,7 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			if _, isFn := named.Underlying().(*types.Signature); isFn {
 				return t.vType(target) + "(" + t.vType(named) + "IBox{v: " + s + "})"
 			}
-			if _, pm := t.isPMap(named); pm && named.TypeParams().Len() == 0 {
+			if _, pm := t.isPMap(named); pm && named.TypeParams().Len() == 0 && !target.Underlying().(*types.Interface).Empty() {
 				bx := t.objName(named.Obj()) + "IBox"
 				if pk := named.Obj().Pkg(); pk != t.pkg {
 					bx = t.modRef(pk) + "." + bx

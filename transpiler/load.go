@@ -138,6 +138,9 @@ var skipFuncs = map[string]bool{
 	"archive/zip.openDir.ReadDir":      true,
 	"archive/zip.fileInfoDirEntry":     true,
 	"archive/zip.fileListEntry.stat":   true,
+	"archive/zip.Writer.AddFS":         true,
+	"archive/zip.fileListEntry.String": true,
+	"archive/zip.headerFileInfo.String": true,
 }
 
 // Package is one Go package of a program.

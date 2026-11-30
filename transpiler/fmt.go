@@ -70,6 +70,21 @@ func (f fmtFlags) spec() string {
 	}
 }
 
+// intSpec is spec() for integer verbs: V rejects a precision there, and
+// Go's %.Nd means at least N digits, i.e. zero-padding to N.
+func (f fmtFlags) intSpec() string {
+	if f.prec == "" {
+		return f.spec()
+	}
+	n := strings.TrimPrefix(f.prec, ".")
+	g := f
+	g.prec = ""
+	if f.width == "" && n != "" && n != "0" {
+		return "0" + n
+	}
+	return g.spec()
+}
+
 // fmtValue renders a V string expression equal to Go's fmt output of e.
 func (t *pkgT) fmtValue(e ast.Expr, verb rune, plus bool) string {
 	tt := t.typeOf(e)
@@ -420,7 +435,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				t.ensureQuoteHelper()
 				return t.fmtFinish("go2v_quote_rune(rune("+x+"))", false, f)
 			case 'x', 'X', 'o', 'b':
-				r := "'${" + vx + ":" + f.spec() + string(verb) + "}'"
+				r := "'${" + vx + ":" + f.intSpec() + string(verb) + "}'"
 				if f.hash && verb != 'b' {
 					t.addHelper("hashp", "fn go2v_hashp(s string, p string) string {\n\tif s.starts_with('-') {\n\t\treturn '-' + p + s[1..]\n\t}\n\treturn p + s\n}\n")
 					pfx := "0x"
@@ -438,7 +453,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				if f.plain() {
 					return vx + ".str()"
 				}
-				return "'${" + vx + ":" + f.spec() + "d}'"
+				return "'${" + vx + ":" + f.intSpec() + "d}'"
 			}
 			// 'v' (the + flag never signs %v, even for integers)
 			// precision on integers means minimum digits, zero-padded
@@ -1318,7 +1333,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if f.plain() {
 				return vx + ".str()"
 			}
-			return "'${" + vx + ":" + f.spec() + "d}'"
+			return "'${" + vx + ":" + f.intSpec() + "d}'"
 		}
 		return t.fmtOf(x, tt, 'd', false, f)
 	case 'f', 'F':
@@ -1410,7 +1425,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
 			}
-			r := "'${" + vx + ":" + f.spec() + string(p.verb) + "}'"
+			r := "'${" + vx + ":" + f.intSpec() + string(p.verb) + "}'"
 			if f.hash {
 				pfx := "0x"
 				if p.verb == 'X' {
@@ -1437,7 +1452,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 				}
 				return r
 			}
-			r := "'${" + vx + ":" + f.spec() + "o}'"
+			r := "'${" + vx + ":" + f.intSpec() + "o}'"
 			if f.hash {
 				r = t.hashPrefix(r, "0")
 			}
@@ -1453,7 +1468,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if f.plain() {
 				return "'${" + x + ":b}'"
 			}
-			return "'${" + vx + ":" + f.spec() + "b}'"
+			return "'${" + vx + ":" + f.intSpec() + "b}'"
 		}
 		return t.fmtOf(x, tt, 'b', false, f)
 	case 'U':

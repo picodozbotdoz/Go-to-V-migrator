@@ -507,6 +507,8 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 		if p, ok := tt.Underlying().(*types.Pointer); ok && !t.reflectPtrBoxable(p) {
 			// pointers to interfaces and non-struct legacy pointees cannot
 			// be boxed into V interfaces from a voidptr
+		} else if p, ok := tt.Underlying().(*types.Pointer); ok && isGenericInst(p.Elem()) {
+			// V cannot cast a voidptr to &Generic[Args]: not boxable
 		} else if isPtr {
 			// V generics mis-handle T = &X in *(&T(p)); go through voidptr
 			f("to_any: fn (p voidptr) go2v.Any { v := unsafe { %s(go_reflect.load_ptr(p)) }\n\t\t\treturn %s }", vt, t.anyFrom("v", tt))
@@ -639,4 +641,9 @@ func (t *pkgT) errPtrEmitted(vt string) bool {
 		}
 	}
 	return false
+}
+
+func isGenericInst(tt types.Type) bool {
+	n, ok := types.Unalias(tt).(*types.Named)
+	return ok && n.TypeArgs().Len() > 0
 }

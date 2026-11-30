@@ -959,7 +959,11 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 		define = false
 	}
 	if len(vals) == 1 {
-		if _, isStar := ast.Unparen(vals[0]).(*ast.StarExpr); isStar {
+		pmIdx := false
+		if ix, ok := ast.Unparen(vals[0]).(*ast.IndexExpr); ok {
+			_, pmIdx = t.isPMap(t.typeOf(ix.X))
+		}
+		if _, isStar := ast.Unparen(vals[0]).(*ast.StarExpr); isStar || pmIdx {
 			// *p = f() or {...}: V needs the deref store in unsafe
 			tmp := t.tmp("sv")
 			t.p("%s := %s", tmp, rhs)
@@ -1516,6 +1520,28 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	case *types.Chan:
 		t.p("%sfor {", lbl)
 		prologue = append([]string{k + " := <-" + x + " or { break }"}, prologue...)
+	case *types.Signature:
+		// range over a push iterator: collected eagerly (the yield body
+		// cannot carry break/continue/return out of a V closure)
+		t.imports["go2v"] = true
+		ys, _ := u.Params().At(0).Type().Underlying().(*types.Signature)
+		switch {
+		case ys == nil || ys.Params().Len() == 0:
+			t.p("%sfor _ in go2v.seq0_collect(%s) {", lbl, x)
+		case ys.Params().Len() == 1:
+			t.p("%sfor %s in go2v.seq_collect[%s](%s) {", lbl, k, t.vType(ys.Params().At(0).Type()), x)
+		default:
+			pr := t.tmp("kv")
+			t.p("%sfor %s in go2v.seq2_collect[%s, %s](%s) {", lbl, pr, t.vType(ys.Params().At(0).Type()), t.vType(ys.Params().At(1).Type()), x)
+			var bind []string
+			if k != "_" {
+				bind = append(bind, k+" := "+pr+".k")
+			}
+			if v != "_" {
+				bind = append(bind, v+" := "+pr+".v")
+			}
+			prologue = append(bind, prologue...)
+		}
 	default:
 		t.warn(s, "unsupported range over %s", xt)
 		t.p("%sfor %s, %s in %s {", lbl, k, v, x)

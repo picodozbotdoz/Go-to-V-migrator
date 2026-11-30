@@ -1560,7 +1560,9 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	copies = append(copies, pcopies...)
 	ret := t.resultString(sig)
 	pub := ""
-	if ast.IsExported(d.Name.Name) && t.pkg.Name() != "main" {
+	if (ast.IsExported(d.Name.Name) || sig.Recv() != nil) && t.pkg.Name() != "main" {
+		// methods are always pub: wrappers in other modules forward
+		// promoted unexported ones (Go interfaces with unexported methods)
 		pub = "pub "
 	}
 	if linknamePub[t.pkg.Path()+"."+d.Name.Name] {

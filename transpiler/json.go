@@ -574,11 +574,29 @@ func (t *pkgT) jEnc(w *jw, x string, tt types.Type) {
 		w.p("%s.go2v_jenc(mut b, mut st)!", x)
 		return
 	}
+	if t.jsonOpaque(tt) {
+		w.p("return error(%s)", vQuote("json: unsupported type: "+tt.String()))
+		return
+	}
 	if fn, ok := t.jsonHelper("jenc", tt); ok {
 		w.p("%s(%s, mut b, mut st)!", fn, x)
 		return
 	}
 	t.jEncUnder(w, x, tt)
+}
+
+// jsonOpaque reports a struct type of a hand-written (shim or mapped)
+// package whose Go fields go2v cannot see (http.Request): Go's encoder
+// rejects most of them anyway (func and chan fields).
+func (t *pkgT) jsonOpaque(tt types.Type) bool {
+	n, ok := tt.(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || t.isTranslated(n.Obj().Pkg().Path()) {
+		return false
+	}
+	if _, isSt := n.Underlying().(*types.Struct); !isSt {
+		return false
+	}
+	return !isNamedFrom(tt, "time", "Time") && n.Obj().Pkg().Path() != jsonPkg
 }
 
 // jsonHelper memoizes the encoder (kind "jenc") or decoder ("jdec") of a
@@ -829,6 +847,9 @@ func (t *pkgT) jEmptyCond(x string, tt types.Type) string {
 			return x + " == 0"
 		}
 	case *types.Slice, *types.Map:
+		if _, pm := t.isPMap(tt); pm {
+			return x + ".len() == 0"
+		}
 		return x + ".len == 0"
 	case *types.Array:
 		if u.Len() == 0 {
@@ -957,6 +978,10 @@ func (t *pkgT) jDec(w *jw, lv string, tt types.Type, j string) {
 	if n, ok := t.jsonOwnMethods(tt); ok {
 		t.ensureJSONMethods(n)
 		w.p("%s.go2v_jdec(%s, mut st)", lv, j)
+		return
+	}
+	if t.jsonOpaque(tt) {
+		w.p("st.type_err(%s, %s)", j, vQuote(tt.String()))
 		return
 	}
 	if fn, ok := t.jsonHelper("jdec", tt); ok {

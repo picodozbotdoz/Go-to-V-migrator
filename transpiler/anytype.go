@@ -42,7 +42,10 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 				continue
 			}
 			named, ok := tn.Type().(*types.Named)
-			if !ok || named.TypeParams().Len() > 0 {
+			if !ok || named.TypeParams().Len() > 0 || skipFuncs[pk.Path+"."+tn.Name()] {
+				continue
+			}
+			if _, pm := t.isPMap(named); pm && !iface.Empty() {
 				continue
 			}
 			if _, isFn := named.Underlying().(*types.Signature); isFn {
@@ -186,11 +189,13 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		return "rune(go2v.unbox2[" + sv + ", i32](" + subj + "))"
 	}
 	cv := t.vType(ct)
-	if i := strings.Index(cv, "]["); i >= 0 && i+2 < len(cv) && cv[i+2] >= '0' && cv[i+2] <= '9' {
-		// V misparses a second generic argument like [][2]T: name it
-		al := "Go2vArrT" + mangleUpper(strings.ReplaceAll(cv, "[]", "S"))
-		t.addHelper("arrt_"+al, "pub type "+al+" = "+cv+"\n")
-		cv = al
+	i := strings.Index(cv, "][")
+	bad := (i >= 0 && i+2 < len(cv) && cv[i+2] >= '0' && cv[i+2] <= '9') || (strings.HasPrefix(cv, "map[") && strings.Count(cv, "[") > 1)
+	if bad && sv == "go2v.Any" {
+		// V misparses a second generic argument like [][2]T or
+		// map[K]G[A]: a one-argument wrapper parses
+		t.imports["go2v"] = true
+		return "go2v.unbox_from[" + cv + "](" + subj + ")"
 	}
 	return "go2v.unbox2[" + sv + ", " + cv + "](" + subj + ")"
 }
@@ -296,7 +301,7 @@ func (t *pkgT) implementersIn(pk *Package, it *types.Interface) []types.Type {
 			continue
 		}
 		named, ok := tn.Type().(*types.Named)
-		if !ok || named.TypeParams().Len() > 0 {
+		if !ok || named.TypeParams().Len() > 0 || skipFuncs[pk.Path+"."+tn.Name()] {
 			continue
 		}
 		if _, isFn := named.Underlying().(*types.Signature); isFn {
