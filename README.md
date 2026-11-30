@@ -156,6 +156,19 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
   most 1ms latency). Other selects use V's native `select` with hoisted operands.
   `break` inside a select or switch leaves it like Go, and `continue` still reaches
   the enclosing loop. `struct{}` is the shared `go2v.Empty` type.
+- `encoding/json` compiles per static type (`transpiler/json.go`): named types get
+  `go2v_jenc`/`go2v_jdec` methods in their own module, call sites get small helpers,
+  and the `vlib/go_encoding_json` shim supplies the parser (Go's syntax-error texts),
+  Go's string/float encodings, Indent, Encoder/Decoder and error types. Struct tags
+  (`omitempty`, `omitzero`, `string`, `-`), embedded structs, RawMessage, Number,
+  Marshaler/Unmarshaler, TextMarshaler and time.Time are covered; `any` values encode
+  basics, `[]any`, `map[string]any` and any type with generated methods (all tagged
+  structs get them). Decoding into a type parameter or a non-empty interface is not
+  supported.
+- Generics: type-set constraints (`~int | ~float64`) are dropped (V generics are
+  unconstrained), explicit instantiations keep their type arguments, closures inside
+  generic functions list the type parameters they use, and type-parameter values format
+  by their dynamic type.
 - `time` and `context` are shims (`vlib/go_time`, `vlib/go_context`): Duration
   formatting/parsing, Time with Go's calendar, layouts (`Format`/`Parse`), timers,
   tickers, `After`/`AfterFunc`, and the full context tree (cancel, timeout, deadline,

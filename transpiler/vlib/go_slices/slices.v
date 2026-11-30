@@ -158,3 +158,92 @@ pub fn is_sorted_func[E](s []E, cmp fn (E, E) int) bool {
 	}
 	return true
 }
+
+pub fn max[E](s []E) E {
+	if s.len == 0 {
+		panic('slices.Max: empty list')
+	}
+	mut m := s[0]
+	for x in s[1..] {
+		if x > m {
+			m = x
+		}
+	}
+	return m
+}
+
+pub fn min[E](s []E) E {
+	if s.len == 0 {
+		panic('slices.Min: empty list')
+	}
+	mut m := s[0]
+	for x in s[1..] {
+		if x < m {
+			m = x
+		}
+	}
+	return m
+}
+
+pub fn max_func[E](s []E, cmp fn (E, E) int) E {
+	if s.len == 0 {
+		panic('slices.MaxFunc: empty list')
+	}
+	mut m := s[0]
+	for x in s[1..] {
+		if cmp(x, m) > 0 {
+			m = x
+		}
+	}
+	return m
+}
+
+pub fn min_func[E](s []E, cmp fn (E, E) int) E {
+	if s.len == 0 {
+		panic('slices.MinFunc: empty list')
+	}
+	mut m := s[0]
+	for x in s[1..] {
+		if cmp(x, m) < 0 {
+			m = x
+		}
+	}
+	return m
+}
+
+pub fn compact[E](s []E) []E {
+	mut out := []E{cap: s.len}
+	for i, x in s {
+		if i == 0 || x != s[i - 1] {
+			out << x
+		}
+	}
+	return out
+}
+
+pub fn concat[E](ss ...[]E) []E {
+	mut out := []E{}
+	for s in ss {
+		out << s
+	}
+	return out
+}
+
+pub fn delete_func[E](s []E, del fn (E) bool) []E {
+	mut out := []E{cap: s.len}
+	for x in s {
+		if !del(x) {
+			out << x
+		}
+	}
+	return out
+}
+
+pub fn is_sorted[E](s []E) bool {
+	for i in 1 .. s.len {
+		if s[i] < s[i - 1] {
+			return false
+		}
+	}
+	return true
+}

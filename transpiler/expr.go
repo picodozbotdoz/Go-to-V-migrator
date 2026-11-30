@@ -6,6 +6,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"sort"
 	"strings"
 )
 
@@ -197,7 +198,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if tv := t.info.Types[x.X]; tv.Type != nil {
 			if _, isSig := tv.Type.(*types.Signature); isSig {
 				// generic instantiation f[T]
-				return t.expr(x.X)
+				return t.explicitInst(x.X)
 			}
 		}
 		if tv := t.info.Types[x]; tv.Value != nil {
@@ -240,7 +241,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return base + "[" + idx + "]"
 	case *ast.IndexListExpr:
-		return t.expr(x.X)
+		return t.explicitInst(x.X)
 	case *ast.SliceExpr:
 		lo, hi := "", ""
 		if x.Low != nil {
@@ -403,6 +404,27 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				t.needImportsFor(v)
 				return v
 			}
+			if fn, ok := obj.(*types.Func); ok && t.isMapped(pn.Imported().Path()) && !stdResultFuncs[key] {
+				if tmpl, ok := stdFuncs[key]; ok {
+					// a mapped function used as a value (strings.FieldsFunc(s,
+					// unicode.IsDigit)): wrap its template in a closure
+					sig := fn.Type().(*types.Signature)
+					var ps, args []string
+					for i := 0; i < sig.Params().Len(); i++ {
+						a := fmt.Sprintf("a%d", i)
+						args = append(args, a)
+						ps = append(ps, a+" "+t.vType(sig.Params().At(i).Type()))
+					}
+					body := t.applyTemplate(tmpl, args)
+					t.needImportsFor(body)
+					ret := ""
+					if sig.Results().Len() == 1 {
+						ret = " " + t.vType(sig.Results().At(0).Type())
+						body = "return " + body
+					}
+					return "fn (" + strings.Join(ps, ", ") + ")" + ret + " { " + body + " }"
+				}
+			}
 			if t.isMapped(pn.Imported().Path()) {
 				t.warn(x, "unmapped stdlib symbol %s", key)
 			}
@@ -523,7 +545,7 @@ func (t *pkgT) resliceFn(st *types.Slice) string {
 	}
 	fn := "go2v_reslice_" + mangle(elem)
 	if _, done := t.helpers[fn]; !done {
-		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s(mut a []%s%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), elem, tps, elem, elem))
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s%s(mut a []%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), tps, elem, elem, elem))
 	}
 	return fn
 }
@@ -1145,15 +1167,27 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) > 2 {
 				s += ", cap: " + t.expr(c.Args[2])
 			}
-			if _, isPM := t.isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isErrorType(u.Elem())) {
+			_, isTP := u.Elem().(*types.TypeParam)
+			if _, isPM := t.isPMap(u.Elem()); isPM || (types.IsInterface(u.Elem()) && !isTP && !isErrorType(u.Elem())) {
 				if z := t.nilFor(u.Elem()); z != "unsafe { nil }" {
 					s += ", init: " + z // V zero-fills interfaces with garbage
 				}
 			}
-			if base != vt {
-				return vt + "(" + s + "})"
+			s += "}"
+			constLen := t.info.Types[c.Args[1]].Value != nil
+			if len(c.Args) > 2 && t.info.Types[c.Args[2]].Value != nil {
+				constLen = !isConstZero(t.info.Types[c.Args[2]]) || constLen
 			}
-			return s + "}"
+			if !constLen {
+				// make([]T, n) with n == 0 at run time is still non-nil in Go;
+				// V leaves the backing array nil, which `== nil` would see
+				t.imports["go2v"] = true
+				s = "go2v.non_nil(" + s + ")"
+			}
+			if base != vt {
+				return vt + "(" + s + ")"
+			}
+			return s
 		case *types.Map:
 			if pm, ok := t.isPMap(ty); ok {
 				return t.pmapNew(pm)
@@ -1456,6 +1490,15 @@ func (t *pkgT) fieldValue(e ast.Expr, ft types.Type) string {
 	if _, pm := t.isPMap(ft); pm {
 		isPtr = true
 	}
+	if _, isSl := ft.Underlying().(*types.Slice); isSl {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+			if pv, isVar := t.info.Uses[id].(*types.Var); isVar && pv.Parent() == t.pkg.Scope() && !strings.Contains(v, "unsafe") {
+				// read-only package slices are V consts, which V refuses to
+				// store in a mut field unless shared explicitly
+				return "unsafe { " + v + " }"
+			}
+		}
+	}
 	if isPtr {
 		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
 			if _, isVar := t.info.Uses[id].(*types.Var); isVar && !strings.Contains(v, "unsafe") {
@@ -1566,7 +1609,38 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	}
 	body := t.out.String()
 	t.fn, t.out, t.ind = saved, savedOut, savedInd
-	return "fn " + capList(caps) + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
+	gen := ""
+	if len(caps) > 0 {
+		// V treats closures inside generic functions as non-generic unless
+		// they list the type parameters they use: fn [caps] [T, U] (...)
+		if tps := funcLitTypeParams(t.info, fl); len(tps) > 0 {
+			gen = "[" + strings.Join(tps, ", ") + "] "
+		}
+	}
+	return "fn " + capList(caps) + gen + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
+}
+
+// funcLitTypeParams lists the type parameters that types inside fl mention.
+func funcLitTypeParams(info *types.Info, fl *ast.FuncLit) []string {
+	seen := map[string]bool{}
+	var out []string
+	ast.Inspect(fl, func(n ast.Node) bool {
+		e, ok := n.(ast.Expr)
+		if !ok {
+			return true
+		}
+		if tv, ok := info.Types[e]; ok && tv.Type != nil {
+			for _, nm := range typeParamNames(tv.Type) {
+				if !seen[nm] {
+					seen[nm] = true
+					out = append(out, nm)
+				}
+			}
+		}
+		return true
+	})
+	sort.Strings(out)
+	return out
 }
 
 // isIdentLike reports whether s is a plain (possibly dotted) identifier.
@@ -1756,4 +1830,30 @@ func (t *pkgT) mayPassLen(x *ast.SliceExpr) bool {
 
 func isConstZero(tv types.TypeAndValue) bool {
 	return tv.Value != nil && tv.Value.ExactString() == "0"
+}
+
+// explicitInst renders an explicitly instantiated generic function f[A, B]
+// with its type arguments: V cannot always infer them (NewCache[K, V](n)
+// mentions no type parameter in its arguments).
+func (t *pkgT) explicitInst(fun ast.Expr) string {
+	base := t.expr(fun)
+	var id *ast.Ident
+	switch f := ast.Unparen(fun).(type) {
+	case *ast.Ident:
+		id = f
+	case *ast.SelectorExpr:
+		id = f.Sel
+	}
+	if id == nil {
+		return base
+	}
+	inst, ok := t.info.Instances[id]
+	if !ok || inst.TypeArgs.Len() == 0 {
+		return base
+	}
+	var args []string
+	for i := 0; i < inst.TypeArgs.Len(); i++ {
+		args = append(args, t.vType(inst.TypeArgs.At(i)))
+	}
+	return base + "[" + strings.Join(args, ", ") + "]"
 }

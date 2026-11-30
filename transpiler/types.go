@@ -305,7 +305,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		// type params). Covers map reads with comma-ok inside generics.
 		return t.vType(tp) + "{}"
 	}
-	if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil {
+	if named, ok := types.Unalias(tt).(*types.Named); ok && named.Obj().Pkg() != nil {
 		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {
 			t.needImportsFor(z)
 			return z

@@ -20,11 +20,9 @@ package transpiler
 // when no call site names them, so they still encode from inside `any`.
 
 import (
-	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/types"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -266,7 +264,7 @@ func (t *pkgT) emitTaggedJSONTypes() {
 			continue
 		}
 		for i := 0; i < st.NumFields(); i++ {
-			if _, has := reflect.StructTag(st.Tag(i)).Lookup("json"); has {
+			if _, has := structTagLookup(st.Tag(i), "json"); has {
 				t.ensureJSONMethods(n)
 				break
 			}
@@ -283,10 +281,10 @@ func (p *Program) usesJSON() bool {
 // ---- struct fields (Go's typeFields) ----
 
 type jseg struct {
-	name string     // V field name (or embedded type name)
-	ptr  bool       // embedded pointer: may be nil
-	elem types.Type // pointee type of an embedded pointer
-	goName string   // Go field name, for error paths
+	name   string     // V field name (or embedded type name)
+	ptr    bool       // embedded pointer: may be nil
+	elem   types.Type // pointee type of an embedded pointer
+	goName string     // Go field name, for error paths
 }
 
 type jfield struct {
@@ -319,7 +317,7 @@ func (t *pkgT) jsonFields(st *types.Struct) []jfield {
 			visited[it.st] = true
 			for i := 0; i < it.st.NumFields(); i++ {
 				f := it.st.Field(i)
-				tag := reflect.StructTag(it.st.Tag(i)).Get("json")
+				tag := structTagGet(it.st.Tag(i), "json")
 				if tag == "-" {
 					continue
 				}
@@ -450,9 +448,72 @@ func (t *pkgT) jsonSpecial(tt types.Type) bool {
 	return false
 }
 
+// jsonQuoteKey is s as Go's encoder writes a field name (HTML-escaped).
 func jsonQuoteKey(s string) string {
-	b, _ := json.Marshal(s)
-	return vStrLit(string(b))
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '"' || r == '\\':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == '<' || r == '>' || r == '&' || r == 0x2028 || r == 0x2029:
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return vStrLit(b.String())
+}
+
+// structTagGet / structTagLookup mirror reflect.StructTag (go2v avoids
+// reflect so it can translate itself).
+func structTagGet(tag, key string) string {
+	v, _ := structTagLookup(tag, key)
+	return v
+}
+
+func structTagLookup(tag, key string) (string, bool) {
+	for tag != "" {
+		i := 0
+		for i < len(tag) && tag[i] == ' ' {
+			i++
+		}
+		tag = tag[i:]
+		if tag == "" {
+			break
+		}
+		i = 0
+		for i < len(tag) && tag[i] > ' ' && tag[i] != ':' && tag[i] != '"' && tag[i] != 0x7f {
+			i++
+		}
+		if i == 0 || i+1 >= len(tag) || tag[i] != ':' || tag[i+1] != '"' {
+			break
+		}
+		name := tag[:i]
+		tag = tag[i+1:]
+		i = 1
+		for i < len(tag) && tag[i] != '"' {
+			if tag[i] == '\\' {
+				i++
+			}
+			i++
+		}
+		if i >= len(tag) {
+			break
+		}
+		qvalue := tag[:i+1]
+		tag = tag[i+1:]
+		if key == name {
+			value, err := strconv.Unquote(qvalue)
+			if err != nil {
+				break
+			}
+			return value, true
+		}
+	}
+	return "", false
 }
 
 // vStrLit renders s as a V single-quoted string literal.
@@ -1082,8 +1143,6 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 	w.p("\tst.type_err(%s, %s)", j, tn)
 	w.p("}")
 }
-
-var _ = strconv.Quote
 
 // jsonByRef reports decode targets V cannot take as mut parameters.
 func jsonByRef(tt types.Type) bool {

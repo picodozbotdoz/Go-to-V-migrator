@@ -49,7 +49,7 @@ var stdFuncs = map[string]string{
 	"strings.EqualFold":                    "($0.to_lower() == $1.to_lower())",
 	"strings.Title":                        "$0.title()",
 	"strconv.Itoa":                         "$0.str()",
-	"strconv.Atoi":                         "strconv.atoi($0)",
+	"strconv.Atoi":                         "go2v.atoi($0)",
 	"strconv.ParseInt":                     "go2v.parse_int($0, $1, $2)",
 	"strconv.ParseFloat":                   "strconv.atof64($0)",
 	"strconv.ParseUint":                    "go2v.parse_uint($0, $1, $2)",
@@ -105,6 +105,27 @@ var stdFuncs = map[string]string{
 	"os.Stat":                              "os.stat($0)",
 	"os.TempDir":                           "os.temp_dir()",
 	"os.ReadDir":                           "go2v_read_dir_os($0)",
+	"os.LookupEnv":                         "go2v.lookup_env($0)",
+	"os.Setenv":                            "go2v.setenv($0, $1)",
+	"os.Unsetenv":                          "go2v.unsetenv($0)",
+	"os.MkdirTemp":                         "go2v.mkdir_temp($0, $1)",
+	"os.RemoveAll":                         "os.rmdir_all($0)",
+	"os.IsNotExist":                        "go2v.is_not_exist($0)",
+	"os.IsExist":                           "go2v.is_exist($0)",
+	"strconv.ParseBool":                    "go2v.parse_bool($0)",
+	"strings.Map":                          "go2v.str_map($0, $1)",
+	"strings.TrimFunc":                     "go2v.str_trim_func($0, $1)",
+	"strings.TrimLeftFunc":                 "go2v.str_trim_left_func($0, $1)",
+	"strings.TrimRightFunc":                "go2v.str_trim_right_func($0, $1)",
+	"strings.FieldsFunc":                   "go2v.str_fields_func($0, $1)",
+	"strings.IndexFunc":                    "go2v.str_index_func($0, $1)",
+	"strings.LastIndexFunc":                "go2v.str_last_index_func($0, $1)",
+	"strings.ContainsFunc":                 "(go2v.str_index_func($0, $1) >= 0)",
+	"strings.IndexAny":                     "go2v.str_index_any($0, $1)",
+	"strings.SplitAfter":                   "go2v.str_split_after($0, $1)",
+	"strings.ToTitle":                      "$0.to_upper()",
+	"strings.Replace":                      "go2v.str_replace_n($0, $1, $2, $3)",
+	"strings.LastIndexByte":                "go2v.last_index_any($0, u8($1).ascii_str())",
 	"path.Base":                            "go2v_path_base($0)",
 	"strings.NewReplacer":                  "go2v.new_replacer($*)",
 	"errors.New":                           "error($0)",
@@ -265,7 +286,11 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	case "sort.Slice", "sort.SliceStable":
 		st := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
 		elem := t.vType(st.Elem())
-		t.addHelper("sortslice_"+elem, fmt.Sprintf(`fn go2v_sort_slice_%s(mut s []%s, less fn (int, int) bool) {
+		tps := ""
+		if hasTypeParam(st.Elem()) {
+			tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
+		}
+		t.addHelper("sortslice_"+elem, fmt.Sprintf(`fn go2v_sort_slice_%s%s(mut s []%s, less fn (int, int) bool) {
 	// insertion sort driven by index comparisons (stable)
 	for i in 1 .. s.len {
 		mut j := i
@@ -275,7 +300,7 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		}
 	}
 }
-`, mangle(elem), elem))
+`, mangle(elem), tps, elem))
 		return "go2v_sort_slice_" + mangle(elem) + "(mut " + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 	case "strings.Cut":
 		t.addHelper("cut", "fn go2v_cut(s string, sep string) (string, string, bool) {\n\tif i := s.index(sep) {\n\t\treturn s[..i], s[i + sep.len..], true\n\t}\n\treturn s, '', false\n}\n")
@@ -435,6 +460,7 @@ var stdMethods = map[string]string{
 	// os.Stat maps to V's single-result os.stat; FileInfo.IsDir reads the
 	// V Stat file type (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo).
 	"io/fs.FileInfo.IsDir":     "($r.get_filetype() == .directory)",
+	"io/fs.FileInfo.Size":      "i64($r.size)",
 	"strings.Replacer.Replace": "$r.replace($0)",
 	"embed.FS.ReadFile":        "$r.read_file($0)",
 }
@@ -488,7 +514,7 @@ var stdResultFuncs = map[string]bool{
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
-	"os.Stat": true,
+	"os.Stat": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }
 
 // stdZero gives zero values for stdlib types.

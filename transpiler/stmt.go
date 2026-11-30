@@ -240,6 +240,10 @@ func (t *pkgT) stmt(s ast.Stmt) {
 			t.emitFor(inner, lbl)
 		case *ast.RangeStmt:
 			t.emitRange(inner, lbl)
+		case *ast.SwitchStmt, *ast.TypeSwitchStmt, *ast.SelectStmt:
+			// V labels only loops: `break L` out of a labeled switch leaves
+			// a one-pass loop carrying the label
+			t.emitLabeledOnce(lbl, s.Stmt)
 		default:
 			t.p("%s:", lbl)
 			t.stmt(s.Stmt)
