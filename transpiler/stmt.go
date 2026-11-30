@@ -216,6 +216,12 @@ func (t *pkgT) stmt(s ast.Stmt) {
 			}
 			t.p("break%s", lbl)
 		case token.CONTINUE:
+			if s.Label == nil && t.swCont != "" {
+				// leave the break wrapper; the code after it continues
+				t.p("%s = true", t.swCont)
+				t.p("break %s", t.swBreak)
+				return
+			}
 			t.p("continue%s", lbl)
 		case token.GOTO:
 			if t.redoVLabel != "" && lbl == " "+t.redoVLabel {
@@ -1169,9 +1175,9 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 	if label != "" {
 		lbl = label + ": "
 	}
-	savedSw := t.swBreak
-	t.swBreak = ""
-	defer func() { t.swBreak = savedSw }()
+	savedSw, savedCont := t.swBreak, t.swCont
+	t.swBreak, t.swCont = "", ""
+	defer func() { t.swBreak, t.swCont = savedSw, savedCont }()
 	if s.Init == nil && s.Post == nil {
 		if s.Cond == nil {
 			t.p("%sfor {", lbl)
@@ -1263,9 +1269,9 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	if label != "" {
 		lbl = label + ": "
 	}
-	savedSw := t.swBreak
-	t.swBreak = ""
-	defer func() { t.swBreak = savedSw }()
+	savedSw, savedCont := t.swBreak, t.swCont
+	t.swBreak, t.swCont = "", ""
+	defer func() { t.swBreak, t.swCont = savedSw, savedCont }()
 	xt := t.typeOf(s.X).Underlying()
 	if p, ok := xt.(*types.Pointer); ok {
 		xt = p.Elem().Underlying()
@@ -1398,20 +1404,10 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 	if s.Init != nil {
 		t.stmt(s.Init)
 	}
-	hasBrk := switchHasBreak(s.Body)
-	savedSw := t.swBreak
-	if hasBrk {
-		lbl := t.tmp("sw")
-		t.p("%s: for {", lbl)
-		t.ind++
-		t.swBreak = lbl
-		defer func() {
-			t.p("break")
-			t.ind--
-			t.p("}")
-		}()
+	if switchHasBreak(s.Body) {
+		closeWrap := t.openBreakWrapper(s.Body)
+		defer closeWrap()
 	}
-	defer func() { t.swBreak = savedSw }()
 	// Decide match vs if-chain.
 	useMatch := s.Tag != nil
 	hasFall := false
@@ -1840,6 +1836,16 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	nc := *call
 	nc.Args = make([]ast.Expr, len(call.Args))
 	sig, _ := t.info.Types[call.Fun].Type.(*types.Signature)
+	if inner, ok := ast.Unparen(call.Fun).(*ast.CallExpr); ok {
+		// defer f(x)(): Go evaluates f(x) now and defers only the call of
+		// the function it returns
+		tmp := t.tmp("dfn")
+		ft := t.typeOf(inner)
+		t.p("%s := %s", tmp, t.expr(inner))
+		fid := t.synthIdent(tmp, ft)
+		fid.NamePos = call.Pos() // keeps the temp outside the call's span for capture analysis
+		nc.Fun = fid
+	}
 	for i, a := range call.Args {
 		nc.Args[i] = a
 		if t.info.Types[a].Value != nil {
@@ -1987,6 +1993,10 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 // ---- select ----
 
 func (t *pkgT) emitSelect(s *ast.SelectStmt) {
+	if selectNeedsPoll(s) {
+		t.emitPollSelect(s)
+		return
+	}
 	// V 0.5.2 crashes compiling a select whose send arms appear before a
 	// receive arm. Go polls ready arms in random order, so reordering arms
 	// (receive first, then send, then default) preserves Go semantics.
@@ -2021,26 +2031,38 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 				prologue = append(prologue, pre)
 			}
 			head = t.expr(comm.Chan) + " <- " + val + " {"
-		case *ast.ExprStmt:
-			head = "_ := " + t.expr(comm.X) + " {"
-		case *ast.AssignStmt:
-			lhs := t.lhsName(comm.Lhs[0], comm.Tok == token.DEFINE)
-			head = lhs + " " + comm.Tok.String() + " " + t.expr(comm.Rhs[0]) + " {"
+		case *ast.ExprStmt, *ast.AssignStmt:
+			// V requires a predefined channel in a select key; Go
+			// evaluates the operand up front anyway
+			ch, lhs, tok := selRecv(comm)
+			cs := t.expr(ch)
+			if !isPlainIdent(cs) {
+				tmp := t.tmp("sc")
+				prologue = append(prologue, tmp+" := "+cs)
+				cs = tmp
+			}
+			if lhs == nil {
+				head = "_ := <-" + cs + " {"
+			} else {
+				head = t.lhsName(lhs[0], tok == token.DEFINE) + " " + tok.String() + " <-" + cs + " {"
+			}
 		}
 		arms = append(arms, selArm{cc, head})
 	}
 	for _, p := range prologue {
 		t.p("%s", p)
 	}
-	t.p("select {")
-	t.ind++
-	for _, a := range arms {
-		t.p("%s", a.head)
-		t.block(a.cc.Body)
+	t.withBreakWrapper(s.Body, func() {
+		t.p("select {")
+		t.ind++
+		for _, a := range arms {
+			t.p("%s", a.head)
+			t.block(a.cc.Body)
+			t.p("}")
+		}
+		t.ind--
 		t.p("}")
-	}
-	t.ind--
-	t.p("}")
+	})
 }
 
 // condOperand renders e for joining with ||, parenthesising && chains.

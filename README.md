@@ -22,7 +22,7 @@ reaches V:
 | Mode | Which packages | Output |
 |---|---|---|
 | translate | every non-standard package, plus the std allowlist in `transpiler/load.go` (`go/token`, `go/scanner`, `go/ast`, `go/parser`, `go/constant`, `go/types`, `go/version`, `go/build/constraint`, `math/big`, `math/bits`, `unicode/utf8` and their internal helpers) | a V module translated from the Go source |
-| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`, `container/heap`, `internal/godebug`, `internal/buildcfg`) | the shim, copied verbatim |
+| shim | runtime-level std packages with a hand-written module in `transpiler/vlib/` (`sync`, `sync/atomic`, `context`, `time`, `slices`, `cmp`, `bytes`, `io`, `path/filepath`, `container/heap`, `internal/godebug`, `internal/buildcfg`) | the shim, copied verbatim |
 | mapped | the remaining std packages (`fmt`, `strings`, `strconv`, `os`, ...) | calls rewritten to V builtins by the templates in `stdlib.go` |
 
 Each translated or shimmed package becomes a subdirectory module of the output:
@@ -148,11 +148,19 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 - `fmt` verbs on `any` values whose dynamic type is only known at run time are covered
   for common cases (`fmt2_*` goldens) with the alias/array/builtin-error limits above.
 - Goroutines/channels/select lower through closures to V `spawn`/`chan` and are
-  golden-tested (`chan_*` single-goroutine plus real concurrency in `chan_sync`).
-  Sends on closed channels panic like Go (`go2v_chsend`); remaining divergences:
-  select send arms need bare-identifier values (hoisted), and select receive arms
-  cannot express comma-ok at all (V parser limitation — probed matrix in
-  `transpiler/chanhelpers.go`).
+  golden-tested (`chan_*`). Sends on closed channels panic like Go (`go2v_chsend`).
+  A select with a `default` arm or a comma-ok receive (`case v, ok := <-ch`) lowers
+  to `try_pop`/`try_push` attempts in source order, which is exact Go semantics
+  (closed channels fire their receive arm with ok=false, a closed send arm panics);
+  without `default` the attempts repeat with a short back-off (`go2v.sel_wait`, at
+  most 1ms latency). Other selects use V's native `select` with hoisted operands.
+  `break` inside a select or switch leaves it like Go, and `continue` still reaches
+  the enclosing loop. `struct{}` is the shared `go2v.Empty` type.
+- `time` and `context` are shims (`vlib/go_time`, `vlib/go_context`): Duration
+  formatting/parsing, Time with Go's calendar, layouts (`Format`/`Parse`), timers,
+  tickers, `After`/`AfterFunc`, and the full context tree (cancel, timeout, deadline,
+  value, cause) with parent-to-child propagation. Time zones are UTC, Local (the
+  process offset) and fixed zones; there is no tz database.
 
 ## Roadmap
 
