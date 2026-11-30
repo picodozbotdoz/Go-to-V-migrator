@@ -193,13 +193,23 @@ pub fn write(fd int, p []u8) !int {
 	return int(n)
 }
 
-// syscall_ is syscall.Syscall: (r1, r2, errno); errno is 0 on success.
-pub fn syscall_(trap u64, a1 u64, a2 u64, a3 u64) (u64, u64, Errno) {
+// syscall is syscall.Syscall: (r1, r2, errno); errno is 0 on success.
+pub fn syscall(trap usize, a1 usize, a2 usize, a3 usize) (usize, usize, Errno) {
 	r := i64(C.syscall(i32(trap), voidptr(a1), voidptr(a2), voidptr(a3)))
 	if r < 0 {
-		return u64(r), 0, errno()
+		return usize(r), 0, errno()
 	}
-	return u64(r), 0, Errno(0)
+	return usize(r), 0, Errno(0)
+}
+
+// syscall6 is syscall.Syscall6.
+pub fn syscall6(trap usize, a1 usize, a2 usize, a3 usize, a4 usize, a5 usize, a6 usize) (usize, usize, Errno) {
+	r := i64(C.syscall(i32(trap), voidptr(a1), voidptr(a2), voidptr(a3), voidptr(a4), voidptr(a5),
+		voidptr(a6)))
+	if r < 0 {
+		return usize(r), 0, errno()
+	}
+	return usize(r), 0, Errno(0)
 }
 
 pub fn getpid() int {

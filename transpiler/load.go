@@ -47,6 +47,7 @@ var translateStd = map[string]bool{
 	"math/big":              true,
 	"go/types":              true,
 	"go/version":            true,
+	"html":                  true,
 	"internal/gover":        true,
 	"internal/types/errors": true,
 	"internal/goversion":    true,
@@ -268,6 +269,33 @@ func shimHasFn(vmod, name string) bool {
 		}
 	}
 	return false
+}
+
+var shimTypeCache = map[string]bool{}
+
+// shimHasType reports whether the shim module declares type name.
+func shimHasType(vmod, name string) bool {
+	key := vmod + "." + name
+	if v, ok := shimTypeCache[key]; ok {
+		return v
+	}
+	found := false
+	ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
+	for _, e := range ents {
+		b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+		if err != nil {
+			continue
+		}
+		for _, kw := range []string{"struct ", "interface ", "type ", "enum "} {
+			for _, suf := range []string{" ", "[", "\n"} {
+				if strings.Contains(string(b), kw+name+suf) {
+					found = true
+				}
+			}
+		}
+	}
+	shimTypeCache[key] = found
+	return found
 }
 
 func hasShim(vmod string) bool {

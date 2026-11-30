@@ -180,6 +180,27 @@ pub fn once_value[A](f fn () A) fn () A {
 	}
 }
 
+struct ValuesBox[A, B] {
+mut:
+	a A
+	b B
+}
+
+// once_values is sync.OnceValues.
+pub fn once_values[A, B](f fn () (A, B)) fn () (A, B) {
+	mut o := &Once{}
+	mut box := &ValuesBox[A, B]{}
+	return fn [mut o, mut box, f][A, B]() (A, B) {
+		o.m.lock()
+		if !o.done {
+			o.done = true
+			box.a, box.b = f()
+		}
+		o.m.unlock()
+		return box.a, box.b
+	}
+}
+
 // Map mirrors sync.Map. Value keys (string/int/i64/bool/f64) are tagged by
 // dynamic type so equal values share one entry; any other key type falls
 // back to pointer identity. Every method is mutex-guarded; Range snapshots

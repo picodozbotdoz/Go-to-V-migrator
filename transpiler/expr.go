@@ -53,6 +53,22 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	if r, ok := t.fsInfoValue(e, target); ok {
 		return r
 	}
+	if src := t.typeOf(e); src != nil && !types.Identical(src, target) {
+		_, sNamed := types.Unalias(src).(*types.Named)
+		_, dNamed := types.Unalias(target).(*types.Named)
+		if st, isSt := target.Underlying().(*types.Struct); isSt && sNamed != dNamed && types.Identical(src.Underlying(), target.Underlying()) && st.NumFields() > 0 {
+			// Go assigns a named struct to an identical unnamed one (and
+			// back); V types differ: copy field by field
+			tmp := t.tmp("sv")
+			t.pre = append(t.pre, tmp+" := "+t.expr(e))
+			var fs []string
+			for i := 0; i < st.NumFields(); i++ {
+				fn := t.objName(st.Field(i))
+				fs = append(fs, fn+": "+tmp+"."+t.objName(src.Underlying().(*types.Struct).Field(i)))
+			}
+			return t.vType(target) + "{" + strings.Join(fs, ", ") + "}"
+		}
+	}
 	if tb, ok := types.Unalias(target).(*types.Basic); ok && tb.Kind() == types.Int32 {
 		if sb, ok := types.Unalias(t.typeOf(e)).(*types.Basic); ok && sb.Kind() == types.Int32 && basicV(sb) != basicV(tb) {
 			if tv := t.info.Types[e]; tv.Value == nil {
@@ -2237,7 +2253,16 @@ func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
 		return false
 	}
 	f, ok := t.info.Uses[sel.Sel].(*types.Func)
-	if !ok || f.Pkg() == nil || !t.isShim(f.Pkg().Path()) {
+	if !ok || f.Pkg() == nil {
+		return false
+	}
+	if !t.isShim(f.Pkg().Path()) {
+		// mapped interfaces listed explicitly (io/fs.File.Read)
+		if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil && f.Pkg().Path() == "io/fs" {
+			if named, ok := derefType(sig.Recv().Type()).(*types.Named); ok {
+				return stdMutCalls[f.Pkg().Path()+"."+named.Obj().Name()+"."+f.Name()]
+			}
+		}
 		return false
 	}
 	if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {

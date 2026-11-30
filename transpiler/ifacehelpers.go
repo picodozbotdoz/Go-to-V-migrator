@@ -125,12 +125,42 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 	}
 	local = local2
+	// a box of a generic instance over type parameters (ServerRequest[T]
+	// inside a generic function) is itself generic
+	gen := ""
+	if hasTypeParam(nt) {
+		var tps []string
+		seen := map[string]bool{}
+		var walk func(types.Type)
+		walk = func(x types.Type) {
+			switch y := x.(type) {
+			case *types.TypeParam:
+				if n := tpName(y); !seen[n] {
+					seen[n] = true
+					tps = append(tps, n)
+				}
+			case *types.Pointer:
+				walk(y.Elem())
+			case *types.Slice:
+				walk(y.Elem())
+			case *types.Map:
+				walk(y.Key())
+				walk(y.Elem())
+			case *types.Named:
+				for i := 0; i < y.TypeArgs().Len(); i++ {
+					walk(y.TypeArgs().At(i))
+				}
+			}
+		}
+		walk(nt)
+		gen = "[" + strings.Join(tps, ", ") + "]"
+	}
 	if _, done := owner.helpers[key]; done {
-		return name
+		return name + gen
 	}
 	owner.addHelper(key, "")
 	var b strings.Builder
-	b.WriteString("pub struct " + stripMod(name) + " {\npub mut:\n\tp &" + local + " = unsafe { nil }\n}\n")
+	b.WriteString("pub struct " + stripMod(name) + gen + " {\npub mut:\n\tp &" + local + " = unsafe { nil }\n}\n")
 	// forward the full method set of *W, including methods promoted
 	// through embedded fields, so the wrapper satisfies every interface
 	// *W satisfies
@@ -167,9 +197,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			continue // method signatures referencing unmapped types
 		}
 		mut := owner.forwardMut(m)
-		recv := "(b " + stripMod(name) + ")"
+		recv := "(b " + stripMod(name) + gen + ")"
 		if mut {
-			recv = "(mut b " + stripMod(name) + ")"
+			recv = "(mut b " + stripMod(name) + gen + ")"
 		}
 		// embedding path from W to the method's receiver
 		path := []string{"b.p"}
@@ -199,18 +229,18 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		for _, s := range pre {
 			body += s + "\n"
 		}
-		body += "\t" + ret + strings.Join(path, ".") + "." + owner.objName(m) + "(" + args + ")\n"
+		body += "\t" + ret + owner.fwdCall(path, m, args) + "\n"
 		b.WriteString("fn " + recv + " " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n" + body + "}\n")
 		if isStringMethod(m) {
-			b.WriteString("fn (b " + stripMod(name) + ") go2v_stringer() {}\n")
+			b.WriteString("fn (b " + stripMod(name) + gen + ") go2v_stringer() {}\n")
 		}
 	}
 	if types.Implements(types.NewPointer(nt), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
 		// the wrapper stands in for the pointer in IError too
-		b.WriteString("fn (b " + stripMod(name) + ") code() int {\n\treturn 0\n}\n")
+		b.WriteString("fn (b " + stripMod(name) + gen + ") code() int {\n\treturn 0\n}\n")
 	}
 	owner.hoisted = append(owner.hoisted, b.String())
-	return name
+	return name + gen
 }
 
 // stripMod drops a module qualifier from a generated box name for use
@@ -734,7 +764,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 			cur = p.Elem()
 		}
 	}
-	call := strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
+	call := t.fwdCall(path, m, args)
 	ret := ""
 	if sig.Results().Len() > 0 {
 		ret = "return "
@@ -841,4 +871,24 @@ func (t *pkgT) emitShimMarkerForwarders(nt *types.Named) {
 			t.addHelper(hk, fmt.Sprintf("pub fn (%s %s) %s() %s {\n\treturn %s.%s.%s()\n}\n", fwdRecv, t.vType(nt), name, res, fwdRecv, t.objName(f), name))
 		}
 	}
+}
+
+// fwdCall renders the forwarded call of promoted method m through the
+// embedding path: methods of named PMap types are free functions.
+func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
+	fname, isPM := t.pmapMethodFunc(m)
+	if !isPM {
+		return strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
+	}
+	if m.Pkg() != t.pkg {
+		fname = t.modRef(m.Pkg()) + "." + fname
+	}
+	r := strings.Join(path, ".")
+	if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
+		r = "&" + r
+	}
+	if args != "" {
+		r += ", " + args
+	}
+	return fname + "(" + r + ")"
 }

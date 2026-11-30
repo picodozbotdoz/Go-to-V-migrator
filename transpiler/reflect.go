@@ -239,6 +239,9 @@ func (t *pkgT) reflectInits() []string {
 		if isErrorType(tt) {
 			return
 		}
+		if t.shimLacks(tt) {
+			return // the shim does not define it (http.ResponseController)
+		}
 		if n, ok := tt.(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "reflect" {
 			return
 		}
@@ -646,4 +649,25 @@ func (t *pkgT) errPtrEmitted(vt string) bool {
 func isGenericInst(tt types.Type) bool {
 	n, ok := types.Unalias(tt).(*types.Named)
 	return ok && n.TypeArgs().Len() > 0
+}
+
+// shimLacks reports a named type (or pointer to one) of a shim package
+// that the shim module does not declare.
+func (t *pkgT) shimLacks(tt types.Type) bool {
+	n, ok := types.Unalias(derefType(tt)).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return false
+	}
+	pk := t.prog.pkgOf(n.Obj().Pkg())
+	if pk == nil || pk.Mode != modeShim {
+		return false
+	}
+	vt := t.vType(n)
+	if i := strings.Index(vt, "["); i >= 0 {
+		vt = vt[:i]
+	}
+	if i := strings.LastIndex(vt, "."); i >= 0 {
+		vt = vt[i+1:]
+	}
+	return !shimHasType(pk.VMod, vt)
 }

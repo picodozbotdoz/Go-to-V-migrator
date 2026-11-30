@@ -131,7 +131,7 @@ pub fn setsockopt_int(fd int, level int, opt int, value int) ! {
 	}
 }
 
-pub fn poll(mut fds []PollFd, timeout int) !int {
+pub fn poll(fds []PollFd, timeout int) !int {
 	n := C.poll(fds.data, u64(fds.len), timeout)
 	if n < 0 {
 		return errno_err()

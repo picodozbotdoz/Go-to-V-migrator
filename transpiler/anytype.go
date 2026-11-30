@@ -83,6 +83,14 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 			ts, ptr = append(ts, named), append(ptr, false)
 		}
 	}
+	// *os.File (go2v.File) behind mapped interfaces such as io/fs.File
+	if pk := t.prog.byPath["os"]; pk != nil && pk.Types != nil && !iface.Empty() {
+		if tn, ok := pk.Types.Scope().Lookup("File").(*types.TypeName); ok {
+			if named, ok := tn.Type().(*types.Named); ok && types.Implements(types.NewPointer(named), iface) {
+				ts, ptr = append(ts, named), append(ptr, true)
+			}
+		}
+	}
 	return
 }
 

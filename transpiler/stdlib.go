@@ -12,17 +12,21 @@ import (
 
 // stdValues maps stdlib package-level variables.
 var stdValues = map[string]string{
-	"os.Args":           "os.args",
-	"strconv.IntSize":   "32", // V int is 32-bit
-	"os.Stdin":          "go2v.stdin_file()",
-	"os.Stdout":         "go2v.stdout_file()",
-	"os.Stderr":         "go2v.stderr_file()",
-	"os.ErrNotExist":    "go2v.err_not_exist",
-	"io/fs.ErrNotExist": "go2v.err_not_exist",
-	"os.ErrClosed":      "go2v.err_closed",
-	"io/fs.ErrClosed":   "go2v.err_closed",
-	"os.ErrExist":       "go2v.err_exist",
-	"io/fs.ErrExist":    "go2v.err_exist",
+	"os.Args":             "os.args",
+	"strconv.IntSize":     "32", // V int is 32-bit
+	"os.Stdin":            "go2v.stdin_file()",
+	"os.Stdout":           "go2v.stdout_file()",
+	"os.Stderr":           "go2v.stderr_file()",
+	"os.ErrNotExist":      "go2v.err_not_exist",
+	"io/fs.ErrNotExist":   "go2v.err_not_exist",
+	"os.ErrClosed":        "go2v.err_closed",
+	"io/fs.ErrClosed":     "go2v.err_closed",
+	"os.ErrExist":         "go2v.err_exist",
+	"io/fs.ErrExist":      "go2v.err_exist",
+	"os.ErrInvalid":       "go2v.err_invalid",
+	"io/fs.ErrInvalid":    "go2v.err_invalid",
+	"os.ErrPermission":    "go2v.err_permission",
+	"io/fs.ErrPermission": "go2v.err_permission",
 	// "crypto/rand.Reader": "go2v.crypto_rand_reader()",
 }
 
@@ -609,6 +613,9 @@ var stdMethods = map[string]string{
 	"io/fs.FileMode.Type":      "($r & go2v.mode_type)",
 	"io/fs.FileMode.String":    "go2v.file_mode_str($r)",
 	"os.File.Stat":             "$r.stat()",
+	"io/fs.File.Stat":          "$r.stat()",
+	"io/fs.File.Close":         "$r.close()",
+	"io/fs.File.Read":          "$r.read(mut $0)",
 	"os.Process.Signal":        "go_syscall.process_signal($r.pid, $0.go2v_signal_num())",
 	"os.Process.Kill":          "$r.kill()",
 	"os.Process.Release":       "$r.release()",
@@ -702,7 +709,7 @@ var stdResultFuncs = map[string]bool{
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
-	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
 	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }

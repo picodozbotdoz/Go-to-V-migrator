@@ -2287,6 +2287,14 @@ pub const o_append = 0o2000
 pub const o_sync = 0o4010000
 
 @[heap]
+// FsFile is io/fs.File (os.File implements it).
+pub interface FsFile {
+	stat() !FileInfo
+mut:
+	read(mut p []u8) !int
+	close() !
+}
+
 pub struct File {
 pub mut:
 	fd     int
@@ -3156,6 +3164,10 @@ pub const err_not_exist = error('file does not exist')
 pub const err_closed = error('file already closed')
 
 pub const err_exist = error('file already exists')
+
+pub const err_invalid = error('invalid argument')
+
+pub const err_permission = error('permission denied')
 
 struct SeqAcc[T] {
 mut:
