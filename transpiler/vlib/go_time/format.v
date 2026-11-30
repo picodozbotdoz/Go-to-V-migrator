@@ -702,3 +702,10 @@ fn days_in(m Month, year int) int {
 	}
 	return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][int(m) - 1]
 }
+
+// append_format is Time.AppendFormat.
+pub fn (t Time_) append_format(b []u8, layout string) []u8 {
+	mut out := b.clone()
+	out << t.format(layout).bytes()
+	return out
+}

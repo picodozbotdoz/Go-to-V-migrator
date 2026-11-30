@@ -42,6 +42,34 @@ pub fn (l Level) level() Level {
 	return l
 }
 
+pub fn (l Level) marshal_text() ![]u8 {
+	return l.str().bytes()
+}
+
+pub fn (l Level) marshal_json() ![]u8 {
+	return ('"' + l.str() + '"').bytes()
+}
+
+// unmarshal_text parses DEBUG/INFO/WARN/ERROR with an optional +N/-N offset.
+pub fn (mut l Level) unmarshal_text(data []u8) ! {
+	s := data.bytestr()
+	mut name := s
+	mut off := 0
+	i := s.index_any('+-')
+	if i >= 0 {
+		name = s[..i]
+		off = s[i..].int()
+	}
+	base := match name.to_upper() {
+		'DEBUG' { level_debug }
+		'INFO' { level_info }
+		'WARN' { level_warn }
+		'ERROR' { level_error }
+		else { return error('slog: level string ${s}: unknown name') }
+	}
+	l = Level(int(base) + off)
+}
+
 pub type Kind = int
 
 pub const kind_any = Kind(0)
@@ -403,7 +431,7 @@ fn args_to_attrs(args []go2v.Any) []Attr {
 
 pub struct Record {
 pub mut:
-	time    go_time.Time_
+	time_   go_time.Time_
 	message string
 	level   Level
 	pc      u64
@@ -412,7 +440,7 @@ pub mut:
 
 pub fn new_record(t go_time.Time_, level Level, msg string, pc u64) Record {
 	return Record{
-		time:    t
+		time_:   t
 		message: msg
 		level:   level
 		pc:      pc
@@ -645,4 +673,13 @@ pub fn log_(ctx go_context.Context, level Level, msg string, args ...go2v.Any) {
 
 pub fn with(args ...go2v.Any) &Logger {
 	return default_logger.with(...args)
+}
+
+// go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).
+pub fn (_ Level) go2v_stringer() {}
+
+// go2v_any_anchor makes V generate the go2v.Any conversions of these
+// types (needed when an interface holding them converts to go2v.Any).
+pub fn go2v_any_anchor() []go2v.Any {
+	return [go2v.Any(Level(0))]
 }

@@ -61,7 +61,36 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 			}
 		}
 	}
+	// named basic types defined by shims (values only: no pointer boxes)
+	for _, key := range shimNamedBasics {
+		i := strings.LastIndex(key, ".")
+		pk := t.prog.byPath[key[:i]]
+		if pk == nil || pk.Mode != modeShim || pk.Types == nil {
+			continue
+		}
+		tn, isTN := pk.Types.Scope().Lookup(key[i+1:]).(*types.TypeName)
+		if !isTN {
+			continue
+		}
+		named, isNamed := tn.Type().(*types.Named)
+		if !isNamed {
+			continue
+		}
+		if iface.Empty() || types.Implements(named, iface) {
+			ts, ptr = append(ts, named), append(ptr, false)
+		}
+	}
 	return
+}
+
+// shimNamedBasics are the named basic types the V shims define as their
+// own alias types, so they keep a distinct type_idx inside interfaces.
+var shimNamedBasics = []string{
+	"time.Duration",
+	"time.Month",
+	"time.Weekday",
+	"log/slog.Level",
+	"encoding/json.Number",
 }
 
 // ifaceTest renders the condition "dynamic type of subj (static interface
@@ -187,6 +216,11 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 				}
 			}
 		}
+		if isErrorType(ct) && !ptr[i] {
+			// non-struct error types live in IError through their ErrBox
+			conv.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s\n\t}\n", cond, t.toError(extract, c)))
+			continue
+		}
 		conv.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", cond, iv, extract))
 	}
 	if isErrorType(ct) && isEmptyIface(st) {
@@ -199,9 +233,11 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 	if t.registerIfaceHooks(name, st, ct, it) {
 		// implementers in packages this module cannot import register
 		// converters from their own module init
-		hooks = fmt.Sprintf("__global %s_hooks []fn (%s) ?%s\n\npub fn %s_register(f fn (%s) ?%s) {\n\t%s_hooks << f\n}\n\n", name, sv, iv, name, sv, iv, name)
-		isBody.WriteString(fmt.Sprintf("\tfor f in %s_hooks {\n\t\tif r := f(x) {\n\t\t\t_ = r\n\t\t\treturn true\n\t\t}\n\t}\n", name))
-		conv.WriteString(fmt.Sprintf("\tfor f in %s_hooks {\n\t\tif r := f(x) {\n\t\t\treturn r\n\t\t}\n\t}\n", name))
+		// (__global names are program-wide: qualify by module)
+		g := name + "_hooks_" + t.vpkg.VMod
+		hooks = fmt.Sprintf("__global %s []fn (%s) ?%s\n\npub fn %s_register(f fn (%s) ?%s) {\n\t%s << f\n}\n\n", g, sv, iv, name, sv, iv, g)
+		isBody.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif r := f(x) {\n\t\t\t_ = r\n\t\t\treturn true\n\t\t}\n\t}\n", g))
+		conv.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif r := f(x) {\n\t\t\treturn r\n\t\t}\n\t}\n", g))
 	}
 	t.helpers[name] = hooks + fmt.Sprintf("fn %s_is(x %s) bool {\n%s\treturn false\n}\n\nfn %s_to(x %s) %s {\n%s\treturn %s\n}\n", name, sv, isBody.String(), name, sv, iv, conv.String(), zero)
 	return name

@@ -1,6 +1,8 @@
 // Shim for Go's io package.
 module go_io
 
+import go2v
+
 pub const eof = error('EOF')
 
 pub const err_short_write = error('short write')
@@ -45,18 +47,33 @@ pub fn read_all(r_ Reader) ![]u8 {
 	mut out := []u8{}
 	mut buf := []u8{len: 4096}
 	for {
+		mut rerr := IError(none)
 		n := r.read(mut buf) or {
-			if err.msg() == 'EOF' {
+			rerr = go2v.partial_err(err)
+			go2v.partial_val(err, 0, 0)
+		}
+		if n > 0 {
+			out << buf[..n]
+		}
+		if rerr !is none {
+			if rerr.msg() == 'EOF' {
 				return out
 			}
-			return err
+			if out.len > 0 {
+				return go2v.partial([go2v.Any(out)], rerr)
+			}
+			return rerr
 		}
 		if n == 0 {
 			return out
 		}
-		out << buf[..n]
 	}
 	return out
+}
+
+pub interface ReaderAt {
+mut:
+	read_at(mut p []u8, off i64) !int
 }
 
 pub interface ByteReader {
@@ -131,31 +148,52 @@ pub fn copy_(dst_ Writer, src_ Reader) !i64 {
 	mut buf := []u8{len: 32 * 1024}
 	mut total := i64(0)
 	for {
+		mut rerr := IError(none)
 		n := src.read(mut buf) or {
-			if err.msg() == 'EOF' {
-				return total
-			}
-			return err
+			rerr = go2v.partial_err(err)
+			go2v.partial_val(err, 0, 0)
 		}
 		if n > 0 {
-			w := dst.write(buf[..n])!
-			if w != n {
-				return err_short_write
+			w := dst.write(buf[..n]) or {
+				werr := go2v.partial_err(err)
+				total += i64(go2v.partial_val(err, 0, 0))
+				return copy_ret(total, werr)
 			}
-			total += n
-		} else if n == 0 {
-			continue
+			total += w
+			if w != n {
+				return copy_ret(total, err_short_write)
+			}
+		}
+		if rerr !is none {
+			if rerr.msg() == 'EOF' {
+				return total
+			}
+			return copy_ret(total, rerr)
 		}
 	}
 	return total
 }
 
-pub fn copy_n(dst Writer, src Reader, n i64) !i64 {
-	written := copy_(dst, limit_reader(src, n))!
-	if written < n {
-		return eof
+fn copy_ret(total i64, err IError) !i64 {
+	if total == 0 {
+		return err
 	}
-	return written
+	return go2v.partial([go2v.Any(total)], err)
+}
+
+pub fn copy_n(dst Writer, src Reader, n i64) !i64 {
+	mut cerr := IError(none)
+	written := copy_(dst, limit_reader(src, n)) or {
+		cerr = go2v.partial_err(err)
+		go2v.partial_val(err, 0, i64(0))
+	}
+	if written == n {
+		return n
+	}
+	if written < n && cerr is none {
+		cerr = eof
+	}
+	return copy_ret(written, cerr)
 }
 
 // read_full is io.ReadFull.
@@ -171,23 +209,25 @@ pub fn read_at_least(r_ Reader, buf_ []u8, min int) !int {
 		return error('short buffer')
 	}
 	mut n := 0
-	for n < min {
+	mut rerr := IError(none)
+	for n < min && rerr is none {
 		mut part := unsafe { buf[n..] }
 		k := r.read(mut part) or {
-			if err.msg() == 'EOF' {
-				if n == 0 {
-					return eof
-				}
-				if n < min {
-					return err_unexpected_eof
-				}
-				return n
-			}
-			return err
+			rerr = go2v.partial_err(err)
+			go2v.partial_val(err, 0, 0)
 		}
 		n += k
 	}
-	return n
+	if n >= min {
+		return n
+	}
+	if n > 0 && rerr.msg() == 'EOF' {
+		rerr = err_unexpected_eof
+	}
+	if n == 0 {
+		return rerr
+	}
+	return go2v.partial([go2v.Any(n)], rerr)
 }
 
 pub fn write_string(w_ Writer, s string) !int {
@@ -300,4 +340,109 @@ pub fn multi_reader(rs ...Reader) Reader {
 	return Reader(&MultiReaderT{
 		rs: rs
 	})
+}
+
+
+// ---- io.Pipe ----
+
+@[heap]
+struct PipeState {
+mut:
+	ch       chan []u8
+	ack      chan int
+	rerr     IError = IError(none) // error reads report after close
+	werr     IError = IError(none) // error writes report after reader close
+	wclosed  bool
+	rclosed  bool
+	leftover []u8
+}
+
+@[heap]
+pub struct PipeReader {
+mut:
+	p &PipeState
+}
+
+@[heap]
+pub struct PipeWriter {
+mut:
+	p &PipeState
+}
+
+// pipe is io.Pipe: each Write hands its data to Reads and blocks until
+// they have consumed all of it.
+pub fn pipe() (&PipeReader, &PipeWriter) {
+	st := &PipeState{
+		ch:  chan []u8{}
+		ack: chan int{}
+	}
+	return &PipeReader{
+		p: st
+	}, &PipeWriter{
+		p: st
+	}
+}
+
+pub fn (mut r PipeReader) read(mut b []u8) !int {
+	mut p := r.p
+	if p.rclosed {
+		return err_closed_pipe
+	}
+	if p.leftover.len == 0 {
+		chunk := <-p.ch or {
+			if p.rerr !is none {
+				return p.rerr
+			}
+			return eof
+		}
+		p.leftover = chunk
+	}
+	n := copy(mut b, p.leftover)
+	p.leftover = p.leftover[n..]
+	if p.leftover.len == 0 {
+		p.ack <- 0
+	}
+	return n
+}
+
+pub fn (mut r PipeReader) close() ! {
+	r.close_with_error(IError(none))!
+}
+
+pub fn (mut r PipeReader) close_with_error(err IError) ! {
+	mut p := r.p
+	if !p.rclosed {
+		p.rclosed = true
+		p.werr = if err is none { err_closed_pipe } else { err }
+		p.ack.close()
+	}
+}
+
+pub fn (mut w PipeWriter) write(b []u8) !int {
+	mut p := w.p
+	if p.wclosed {
+		return err_closed_pipe
+	}
+	if p.rclosed {
+		return p.werr
+	}
+	if b.len == 0 {
+		return 0
+	}
+	p.ch <- b.clone()
+	_ := <-p.ack or { return p.werr }
+	return b.len
+}
+
+pub fn (mut w PipeWriter) close() ! {
+	w.close_with_error(IError(none))!
+}
+
+pub fn (mut w PipeWriter) close_with_error(err IError) ! {
+	mut p := w.p
+	if !p.wclosed {
+		p.wclosed = true
+		p.rerr = err
+		p.ch.close()
+	}
 }

@@ -63,6 +63,9 @@ func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
 		t.addHelper(name, fmt.Sprintf("fn %s(v %s, prefix string, indent string) ![]u8 {\n\treturn %s.indent_bytes(%s(v, true)!, prefix, indent)\n}\n", name, t.vType(at), jmod, h))
 		return name + "(" + t.jsonArg(c.Args[0], at) + ", " + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
 	case "Unmarshal":
+		if types.IsInterface(t.typeOf(c.Args[1])) {
+			return t.jsonDynCall(t.expr(c.Args[0]), c.Args[1], ""), true
+		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[1])
 		if !ok {
 			return "", false
@@ -84,11 +87,20 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 		t.addHelper(name, fmt.Sprintf("fn %s(e_ &%s.Encoder, v %s) ! {\n\tmut e := unsafe { e_ }\n\te.write_value(%s(v, e.html())!)!\n}\n", name, jmod, t.vType(at), h))
 		return name + "(" + t.expr(sel.X) + ", " + t.jsonArg(c.Args[0], at) + ")", true
 	case "Decoder.Decode":
+		recv := t.expr(sel.X)
+		if !vLvalue(recv) {
+			tmp := t.tmp("jd")
+			t.pre = append(t.pre, "mut "+tmp+" := "+recv)
+			recv = tmp
+		}
+		if types.IsInterface(t.typeOf(c.Args[0])) {
+			return t.jsonDynCall("", c.Args[0], recv), true
+		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[0])
 		if !ok {
 			return "", false
 		}
-		return h + "_s(mut " + t.expr(sel.X) + ", " + arg + ")", true
+		return h + "_s(mut " + recv + ", " + arg + ")", true
 	}
 	return "", false
 }
@@ -549,7 +561,52 @@ func (t *pkgT) jEnc(w *jw, x string, tt types.Type) {
 		w.p("%s.go2v_jenc(mut b, mut st)!", x)
 		return
 	}
+	if fn, ok := t.jsonHelper("jenc", tt); ok {
+		w.p("%s(%s, mut b, mut st)!", fn, x)
+		return
+	}
 	t.jEncUnder(w, x, tt)
+}
+
+// jsonHelper memoizes the encoder (kind "jenc") or decoder ("jdec") of a
+// named type without own methods (std, generic or function-local) or of an
+// anonymous struct as a free function in t. Inlining those at every use
+// blows up on deep std graphs (an http.Request field drags in tls/x509
+// types at every reference) and never terminates on recursive types.
+func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
+	switch tt.(type) {
+	case *types.Named:
+		switch tt.Underlying().(type) {
+		case *types.Interface, *types.Basic, *types.Pointer:
+			return "", false
+		}
+	case *types.Struct:
+	default:
+		return "", false
+	}
+	if isNamedFrom(tt, "time", "Time") || isNamedFrom(tt, jsonPkg, "RawMessage") || isNamedFrom(tt, jsonPkg, "Number") {
+		return "", false // tiny special cases, kept inline
+	}
+	key := kind + ":" + types.TypeString(tt, nil)
+	if t.jsonHelpers == nil {
+		t.jsonHelpers = map[string]string{}
+	}
+	if fn, ok := t.jsonHelpers[key]; ok {
+		return fn, true
+	}
+	fn := fmt.Sprintf("go2v_%s_h%d", kind, len(t.jsonHelpers))
+	t.jsonHelpers[key] = fn
+	t.addHelper(key, "")
+	vt := t.vType(tt)
+	body := &jw{t: t, ind: 1}
+	if kind == "jenc" {
+		t.jEncUnder(body, "v", tt)
+		t.helpers[key] = fmt.Sprintf("fn %s(v %s, mut b strings.Builder, mut st %s.EncState) ! {\n%s}\n", fn, vt, jmod, body.b.String())
+	} else {
+		t.jDecUnder(body, "v", tt, "j")
+		t.helpers[key] = fmt.Sprintf("fn %s(mut v %s, j %s.JVal, mut st %s.DecState) {\n%s}\n", fn, vt, jmod, jmod, body.b.String())
+	}
+	return fn, true
 }
 
 // jEncUnder encodes x by the rules of tt itself (marshalers, special
@@ -702,7 +759,7 @@ func (t *pkgT) jEncMap(w *jw, x string, m *types.Map) {
 	w.p("b.write_u8(`{`)")
 	if kb.Info()&types.IsString != 0 {
 		w.p("mut %s := %s.keys()", keys, x)
-		w.p("%s.sort()", keys)
+		w.p("%s.sort(a < b)", keys)
 		w.p("for %s, %s in %s {", i, k, keys)
 		w.ind++
 		w.p("if %s > 0 { b.write_u8(`,`) }", i)
@@ -877,6 +934,10 @@ func (t *pkgT) jDec(w *jw, lv string, tt types.Type, j string) {
 		w.p("%s.go2v_jdec(%s, mut st)", lv, j)
 		return
 	}
+	if fn, ok := t.jsonHelper("jdec", tt); ok {
+		w.p("%s(mut %s, %s, mut st)", fn, lv, j)
+		return
+	}
 	t.jDecUnder(w, lv, tt, j)
 }
 
@@ -915,10 +976,10 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.p("} else {")
 		w.ind++
 		elem := u.Elem()
-		if _, ok := t.jsonOwnMethods(elem); ok {
+		if _, ok := t.jsonOwnMethods(elem); ok && !isNamedFrom(elem, "time", "Time") {
 			w.p("if isnil(%s) { %s = &%s{} }", lv, lv, t.vType(elem))
 			t.jDec(w, lv, elem, j)
-		} else if _, isSt := elem.Underlying().(*types.Struct); isSt {
+		} else if _, isSt := elem.Underlying().(*types.Struct); isSt && !isNamedFrom(elem, "time", "Time") {
 			w.p("if isnil(%s) { %s = &%s{} }", lv, lv, t.vType(elem))
 			t.jDec(w, lv, elem, j)
 		} else {
@@ -930,7 +991,8 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 			}
 			w.p("if !isnil(%s) { %s = *%s }", lv, tmp, lv)
 			t.jDec(w, tmp, elem, j)
-			w.p("%s = &%s(%s)", lv, t.vType(elem), tmp)
+			t.imports["go2v"] = true
+			w.p("%s = go2v.new_val[%s](%s)", lv, t.vType(elem), tmp) // (&i64(x) would cast the number)
 		}
 		w.ind--
 		w.p("}")

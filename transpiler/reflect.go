@@ -1,0 +1,636 @@
+package transpiler
+
+import (
+	"fmt"
+	"go/types"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// reflect support: the go_reflect shim is a generic runtime driven by type
+// descriptors (go_reflect.RType) that go2v generates for the types each
+// package uses and registers from the package's init function, keyed by V
+// type index. Struct fields are reached through __offsetof, and the
+// type-specific operations (zeroing, boxing into go2v.Any and back, map and
+// interface access) are generated closures.
+
+// stdPkg reports whether tp is a translated standard-library package: its
+// types are registered opaque (no fields) by the packages that use them,
+// which keeps go2v from generating descriptors for std internals.
+func (t *pkgT) stdPkg(tp *types.Package) bool {
+	pk := t.prog.pkgOf(tp)
+	if pk == nil || t.prog.ctxt.GOROOT == "" {
+		return false
+	}
+	if !strings.HasPrefix(pk.Dir, filepath.Join(t.prog.ctxt.GOROOT, "src")+string(filepath.Separator)) {
+		return false
+	}
+	for _, im := range tp.Imports() {
+		if im.Path() == "reflect" {
+			return false // reflects on its own types (encoding/asn1): full descriptors
+		}
+	}
+	return true
+}
+
+// reflectOn reports whether a translated package imports reflect.
+func (t *pkgT) reflectOn() bool {
+	p := t.prog
+	if p.reflectState == 0 {
+		p.reflectState = 1
+		if os.Getenv("GO2V_NO_REFLECT") != "" {
+			return false // debugging aid: no type descriptors
+		}
+		for _, pk := range p.Pkgs {
+			if pk.Mode != modeTranslate || pk.Types == nil {
+				continue
+			}
+			for _, im := range pk.Types.Imports() {
+				if im.Path() == "reflect" {
+					p.reflectState = 2
+				}
+			}
+		}
+	}
+	return p.reflectState == 2
+}
+
+var reflectKinds = map[types.BasicKind]int{
+	types.Bool: 1, types.Int: 2, types.Int8: 3, types.Int16: 4, types.Int32: 5, types.Int64: 6,
+	types.Uint: 7, types.Uint8: 8, types.Uint16: 9, types.Uint32: 10, types.Uint64: 11, types.Uintptr: 12,
+	types.Float32: 13, types.Float64: 14, types.Complex64: 15, types.Complex128: 16,
+	types.String: 24, types.UnsafePointer: 26,
+}
+
+// replaceAnyWord replaces the identifier `any` (not part of a longer or
+// qualified name) with `interface {}`.
+func replaceAnyWord(s string) string {
+	var b strings.Builder
+	isID := func(c byte) bool {
+		return c == '_' || c == '.' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	}
+	for i := 0; i < len(s); i++ {
+		if strings.HasPrefix(s[i:], "any") && (i == 0 || !isID(s[i-1])) && (i+3 == len(s) || !isID(s[i+3])) {
+			b.WriteString("interface {}")
+			i += 2
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func reflectKind(tt types.Type) int {
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		return reflectKinds[u.Kind()]
+	case *types.Array:
+		return 17
+	case *types.Chan:
+		return 18
+	case *types.Signature:
+		return 19
+	case *types.Interface:
+		return 20
+	case *types.Map:
+		return 21
+	case *types.Pointer:
+		return 22
+	case *types.Slice:
+		return 23
+	case *types.Struct:
+		return 25
+	}
+	return 0
+}
+
+// reflectTypeString renders tt the way Go's reflect.Type.String does.
+func reflectTypeString(tt types.Type) string {
+	s := types.TypeString(tt, func(p *types.Package) string { return p.Name() })
+	s = strings.ReplaceAll(s, "interface{}", "interface {}")
+	s = replaceAnyWord(s)
+	return s
+}
+
+// reflectable reports whether go2v can name tt from this package.
+func (t *pkgT) reflectable(tt types.Type) bool {
+	ok := true
+	// (no visited set: recursion only passes through unnamed types and
+	// type arguments, which cannot be cyclic; a map keyed by types.Type
+	// also breaks the self-hosted C build)
+	var walk func(types.Type)
+	walk = func(tt types.Type) {
+		if !ok {
+			return
+		}
+		switch x := types.Unalias(tt).(type) {
+		case *types.TypeParam, *types.Tuple, *types.Chan:
+			ok = false
+		case *types.Basic:
+			if x.Info()&types.IsUntyped != 0 || x.Kind() == types.Complex64 || x.Kind() == types.Complex128 || x.Kind() == types.Invalid {
+				ok = false
+			}
+		case *types.Named:
+			if x.TypeParams().Len() > 0 && x.TypeArgs().Len() == 0 {
+				ok = false
+				return
+			}
+			if x.Obj().Pkg() != nil && x.Obj().Pkg() != t.pkg && !x.Obj().Exported() {
+				ok = false
+				return
+			}
+			if pk := t.prog.pkgOf(x.Obj().Pkg()); x.Obj().Pkg() != nil && (pk == nil || (pk.Mode != modeTranslate && pk.Mode != modeShim)) {
+				ok = false // mapped packages have no V module
+				return
+			}
+			if x.Obj().Pkg() != nil && x.Obj().Parent() != x.Obj().Pkg().Scope() && x.Obj().Pkg() != t.pkg {
+				ok = false
+				return
+			}
+			for i := 0; i < x.TypeArgs().Len(); i++ {
+				walk(x.TypeArgs().At(i))
+			}
+		case *types.Pointer:
+			if _, isArr := x.Elem().Underlying().(*types.Array); isArr {
+				ok = false // V rejects typeof[&[N]T] ("arrays are already references")
+				return
+			}
+			walk(x.Elem())
+		case *types.Slice:
+			walk(x.Elem())
+		case *types.Array:
+			walk(x.Elem())
+		case *types.Map:
+			walk(x.Key())
+			walk(x.Elem())
+		case *types.Signature:
+			if x.TypeParams().Len() > 0 {
+				ok = false
+			}
+			for _, tu := range []*types.Tuple{x.Params(), x.Results()} {
+				for i := 0; i < tu.Len(); i++ {
+					walk(tu.At(i).Type())
+				}
+			}
+		case *types.Struct:
+			for i := 0; i < x.NumFields(); i++ {
+				walk(x.Field(i).Type())
+			}
+		case *types.Interface:
+		}
+	}
+	walk(tt)
+	return ok
+}
+
+// shimType reports whether tt is a named type of a hand-written shim package.
+func (t *pkgT) shimType(tt types.Type) bool {
+	if n, ok := types.Unalias(tt).(*types.Named); ok && n.Obj().Pkg() != nil {
+		pk := t.prog.pkgOf(n.Obj().Pkg())
+		return pk != nil && pk.Mode != modeTranslate
+	}
+	return false
+}
+
+// translatedStruct reports whether struct fields of tt mirror its V layout
+// (translated packages; shim and mapped types are opaque).
+func (t *pkgT) translatedLayout(tt types.Type) bool {
+	if n, ok := types.Unalias(tt).(*types.Named); ok && n.Obj().Pkg() != nil {
+		pk := t.prog.pkgOf(n.Obj().Pkg())
+		return pk != nil && pk.Mode == modeTranslate && !t.stdPkg(n.Obj().Pkg())
+	}
+	return true
+}
+
+// reflectInits renders the registration statements for every type this
+// package declares or uses.
+func (t *pkgT) reflectInits() []string {
+	if !t.reflectOn() || t.pkg.Path() == "reflect" || t.stdPkg(t.pkg) {
+		return nil
+	}
+	seen := map[string]bool{}
+	var queue []types.Type
+	add := func(tt types.Type) {
+		tt = types.Unalias(tt)
+		if tt == nil || !t.reflectable(tt) {
+			return
+		}
+		if b, ok := tt.(*types.Basic); ok && b.Kind() != types.UnsafePointer {
+			return // registered by go_reflect itself
+		}
+		if at, ok := tt.Underlying().(*types.Array); ok && (t.loweredArray(at) || tt != types.Type(at)) {
+			return // lowered arrays are V slices; V generics mishandle named fixed arrays
+		}
+		if _, isFn := tt.Underlying().(*types.Signature); isFn {
+			return
+		}
+		if p, ok := tt.(*types.Pointer); ok {
+			if _, isFn := p.Elem().Underlying().(*types.Signature); isFn {
+				return
+			}
+		}
+		if n, ok := tt.(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg() != t.pkg && n.TypeArgs().Len() == 0 {
+			if pk := t.prog.pkgOf(n.Obj().Pkg()); pk != nil && pk.Mode == modeTranslate && !t.stdPkg(n.Obj().Pkg()) {
+				return // registered by its own package
+			}
+		}
+		if isErrorType(tt) {
+			return
+		}
+		if n, ok := tt.(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "reflect" {
+			return
+		}
+		if p, ok := tt.(*types.Pointer); ok {
+			if n, ok := types.Unalias(p.Elem()).(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "reflect" {
+				return
+			}
+		}
+		if _, sig := tt.(*types.Signature); sig {
+			return // V cannot name function types in typeof/sizeof
+		}
+		k := t.vType(tt)
+		if strings.Contains(k, "strings.Builder") || strings.Contains(k, "Go2vEmbedFS") {
+			// V aliases of arrays: boxing them into go2v.Any breaks V's
+			// interface codegen (duplicate union members, array ==)
+			return
+		}
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		queue = append(queue, tt)
+	}
+	sc := t.pkg.Scope()
+	for _, n := range sc.Names() {
+		if tn, ok := sc.Lookup(n).(*types.TypeName); ok && !tn.IsAlias() {
+			add(tn.Type())
+			add(types.NewPointer(tn.Type()))
+		}
+	}
+	var exprTypes []types.Type
+	for _, tv := range t.info.Types {
+		if tv.Type == nil || tv.IsVoid() || tv.IsBuiltin() {
+			continue
+		}
+		if tv.IsType() {
+			continue // type expressions (closure over uses covers them)
+		}
+		exprTypes = append(exprTypes, tv.Type)
+	}
+	// deterministic output
+	sort.Slice(exprTypes, func(i, j int) bool { return exprTypes[i].String() < exprTypes[j].String() })
+	for _, tt := range exprTypes {
+		add(tt)
+		if n, ok := types.Unalias(tt).(*types.Named); ok && n.Obj().Pkg() == t.pkg {
+			add(types.NewPointer(tt))
+		}
+	}
+	var out []string
+	for i := 0; i < len(queue); i++ {
+		tt := queue[i]
+		// component types
+		switch u := tt.Underlying().(type) {
+		case *types.Pointer:
+			add(u.Elem())
+		case *types.Slice:
+			add(u.Elem())
+		case *types.Array:
+			add(u.Elem())
+		case *types.Map:
+			add(u.Key())
+			add(u.Elem())
+		case *types.Struct:
+			if t.translatedLayout(tt) {
+				for j := 0; j < u.NumFields(); j++ {
+					add(u.Field(j).Type())
+				}
+			}
+		}
+		out = append(out, t.rtypeDesc(tt))
+	}
+	if len(out) > 0 {
+		out = append(out, "go_reflect.link_types()")
+	}
+	return out
+}
+
+func (t *pkgT) idxOf(tt types.Type) string {
+	vt := t.vType(tt)
+	if vt == "rune" {
+		vt = "i32"
+	}
+	return "typeof[" + vt + "]().idx"
+}
+
+// anyFrom boxes V expression s of Go type st into go2v.Any (as valueExpr).
+func (t *pkgT) anyFrom(s string, st types.Type) string {
+	t.imports["go2v"] = true
+	anyT := types.NewInterfaceType(nil, nil)
+	if types.IsInterface(st) {
+		if isErrorType(st) {
+			return "go2v.Any(" + s + ")"
+		}
+		return t.ifaceConv(s, st, anyT)
+	}
+	if named, ok := st.(*types.Named); ok && named.NumMethods() > 0 {
+		if _, isFn := named.Underlying().(*types.Signature); isFn {
+			return "go2v.Any(" + t.vType(named) + "IBox{v: " + s + "})"
+		}
+	}
+	if _, isFn := st.Underlying().(*types.Signature); isFn {
+		return "go2v.Any(go2v.FnVal{p: voidptr(" + s + ")})"
+	}
+	if cvt := t.boxWrap(st, s); cvt != "" {
+		return "go2v.Any(" + cvt + ")"
+	}
+	if t.vType(st) == "rune" {
+		return "go2v.Any(i32(" + s + "))"
+	}
+	return "go2v.Any(" + s + ")"
+}
+
+// unsafeWrap wraps s in unsafe{} unless it already holds one (V rejects
+// nested unsafe blocks).
+func unsafeWrap(s string) string {
+	if strings.Contains(s, "unsafe {") {
+		return s
+	}
+	return "unsafe { " + s + " }"
+}
+
+func methodSig(name string, sig *types.Signature) string {
+	s := types.TypeString(sig, func(p *types.Package) string { return p.Name() })
+	return name + strings.TrimPrefix(s, "func")
+}
+
+func (t *pkgT) rtypeDesc(tt types.Type) string {
+	vt := t.vType(tt)
+	var b strings.Builder
+	kind := reflectKind(tt)
+	f := func(format string, a ...any) { b.WriteString(fmt.Sprintf("\t\t"+format+"\n", a...)) }
+	b.WriteString("go_reflect.register(&go_reflect.RType{\n")
+	f("kind: go_reflect.Kind(%d)", kind)
+	f("idx: %s", t.idxOf(tt))
+	if n, ok := types.Unalias(tt).(*types.Named); ok {
+		name := n.Obj().Name()
+		if n.TypeArgs().Len() > 0 {
+			name = strings.TrimPrefix(reflectTypeString(n), n.Obj().Pkg().Name()+".")
+		}
+		f("name_: %s", vQuote(name))
+		if n.Obj().Pkg() != nil {
+			f("pkg_path_: %s", vQuote(n.Obj().Pkg().Path()))
+		}
+	}
+	f("str_: %s", vQuote(reflectTypeString(tt)))
+	f("size: int(sizeof(%s))", vt)
+	f("comparable_: %v", types.Comparable(tt))
+	switch u := tt.Underlying().(type) {
+	case *types.Pointer:
+		f("elem_idx: %s", t.fieldIdx(u.Elem()))
+		if p, ok := tt.(*types.Pointer); ok {
+			if box := t.ptrBoxName(p); box != "" {
+				f("box_idx: typeof[%s]().idx", box)
+			}
+		}
+	case *types.Slice:
+		f("elem_idx: %s", t.fieldIdx(u.Elem()))
+	case *types.Array:
+		f("elem_idx: %s", t.fieldIdx(u.Elem()))
+		f("len_: %d", u.Len())
+		if _, named := tt.(*types.Named); !named {
+			f("box_idx: typeof[%s]().idx", t.arrBoxName(u))
+		}
+	case *types.Map:
+		f("key_idx: %s", t.fieldIdx(u.Key()))
+		f("elem_idx: %s", t.fieldIdx(u.Elem()))
+		if strings.HasPrefix(vt, "map[") {
+			// concrete bodies: V mis-instantiates generic helpers taking
+			// map[K]V when several map types share K or V
+			kt, et := t.vType(u.Key()), t.vType(u.Elem())
+			f("map_len: fn (m voidptr) int { mm := go_reflect.load[%s](m)\n\t\t\treturn mm.len }", vt)
+			f("map_get: fn (m voidptr, k voidptr, o voidptr) bool { mm := go_reflect.load[%s](m)\n\t\t\tkk := go_reflect.load[%s](k)\n\t\t\tif kk in mm { go_reflect.store[%s](o, mm[kk])\n\t\t\t\treturn true }\n\t\t\treturn false }", vt, kt, et)
+			f("map_set: fn (m voidptr, k voidptr, v voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm[go_reflect.load[%s](k)] = go_reflect.load[%s](v)\n\t\t\tgo_reflect.store[%s](m, mm) }", vt, kt, et, vt)
+			f("map_del: fn (m voidptr, k voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm.delete(go_reflect.load[%s](k))\n\t\t\tgo_reflect.store[%s](m, mm) }", vt, kt, vt)
+			f("map_keys: fn (m voidptr) []voidptr { mm := go_reflect.load[%s](m)\n\t\t\tmut out := []voidptr{}\n\t\t\tfor k, _ in mm { kp := unsafe { malloc(int(sizeof(%s))) }\n\t\t\t\tgo_reflect.store[%s](kp, k)\n\t\t\t\tout << kp }\n\t\t\treturn out }", vt, kt, kt)
+			f("map_new: fn (m voidptr) { go_reflect.store[%s](m, %s{}) }", vt, vt)
+		}
+	case *types.Struct:
+		if t.translatedLayout(tt) && u.NumFields() > 0 {
+			b.WriteString("\t\tfields: [\n")
+			for i := 0; i < u.NumFields(); i++ {
+				fl := u.Field(i)
+				vname := t.objName(fl)
+				if fl.Embedded() {
+					if !isRefEmbed(fl.Type()) {
+						vname = t.vType(derefType(fl.Type()))
+						if j := strings.Index(vname, "["); j >= 0 {
+							vname = vname[:j]
+						}
+						if j := strings.LastIndex(vname, "."); j >= 0 {
+							vname = vname[j+1:]
+						}
+					}
+				}
+				pp := ""
+				if !fl.Exported() && fl.Pkg() != nil {
+					pp = fl.Pkg().Path()
+				}
+				off := "int(__offsetof(" + vt + ", " + vname + "))"
+				if cReservedField[vname] {
+					// V renames C keywords (_v_class) but __offsetof does not
+					off = "(fn () int { z := " + vt + "{}\n\t\t\t\treturn int(u64(voidptr(unsafe { &z." + vname + " })) - u64(voidptr(unsafe { &z }))) }())"
+				}
+				b.WriteString(fmt.Sprintf("\t\t\tgo_reflect.RField{name: %s, pkg_path: %s, typ: %s, offset: %s, tag: %s, embedded: %v},\n",
+					vQuote(fl.Name()), vQuote(pp), t.fieldIdx(fl.Type()), off, vQuote(u.Tag(i)), fl.Embedded()))
+			}
+			b.WriteString("\t\t]\n")
+		}
+	}
+	// exported methods
+	var ms []string
+	if it, ok := tt.Underlying().(*types.Interface); ok {
+		for i := 0; i < it.NumMethods(); i++ {
+			if m := it.Method(i); m.Exported() {
+				ms = append(ms, methodSig(m.Name(), m.Type().(*types.Signature)))
+			}
+		}
+	} else {
+		mset := types.NewMethodSet(tt)
+		for i := 0; i < mset.Len(); i++ {
+			if m := mset.At(i).Obj(); m.Exported() {
+				ms = append(ms, methodSig(m.Name(), m.Type().(*types.Signature)))
+			}
+		}
+	}
+	if len(ms) > 0 {
+		sort.Strings(ms)
+		qs := make([]string, len(ms))
+		for i, m := range ms {
+			qs[i] = vQuote(m)
+		}
+		f("methods: [%s]", strings.Join(qs, ", "))
+	}
+	t.reflectCall0(tt, vt, f)
+	// operations
+	_, isPtr := tt.Underlying().(*types.Pointer)
+	_, isBasic := tt.Underlying().(*types.Basic)
+	isArr := false
+	if at, ok := tt.(*types.Array); ok && !t.loweredArray(at) {
+		isArr = true
+	}
+	if _, ok := tt.Underlying().(*types.Struct); ok && t.shimType(tt) {
+		// shim struct: may hold reference fields V will not zero-init
+		f("zero_fn: fn (p voidptr) { unsafe { vmemset(p, 0, int(sizeof(%s))) } }", vt)
+	} else if !isPtr && !isBasic && !isArr {
+		f("zero_fn: fn (p voidptr) { go_reflect.store[%s](p, %s) }", vt, t.zeroValue(tt))
+	}
+	anyT := types.NewInterfaceType(nil, nil)
+	if at, ok := tt.(*types.Array); ok && !t.loweredArray(at) {
+		// V cannot name fixed arrays as generic arguments, but the box
+		// (a one-field struct with the array's layout) is exactly what
+		// go2v stores in interfaces
+		box := t.arrBoxName(at)
+		f("zero_fn: fn (p voidptr) { go_reflect.store[%s](p, %s{}) }", box, box)
+		f("to_any: fn (p voidptr) go2v.Any { return go2v.Any(go_reflect.load[%s](p)) }", box)
+		f("from_any: fn (a go2v.Any, p voidptr) { go_reflect.store[%s](p, go2v.unbox2[go2v.Any, %s](a)) }", box, box)
+	} else if types.IsInterface(tt) {
+		f("iface_get: fn (p voidptr) go2v.Any { v := go_reflect.load[%s](p)\n\t\t\treturn %s }", vt, t.anyFrom("v", tt))
+		if it := tt.Underlying().(*types.Interface); it.Empty() {
+			f("iface_set: fn (p voidptr, a go2v.Any) bool { go_reflect.store[%s](p, a)\n\t\t\treturn true }", vt)
+		} else {
+			f("iface_set: fn (p voidptr, a go2v.Any) bool { if a is go2v.Nil { go_reflect.store[%s](p, %s)\n\t\t\treturn true }\n\t\t\tif !(%s) { return false }\n\t\t\tgo_reflect.store[%s](p, %s)\n\t\t\treturn true }",
+				vt, t.zeroValue(tt), t.ifaceTest("a", anyT, tt), vt, t.ifaceExtract("a", anyT, tt))
+		}
+	} else if !isBasic || types.Unalias(tt) != tt.Underlying() {
+		if p, ok := tt.Underlying().(*types.Pointer); ok && !t.reflectPtrBoxable(p) {
+			// pointers to interfaces and non-struct legacy pointees cannot
+			// be boxed into V interfaces from a voidptr
+		} else if isPtr {
+			// V generics mis-handle T = &X in *(&T(p)); go through voidptr
+			f("to_any: fn (p voidptr) go2v.Any { v := unsafe { %s(go_reflect.load_ptr(p)) }\n\t\t\treturn %s }", vt, t.anyFrom("v", tt))
+			f("from_any: fn (a go2v.Any, p voidptr) { go_reflect.store_ptr(p, voidptr(%s)) }", t.ifaceExtract("a", anyT, tt))
+		} else if _, isSt := tt.Underlying().(*types.Struct); isSt && (t.shimType(tt) || ptrIsError(tt) || t.errPtrEmitted(vt)) {
+			// shim struct values: V names T and &T alike in an interface's
+			// C union, so both in go2v.Any fail to compile; hold a pointer
+			// (ikey() reads both the same way)
+			f("to_any: fn (p voidptr) go2v.Any { return go2v.Any(go2v.new_val[%s](go_reflect.load[%s](p))) }", vt, vt)
+			f("from_any: fn (a go2v.Any, p voidptr) { go_reflect.store[%s](p, %s) }", vt, t.ifaceExtract("a", anyT, tt))
+		} else {
+			f("to_any: fn (p voidptr) go2v.Any { v := go_reflect.load[%s](p)\n\t\t\treturn %s }", vt, unsafeWrap(t.anyFrom("v", tt)))
+			f("from_any: fn (a go2v.Any, p voidptr) { go_reflect.store[%s](p, %s) }", vt, t.ifaceExtract("a", anyT, tt))
+		}
+	}
+	b.WriteString("\t})")
+	t.imports["go_reflect"] = true
+	return b.String()
+}
+
+func (t *pkgT) reflectPtrBoxable(p *types.Pointer) bool {
+	// (V will not cast a voidptr to a pointer to a string, array or map
+	// alias, so only struct pointees round-trip)
+	_, isStruct := p.Elem().Underlying().(*types.Struct)
+	return isStruct
+}
+
+func (t *pkgT) fieldIdx(tt types.Type) string {
+	if isErrorType(tt) {
+		return "typeof[IError]().idx"
+	}
+	if _, sig := types.Unalias(tt).(*types.Signature); sig {
+		return "typeof[go2v.FnVal]().idx"
+	}
+	return t.idxOf(tt)
+}
+
+// reflectStaticType rewrites reflect.TypeOf(x) for a statically typed
+// (non-interface) x, and reflect.TypeFor[T](), to a descriptor lookup.
+func (t *pkgT) reflectStaticType(tt types.Type) string {
+	t.imports["go_reflect"] = true
+	return "go_reflect.type_of_idx(" + t.fieldIdx(tt) + ")"
+}
+
+// cReservedField lists V names that V's C backend renames (_v_<name>).
+var cReservedField = map[string]bool{}
+
+func init() {
+	for _, n := range strings.Fields("asm array auto bool break calloc case char class complex const continue default delete do double else enum error exit export extern false float for free goto if inline int long malloc namespace new nil panic register restrict return short signed sizeof static string struct switch typedef typename typeof union unix unsigned void volatile while template true stdout stdin stderr errno environ requires") {
+		cReservedField[n] = true
+	}
+}
+
+// reflectCall0 emits the call0 stub: exported zero-argument methods of
+// tt (a named type or a pointer to one) callable through reflect.
+func (t *pkgT) reflectCall0(tt types.Type, vt string, f func(string, ...any)) {
+	if types.IsInterface(tt) {
+		return
+	}
+	base := tt
+	if p, ok := tt.(*types.Pointer); ok {
+		base = p.Elem()
+		if _, isSt := base.Underlying().(*types.Struct); !isSt {
+			return // V mis-casts a voidptr to &NamedSlice
+		}
+	}
+	if _, ok := base.(*types.Named); !ok {
+		return
+	}
+	mset := types.NewMethodSet(tt)
+	var cases []string
+	for i := 0; i < mset.Len(); i++ {
+		m, ok := mset.At(i).Obj().(*types.Func)
+		if !ok || !m.Exported() {
+			continue
+		}
+		sig := m.Type().(*types.Signature)
+		if sig.Params().Len() != 0 || isResultSig(sig) || t.skippedStdMethod(m) || sig.Results().Len() > 3 {
+			continue
+		}
+		if !t.translatedPkg(m.Pkg()) {
+			continue
+		}
+		call := "r." + t.objName(m) + "()"
+		var names, outs []string
+		for j := 0; j < sig.Results().Len(); j++ {
+			nm := fmt.Sprintf("x%d", j)
+			names = append(names, nm)
+			outs = append(outs, unsafeWrap(t.anyFrom(nm, sig.Results().At(j).Type())))
+		}
+		body := call + "\n\t\t\t\treturn []go2v.Any{}"
+		if len(names) > 0 {
+			body = strings.Join(names, ", ") + " := " + call + "\n\t\t\t\treturn [" + strings.Join(outs, ", ") + "]"
+		}
+		cases = append(cases, fmt.Sprintf("\t\t\t%s {\n\t\t\t\t%s\n\t\t\t}", vQuote(m.Name()), body))
+	}
+	if len(cases) == 0 {
+		return
+	}
+	recv := fmt.Sprintf("mut r := go_reflect.load[%s](p)", vt)
+	if _, isPtr := tt.(*types.Pointer); isPtr {
+		recv = fmt.Sprintf("rp := unsafe { %s(go_reflect.load_ptr(p)) }\n\t\t\tmut r := unsafe { rp }", vt)
+	}
+	f("call0: fn (p voidptr, name string) ?[]go2v.Any {\n\t\t\t%s\n\t\t\tmatch name {\n%s\n\t\t\t\telse {}\n\t\t\t}\n\t\t\treturn none\n\t\t}", recv, strings.Join(cases, "\n"))
+}
+
+// ptrIsError reports whether only *tt implements error: V then stores &tt in
+// IError, and IError -> go2v.Any conversions carry &tt into Any.
+func ptrIsError(tt types.Type) bool {
+	if _, ok := tt.(*types.Named); !ok {
+		return false
+	}
+	errT := types.Universe.Lookup("error").Type().Underlying().(*types.Interface)
+	return types.Implements(types.NewPointer(tt), errT) && !types.Implements(tt, errT)
+}
+
+// errPtrEmitted reports whether this package's output converts &vt{...}
+// into IError (V would then name vt and &vt alike in go2v.Any's union).
+func (t *pkgT) errPtrEmitted(vt string) bool {
+	pat := "IError(&" + vt + "{"
+	for _, b := range t.fileBody {
+		if strings.Contains(b, pat) {
+			return true
+		}
+	}
+	return false
+}

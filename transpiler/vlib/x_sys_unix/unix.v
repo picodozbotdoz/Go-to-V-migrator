@@ -91,7 +91,7 @@ pub fn close(fd int) ! {
 	}
 }
 
-pub fn read(fd int, mut p []u8) !int {
+pub fn read(fd int, p []u8) !int {
 	n := C.read(fd, p.data, usize(p.len))
 	if n < 0 {
 		return errno_err()

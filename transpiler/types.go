@@ -11,19 +11,27 @@ import (
 
 // stdTypes maps qualified Go stdlib type names to V types.
 var stdTypes = map[string]string{
-	"strings.Builder": "strings.Builder",
-	"bytes.Buffer":    "strings.Builder",
-	"strings.Reader":  "go2v.StrReader",
+	"strings.Builder":  "strings.Builder",
+	"strings.Replacer": "go2v.GoReplacer",
+	"weak.Pointer":     "go_weak.Pointer", // non-generic: V mis-instantiates generic structs cast to interfaces
+	"bytes.Buffer":     "strings.Builder",
+	"strings.Reader":   "go2v.StrReader",
 	// go:embed: valid in packages that declare an embed.FS variable, whose
 	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
 	// FileInfo and DirEntry are plain structs in the go2v module.
-	"embed.FS":       "Go2vEmbedFS",
-	"io/fs.FS":       "Go2vEmbedFS",
-	"io/fs.DirEntry": "go2v.DirEntry",
-	"io/fs.FileInfo": "go2v.FileInfo",
-	"io/fs.FileMode": "u32",
-	"os.File":        "go2v.File",
-	"fmt.Stringer":   "go2v.Stringer",
+	"embed.FS":        "Go2vEmbedFS",
+	"io/fs.FS":        "Go2vEmbedFS",
+	"io/fs.DirEntry":  "go2v.DirEntry",
+	"io/fs.FileInfo":  "go2v.FileInfo",
+	"io/fs.FileMode":  "u32",
+	"os.File":         "go2v.File",
+	"os.Process":      "go2v.OsProcess",
+	"os.Signal":       "go2v.OsSignal",
+	"fmt.Stringer":    "go2v.Stringer",
+	"runtime.Func":    "go2v.RuntimeFunc",
+	"runtime.Cleanup": "go2v.RuntimeCleanup",
+	// same method set as hash.Hash; V cannot convert between the two
+	"crypto/internal/fips140.Hash": "go_hash.Hash",
 }
 
 func (t *pkgT) vType(tt types.Type) string {
@@ -45,6 +53,12 @@ func (t *pkgT) vType(tt types.Type) string {
 		if obj.Pkg() == nil {
 			return obj.Name()
 		}
+		if isNamedAny(x) {
+			// a named any (crypto.PublicKey) is go2v.Any itself: V's casts
+			// between distinct empty interfaces miscompile
+			t.imports["go2v"] = true
+			return "go2v.Any"
+		}
 		if obj.Pkg() != t.pkg {
 			key := obj.Pkg().Path() + "." + obj.Name()
 			if v, ok := stdTypes[key]; ok {
@@ -53,9 +67,13 @@ func (t *pkgT) vType(tt types.Type) string {
 				}
 				return v
 			}
+			if key == "iter.Seq" && x.TypeArgs().Len() == 1 {
+				// lowered to a slice, like maps.Keys / maps.Values
+				return "[]" + t.elemType(x.TypeArgs().At(0))
+			}
 			if pk := t.prog.pkgOf(obj.Pkg()); pk == nil || pk.Mode == modeMapped {
 				if _, isSig := x.Underlying().(*types.Signature); isSig {
-					return t.vType(x.Underlying()) // e.g. iter.Seq[T]
+					return t.vType(x.Underlying()) // e.g. iter.Seq2[K, V]
 				}
 			}
 			mod := t.modRef(obj.Pkg())
@@ -63,8 +81,10 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		return t.objName(obj) + t.typeArgs(x)
 	case *types.Pointer:
-		if _, isSl := x.Elem().(*types.Slice); isSl {
-			// V rejects &[]T; an alias of []T is accepted
+		_, isSl := x.Elem().(*types.Slice)
+		_, isArr := x.Elem().(*types.Array)
+		if isSl || isArr {
+			// V rejects &[]T and &[N]T outside fn params; an alias is accepted
 			el := t.vType(x.Elem())
 			name := "Go2vSlice" + mangle(el)
 			t.addHelper("slicealias_"+name, "pub type "+name+" = "+el+"\n")
@@ -114,7 +134,7 @@ func (t *pkgT) elemType(tt types.Type) string {
 	if sig, ok := tt.(*types.Signature); ok {
 		s := t.sigString(sig, true)
 		name := "Go2vFn" + mangleUpper(s)
-		t.addHelper("fnalias_"+name, "type "+name+" = "+s+"\n")
+		t.addHelper("fnalias_"+name, "pub type "+name+" = "+s+"\n")
 		return name
 	}
 	return t.vType(tt)
@@ -173,14 +193,28 @@ func (t *pkgT) anonType(tt types.Type) string {
 	t.ind = 0
 	switch u := tt.(type) {
 	case *types.Struct:
-		t.p("struct %s {", name)
+		t.p("pub struct %s {", name) // pub: generic go2v helpers may be instantiated with it
 		t.emitStructFields(u)
 		t.p("}")
 	case *types.Interface:
-		t.p("interface %s%s {", name, tps)
+		t.p("pub interface %s%s {", name, tps)
+		var mutMs []string
 		for i := 0; i < u.NumMethods(); i++ {
 			m := u.Method(i)
-			t.p("\t%s%s", t.objName(m), t.sigString(m.Type().(*types.Signature), false))
+			t.sigMut0 = t.shimIfaceMutParam(m, 0)
+			line := t.objName(m) + t.sigString(m.Type().(*types.Signature), false)
+			t.sigMut0 = false
+			if t.ifaceMethodMut(m) {
+				mutMs = append(mutMs, line) // must match the Go2vNil sentinel
+				continue
+			}
+			t.p("\t%s", line)
+		}
+		if len(mutMs) > 0 {
+			t.p("mut:")
+			for _, l := range mutMs {
+				t.p("\t%s", l)
+			}
 		}
 		t.p("}")
 		t.p("")
@@ -300,6 +334,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	if isErrorType(tt) {
 		return "IError(none)"
 	}
+	if isIterSeq(tt) {
+		return t.vType(tt) + "{}"
+	}
 	if tp, ok := tt.(*types.TypeParam); ok {
 		// generic zero: V has no cast form for a type parameter; the
 		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
@@ -336,13 +373,32 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		if pm, ok := t.isPMap(tt); ok {
 			return t.pmapNil(pm) // nil map, like Go
 		}
-		return t.vType(tt) + "{}"
+		vt := t.vType(tt)
+		if n, named := tt.(*types.Named); named && n.Obj().Pkg() != nil && n.Obj().Pkg() != t.pkg && t.isTranslated(n.Obj().Pkg().Path()) {
+			if sl, isSl := n.Underlying().(*types.Slice); isSl {
+				// mod.SliceAlias{} (and mod.SliceAlias([]E{})) trip V's parser,
+				// which then qualifies later names with mod: return the zero
+				// from a helper, whose result converts implicitly
+				fn := "go2v_zero_" + mangle(vt)
+				t.addHelper(fn, "fn "+fn+"() "+vt+" {\n\treturn []"+t.elemType(sl.Elem())+"{}\n}\n")
+				return fn + "()"
+			}
+		}
+		return vt + "{}"
 	case *types.Array:
 		init := ""
 		if types.IsInterface(u.Elem()) && !isErrorType(u.Elem()) {
 			if z := t.nilIfaceValue(u.Elem()); z != "" {
 				init = "init: " + z // V zero-fills interfaces with garbage
 			}
+		}
+		if _, isPtr := u.Elem().Underlying().(*types.Pointer); isPtr && t.loweredArray(u) {
+			init = "init: unsafe { nil }" // see fieldDefault
+		}
+		if t.loweredArray(u) && u.Len() == 0 {
+			// a [0]T value is never nil: slicing it must give a non-nil slice
+			t.imports["go2v"] = true
+			return "go2v.empty[" + t.elemType(u.Elem()) + "]()"
 		}
 		if t.loweredArray(u) {
 			if init != "" {
@@ -511,4 +567,21 @@ func (t *pkgT) typeArgs(x *types.Named) string {
 func tpName(tp *types.TypeParam) string {
 	const letters = "TUWXYZABCDEFGHIJKLMNOPQRS"
 	return string(letters[tp.Index()%len(letters)])
+}
+
+// isNamedAny reports a non-generic named type whose underlying type is the
+// empty interface.
+func isNamedAny(tt types.Type) bool {
+	n, ok := tt.(*types.Named)
+	if !ok || n.TypeParams().Len() > 0 || n.TypeArgs().Len() > 0 {
+		return false
+	}
+	it, ok := n.Underlying().(*types.Interface)
+	return ok && it.Empty() && it.IsMethodSet()
+}
+
+// isIterSeq reports whether tt is iter.Seq[T] (lowered to []T).
+func isIterSeq(tt types.Type) bool {
+	n, ok := types.Unalias(tt).(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "iter" && n.Obj().Name() == "Seq"
 }

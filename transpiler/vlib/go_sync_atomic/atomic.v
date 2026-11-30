@@ -21,14 +21,14 @@ pub fn (mut a Pointer[T]) load() &T {
 
 pub fn (mut a Pointer[T]) store(v &T) {
 	a.m.lock()
-	a.p = v
+	a.p = unsafe { v }
 	a.m.unlock()
 }
 
 pub fn (mut a Pointer[T]) swap(v &T) &T {
 	a.m.lock()
 	old := a.p
-	a.p = v
+	a.p = unsafe { v }
 	a.m.unlock()
 	return old
 }
@@ -39,7 +39,7 @@ pub fn (mut a Pointer[T]) compare_and_swap(old &T, new &T) bool {
 		a.m.unlock()
 	}
 	if a.p == old {
-		a.p = new
+		a.p = unsafe { new }
 		return true
 	}
 	return false

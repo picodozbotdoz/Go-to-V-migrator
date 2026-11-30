@@ -518,21 +518,26 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		if pm, ok := t.isPMap(tt); ok {
 			if _, done := t.helpers[name]; !done {
 				t.addHelper(name, "")
-				// unsorted: identity keys have no stable order
-				t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut parts := []string{}\n\tfor pk, v in m.rvals() {\n\t\tk := m.keys[pk] or { continue }\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, t.vType(tt), t.fmtOf("k", pm.Key(), verb, plus, f), t.fmtOf("v", pm.Elem(), verb, plus, f))
+				// unsorted: identity keys have no stable order. Generic over
+				// the map: each package synthesizes its own PMap struct, and
+				// a foreign struct field holds the foreign one.
+				t.helpers[name] = fmt.Sprintf("fn %s[M](m M) string {\n\tmut parts := []string{}\n\tfor pk, v in m.rvals() {\n\t\tk := m.keys[pk] or { continue }\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, t.fmtOf("k", pm.Key(), verb, plus, f), t.fmtOf("v", pm.Elem(), verb, plus, f))
 			}
 			return name + "(" + x + ")"
 		}
 		if _, done := t.helpers[name]; !done {
 			t.addHelper(name, "")
 			arg := t.vType(tt)
-			body := fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort()\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, arg, t.fmtOf("k", u.Key(), verb, plus, f), t.fmtOf("m[k]", u.Elem(), verb, plus, f))
+			body := fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort(a < b)\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn 'map[' + parts.join(' ') + ']'\n}\n", name, arg, t.fmtOf("k", u.Key(), verb, plus, f), t.fmtOf("m[k]", u.Elem(), verb, plus, f))
 			t.helpers[name] = body
 		}
 		return name + "(" + x + ")"
 	case *types.Struct:
 		if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil && (!t.isTranslated(named.Obj().Pkg().Path()) || (named.Obj().Pkg() != t.pkg && !named.Obj().Exported())) {
 			t.warn(nil, "formatting %s (internals of a non-translated package) approximated", tt)
+			return "'{}'"
+		}
+		if foreignFields(tt, u) {
 			return "'{}'"
 		}
 		name := t.fmtHelperName(tt, verb, plus, f)
@@ -664,14 +669,25 @@ func (t *pkgT) anyBasics() []types.Type {
 }
 
 // anyNamedOk reports whether a named type can get its own arm when enumerating
-// an empty interface's contents: only real V struct types qualify (aliases of
-// basic/slice/map/array types share their underlying type_idx in V).
+// an empty interface's contents. V aliases (`type ID = i64`) keep their own
+// type_idx inside an interface (only V's `is` conflates them with the base),
+// and go2v tests dynamic types by type_idx, so basic-kinded named types
+// qualify. Slice/map/array aliases still share helpers badly.
 func anyNamedOk(named *types.Named) bool {
 	switch named.Underlying().(type) {
-	case *types.Struct:
+	case *types.Struct, *types.Basic:
 		return true
 	}
 	return false
+}
+
+// anyNamedArmOk: anyNamedOk, minus pointers to named basics (V cannot
+// format &alias-of-builtin as a pointer).
+func anyNamedArmOk(named *types.Named, ptr bool) bool {
+	if _, isBasic := named.Underlying().(*types.Basic); isBasic && ptr {
+		return false
+	}
+	return anyNamedOk(named)
 }
 
 // mentionsArray reports whether tt is or contains a fixed array type: V's
@@ -951,11 +967,14 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 			arg := t.vType(tt)
 			kExpr := t.fmtOf("k", u.Key(), 'v', false, f)
 			vExpr := t.fmtOf("m[k]", u.Elem(), 'v', false, f)
-			t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort()\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, arg, kExpr, vExpr, goTypeName(tt))
+			t.helpers[name] = fmt.Sprintf("fn %s(m %s) string {\n\tmut keys := m.keys()\n\tkeys.sort(a < b)\n\tmut parts := []string{}\n\tfor k in keys {\n\t\tparts << %s + ':' + %s\n\t}\n\treturn '%s{' + parts.join(', ') + '}'\n}\n", name, arg, kExpr, vExpr, goTypeName(tt))
 		}
 		return name + "(" + x + ")"
 	case *types.Struct:
 		if named, ok := tt.(*types.Named); ok && named.Obj().Pkg() != nil && (!t.isTranslated(named.Obj().Pkg().Path()) || (named.Obj().Pkg() != t.pkg && !named.Obj().Exported())) {
+			return "'{}'"
+		}
+		if foreignFields(tt, u) {
 			return "'{}'"
 		}
 		name := t.fmtHelperName(tt, 'v', false, f)
@@ -1005,7 +1024,7 @@ func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool, f fmtFlag
 		if ptr[i] {
 			ct = types.NewPointer(nt)
 		}
-		if iface.Empty() && !anyNamedOk(nt) {
+		if iface.Empty() && !anyNamedArmOk(nt, ptr[i]) {
 			continue // V aliases cannot be told apart from their underlying type
 		}
 		ifs = append(ifs, fmt.Sprintf("\tif %s {\n\t\treturn %s\n\t}\n", t.ifaceTest("v", tt, ct), t.fmtOf(t.ifaceExtract("v", tt, ct), ct, verb, plus, f)))
@@ -1043,7 +1062,8 @@ func (t *pkgT) hasMethod(tt types.Type, name string) bool {
 	for i := 0; i < ms.Len(); i++ {
 		if ms.At(i).Obj().Name() == name {
 			sig := ms.At(i).Obj().Type().(*types.Signature)
-			return sig.Params().Len() == 0 && sig.Results().Len() == 1
+			// only Error() string / String() string make fmt call them
+			return sig.Params().Len() == 0 && sig.Results().Len() == 1 && types.Identical(sig.Results().At(0).Type(), types.Typ[types.String])
 		}
 	}
 	return false
@@ -1214,6 +1234,9 @@ func (t *pkgT) sprintf(c *ast.CallExpr, fmtArg ast.Expr, args []ast.Expr) string
 		return t.dynSprintf(c, fmtArg, args)
 	}
 	pieces, ok := parseFormat(constant.StringVal(tv.Value))
+	if !ok && strings.ContainsAny(constant.StringVal(tv.Value), "*[") {
+		return t.dynSprintf(c, fmtArg, args) // run-time widths and arg indexes
+	}
 	if !ok {
 		t.warn(c, "unsupported format string")
 		return "'UNSUPPORTED_FORMAT'"
@@ -1591,6 +1614,33 @@ fn go2v_quote_rune(r rune) string {
 `)
 }
 
+// sprintC is sprint for call c, spreading a trailing `xs...` operand.
+func (t *pkgT) sprintC(c *ast.CallExpr, args []ast.Expr, ln bool) string {
+	if !c.Ellipsis.IsValid() || len(args) != 1 {
+		return t.sprint(args, ln)
+	}
+	name := "go2v_sprint_spread"
+	if ln {
+		name += "_ln"
+	}
+	if _, done := t.helpers[name]; !done {
+		t.addHelper(name, "")
+		t.imports["go2v"] = true
+		anyT := types.Universe.Lookup("any").Type()
+		item := t.fmtOf("x", anyT, 'v', false, fmtFlags{})
+		sep := "\t\tif i > 0 {\n\t\t\tb.write_string(' ')\n\t\t}\n"
+		if !ln {
+			// Print adds spaces only between operands that are not strings
+			sep = "\t\tis_str := x.type_idx() == typeof[string]().idx\n" +
+				"\t\tif i > 0 && !is_str && !prev_str {\n\t\t\tb.write_string(' ')\n\t\t}\n" +
+				"\t\tprev_str = is_str\n"
+		}
+		t.helpers[name] = "fn " + name + "(xs []go2v.Any) string {\n\tmut b := strings.new_builder(0)\n\tmut prev_str := false\n" +
+			"\tfor i, x in xs {\n" + sep + "\t\tb.write_string(" + item + ")\n\t}\n\t_ = prev_str\n\treturn b.str()\n}\n"
+	}
+	return name + "(" + t.expr(args[0]) + ")"
+}
+
 // sprint mimics fmt.Sprint / Print spacing; ln selects Sprintln rules.
 func (t *pkgT) sprint(args []ast.Expr, ln bool) string {
 	if len(args) == 0 {
@@ -1655,7 +1705,7 @@ func (t *pkgT) dynTypeName(x string, tt types.Type) string {
 			if ptr[i] {
 				ct = types.NewPointer(nt)
 			}
-			if iface.Empty() && !anyNamedOk(nt) {
+			if iface.Empty() && !anyNamedArmOk(nt, ptr[i]) {
 				continue // V aliases cannot be told apart from their underlying type
 			}
 			b.WriteString("\tif " + t.ifaceTest("v", tt, ct) + " {\n\t\treturn " + vQuote(goTypeName(ct)) + "\n\t}\n")
@@ -1794,4 +1844,16 @@ func (t *pkgT) dynWrapper(ct types.Type, val string) string {
 		t.helpers[d] = b.String()
 	}
 	return "go2v.Any(" + w + "{v: " + val + "})"
+}
+
+// foreignFields reports `type T other.S`: the fields belong to another
+// package, whose V field names (renamed against its own methods) T's V
+// struct does not share.
+func foreignFields(tt types.Type, u *types.Struct) bool {
+	named, ok := tt.(*types.Named)
+	if !ok || u.NumFields() == 0 || named.Obj().Pkg() == nil {
+		return false
+	}
+	fp := u.Field(0).Pkg()
+	return fp != nil && fp != named.Obj().Pkg()
 }

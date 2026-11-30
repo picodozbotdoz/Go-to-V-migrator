@@ -189,7 +189,73 @@ func (t *pkgT) analyzeErrors() {
 			return true
 		})
 	}
+	// V bug: in a generic function that also holds a closure, `continue` or
+	// `break` inside an `or {}` block is rejected ("not within a loop") when
+	// the function is instantiated. Keep such candidates unfolded.
+	genRanges := t.findGenLitRanges()
+	t.genLitRanges = genRanges
+	inGenLit := func(c *errPattern) bool {
+		for _, r := range genRanges {
+			if c.ifs.Pos() >= r.lo && c.ifs.End() <= r.hi {
+				br := false
+				ast.Inspect(c.ifs.Body, func(n ast.Node) bool {
+					if _, ok := n.(*ast.FuncLit); ok {
+						return false
+					}
+					if b, ok := n.(*ast.BranchStmt); ok && (b.Tok == token.CONTINUE || b.Tok == token.BREAK) {
+						br = true
+					}
+					return !br
+				})
+				return br
+			}
+		}
+		return false
+	}
+	// named results: a `return a, b` inside the error body stores into
+	// them, so the error variable must stay a real V variable.
+	namedRes := map[types.Object]bool{}
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			var ft *ast.FuncType
+			switch x := n.(type) {
+			case *ast.FuncDecl:
+				ft = x.Type
+			case *ast.FuncLit:
+				ft = x.Type
+			}
+			if ft != nil && ft.Results != nil {
+				for _, fl := range ft.Results.List {
+					for _, nm := range fl.Names {
+						if o := t.info.Defs[nm]; o != nil {
+							namedRes[o] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	hasReturn := func(b *ast.BlockStmt) bool {
+		r := false
+		ast.Inspect(b, func(n ast.Node) bool {
+			if _, ok := n.(*ast.FuncLit); ok {
+				return false
+			}
+			if _, ok := n.(*ast.ReturnStmt); ok {
+				r = true
+			}
+			return !r
+		})
+		return r
+	}
 	for _, c := range cands {
+		if inGenLit(c) {
+			continue
+		}
+		if namedRes[c.errObj] && hasReturn(c.ifs.Body) && !t.isPropagateOnly(c.ifs.Body, c.errObj) {
+			continue
+		}
 		if c.ifs.Init != c.assign && t.bodyUsesNewVals(c) {
 			// The error body reads a value variable that `or {}` would
 			// itself define (`v := call() or { ...v... }` is not valid V),
@@ -369,4 +435,57 @@ func (t *pkgT) isZeroExpr(e ast.Expr) bool {
 		return true
 	}
 	return false
+}
+
+// inGenLitFunc reports whether n lies in a generic function that also holds
+// a closure (see analyzeErrors).
+func (t *pkgT) inGenLitFunc(n ast.Node) bool {
+	for _, r := range t.genLitRanges {
+		if n.Pos() >= r.lo && n.End() <= r.hi {
+			return true
+		}
+	}
+	return false
+}
+
+// posRange is a source span.
+type posRange struct{ lo, hi token.Pos }
+
+// findGenLitRanges lists generic functions that also hold a closure.
+func (t *pkgT) findGenLitRanges() []posRange {
+	var genRanges []posRange
+	for _, f := range t.files {
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			gen := fd.Type.TypeParams != nil
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				if _, ok := ast.Unparen(fd.Recv.List[0].Type).(*ast.IndexExpr); ok {
+					gen = true
+				}
+				if st, ok := fd.Recv.List[0].Type.(*ast.StarExpr); ok {
+					switch st.X.(type) {
+					case *ast.IndexExpr, *ast.IndexListExpr:
+						gen = true
+					}
+				}
+			}
+			if !gen {
+				continue
+			}
+			hasLit := false
+			ast.Inspect(fd.Body, func(n ast.Node) bool {
+				if _, ok := n.(*ast.FuncLit); ok {
+					hasLit = true
+				}
+				return !hasLit
+			})
+			if hasLit {
+				genRanges = append(genRanges, posRange{fd.Pos(), fd.End()})
+			}
+		}
+	}
+	return genRanges
 }

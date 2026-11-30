@@ -56,6 +56,12 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	if !ok || isErrorType(el) || types.IsInterface(el) {
 		return ""
 	}
+	if t.vType(el) == "strings.Builder" {
+		// *bytes.Buffer / *strings.Builder: V cannot hold its array alias
+		// in interfaces that get compared (alias == on arrays)
+		t.imports["go2v"] = true
+		return "go2v.Go2vPtrBoxBuilder"
+	}
 	if nt.TypeArgs().Len() == 0 && nt.TypeParams().Len() > 0 {
 		// uninstantiated generic origin: no concrete wrapper
 		return ""
@@ -94,12 +100,23 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	name := "Go2vPtrBox" + sb.String()
 	key := "pbox_" + name + "|" + opk.Path()
 	owner := t
+	local2 := local
+	inRequester := false
 	if opk != t.pkg {
-		name = t.modRef(opk) + "." + name
-		if ot := t.prog.pkgTOf(opk); ot != nil {
-			owner = ot
+		if t.typeArgsFrom(nt, opk) {
+			// a generic instance over this package's types: the owner
+			// may not import us (cycle), so the box lives here
+			inRequester = true
+			local2 = t.vType(nt)
+			key = "pbox_" + name + "|" + t.pkg.Path() + "|req"
+		} else {
+			name = t.modRef(opk) + "." + name
+			if ot := t.prog.pkgTOf(opk); ot != nil {
+				owner = ot
+			}
 		}
 	}
+	local = local2
 	if _, done := owner.helpers[key]; done {
 		return name
 	}
@@ -116,18 +133,21 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if !ok {
 			continue
 		}
-		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() {
-			continue // unexported foreign methods cannot be named
+		if inRequester && !m.Exported() {
+			continue
 		}
-		if t.skippedStdMethod(m) {
+		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
+			continue // unexported foreign methods cannot be named (promoted interface methods get pub forwarders)
+		}
+		if owner.skippedStdMethod(m) {
 			continue // excluded by skipFuncs: absent from the V type too
 		}
 		sig := m.Type().(*types.Signature)
-		params, args, pre, fok := t.forwardParams(sig, "b", m)
+		params, args, pre, fok := owner.forwardParams(sig, "b", m)
 		if !fok {
 			continue // method signatures referencing unmapped types
 		}
-		mut := t.forwardMut(m)
+		mut := owner.forwardMut(m)
 		recv := "(b " + stripMod(name) + ")"
 		if mut {
 			recv = "(mut b " + stripMod(name) + ")"
@@ -143,7 +163,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 				break
 			}
 			f := st2.Field(d)
-			path = append(path, t.objName(f))
+			path = append(path, owner.objName(f))
 			cur = f.Type()
 			if p2, pok := cur.(*types.Pointer); pok {
 				cur = p2.Elem()
@@ -160,11 +180,15 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		for _, s := range pre {
 			body += s + "\n"
 		}
-		body += "\t" + ret + strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")\n"
-		b.WriteString("fn " + recv + " " + t.objName(m) + "(" + params + ")" + t.resultString(sig) + " {\n" + body + "}\n")
+		body += "\t" + ret + strings.Join(path, ".") + "." + owner.objName(m) + "(" + args + ")\n"
+		b.WriteString("fn " + recv + " " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n" + body + "}\n")
 		if isStringMethod(m) {
 			b.WriteString("fn (b " + stripMod(name) + ") go2v_stringer() {}\n")
 		}
+	}
+	if types.Implements(types.NewPointer(nt), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
+		// the wrapper stands in for the pointer in IError too
+		b.WriteString("fn (b " + stripMod(name) + ") code() int {\n\treturn 0\n}\n")
 	}
 	owner.hoisted = append(owner.hoisted, b.String())
 	return name
@@ -242,7 +266,7 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 			return "", "", nil, false
 		}
 		variadic := sig.Variadic() && i == sig.Params().Len()-1
-		ty := t.vType(v.Type())
+		ty := t.paramVType(v.Type())
 		if variadic {
 			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
 		}
@@ -250,8 +274,8 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 		if v.Name() != "" && v.Name() != "_" {
 			nm = safeIdent(snake(v.Name()))
 		}
-		if nm == "" || nm == recvName {
-			nm = fmt.Sprintf("p%d_", i)
+		if nm == "" || nm == recvName || taken[nm] {
+			nm = fmt.Sprintf("p%d_", i) // (a and A both snake to a)
 		}
 		mut := ""
 		switch {
@@ -260,13 +284,14 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 			// declares this parameter mut (io.Reader.Read); a forwarder
 			// must match it to keep satisfying the interface
 			mut = "mut "
-		case t.copyParm[v]:
+		case t.copyParm[v.Origin()]:
 			// the method reassigns a copy; forwarding by value preserves
 			// its V contract, so no mut anywhere
-		case t.mutParam[v]:
+		case t.mutParam[v.Origin()]:
 			// the method takes the pointee by mutable value: deref
 			// pointer parameter types and mark both form and argument
-			if p, pok := v.Type().(*types.Pointer); pok && !variadic {
+			_, declPtr := v.Origin().Type().(*types.Pointer) // not a type param bound to a pointer
+			if p, pok := v.Type().(*types.Pointer); pok && declPtr && !variadic {
 				ty = t.vType(p.Elem())
 			}
 			mut = "mut "
@@ -529,6 +554,7 @@ func (t *pkgT) embeddedPath(sel *types.Selection) []string {
 		cur = p.Elem()
 	}
 	var segs []string
+	lastPtr := false
 	for d := 0; d < len(idx)-1; d++ {
 		st, ok := cur.Underlying().(*types.Struct)
 		if !ok || idx[d] >= st.NumFields() {
@@ -540,11 +566,13 @@ func (t *pkgT) embeddedPath(sel *types.Selection) []string {
 		}
 		segs = append(segs, t.objName(f))
 		cur = f.Type()
+		lastPtr = false
 		if p, ok := cur.(*types.Pointer); ok {
 			cur = p.Elem()
+			lastPtr = true
 		}
 	}
-	if f, ok := sel.Obj().(*types.Var); ok && !t.translatedPkg(f.Pkg()) {
+	if f, ok := sel.Obj().(*types.Var); ok && !t.translatedPkg(f.Pkg()) && !lastPtr {
 		return nil
 	}
 	return segs
@@ -566,7 +594,7 @@ func embedForwardersNeeded(st *types.Struct) bool {
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		if f.Embedded() {
-			if _, ok := f.Type().(*types.Pointer); ok || types.IsInterface(f.Type()) {
+			if isRefEmbed(f.Type()) {
 				return true
 			}
 		}
@@ -594,8 +622,8 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		if !ok {
 			continue
 		}
-		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() {
-			continue // foreign unexported methods cannot be named
+		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
+			continue // foreign unexported methods cannot be named (interface methods can)
 		}
 		if t.skippedStdMethod(m) {
 			continue // the base was skipped; do not forward to a missing fn
@@ -618,7 +646,7 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 				break
 			}
 			if f.Embedded() {
-				if _, isPtr := f.Type().(*types.Pointer); isPtr || types.IsInterface(f.Type()) {
+				if isRefEmbed(f.Type()) {
 					crossed = true
 				}
 			}
@@ -682,7 +710,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	}
 	body += "\t" + ret + call + "\n"
 	pub := ""
-	if m.Exported() {
+	if m.Exported() || types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
 		pub = "pub "
 	}
 	t.helpers[key] = fmt.Sprintf("%sfn %s %s %s {\n%s}\n", pub, recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
@@ -699,4 +727,40 @@ func (t *pkgT) forwardMut(m *types.Func) bool {
 		return t.stdMethodMut(m) || t.ifaceMethodMut(m)
 	}
 	return false
+}
+
+// typeArgsFrom reports whether nt is a generic instance whose type
+// arguments name a translated package other than opk (V modules may not
+// import each other in a cycle).
+func (t *pkgT) typeArgsFrom(nt *types.Named, opk *types.Package) bool {
+	found := false
+	var walk func(tt types.Type, depth int)
+	walk = func(tt types.Type, depth int) {
+		if found || depth > 8 || tt == nil {
+			return
+		}
+		switch x := tt.(type) {
+		case *types.Named:
+			if p := x.Obj().Pkg(); p != nil && p != opk && t.translatedPkg(p) && !t.stdPkg(p) {
+				found = true
+				return
+			}
+			for i := 0; i < x.TypeArgs().Len(); i++ {
+				walk(x.TypeArgs().At(i), depth+1)
+			}
+		case *types.Pointer:
+			walk(x.Elem(), depth+1)
+		case *types.Slice:
+			walk(x.Elem(), depth+1)
+		case *types.Array:
+			walk(x.Elem(), depth+1)
+		case *types.Map:
+			walk(x.Key(), depth+1)
+			walk(x.Elem(), depth+1)
+		}
+	}
+	for i := 0; i < nt.TypeArgs().Len(); i++ {
+		walk(nt.TypeArgs().At(i), 0)
+	}
+	return found
 }

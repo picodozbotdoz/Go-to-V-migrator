@@ -4,13 +4,22 @@
 // and live outside the mut section.
 module go_hash
 
+import go_io
+
 pub interface Hash {
-mut:
-	write(p []u8) !int
-	sum(b []u8) []u8
-	reset()
+	go_io.Writer // embedded so a Hash converts to io.Writer in V
 	size() int
 	block_size() int
+mut:
+	sum(b []u8) []u8
+	reset()
+}
+
+// Cloner is hash.Cloner (Go 1.25).
+pub interface Cloner {
+	Hash
+mut:
+	clone() !Cloner
 }
 
 pub interface Hash32 {

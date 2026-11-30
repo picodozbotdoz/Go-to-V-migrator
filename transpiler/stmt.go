@@ -166,6 +166,14 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.AssignStmt:
 		t.emitAssign(s)
 	case *ast.IncDecStmt:
+		if se, ok := ast.Unparen(s.X).(*ast.StarExpr); ok {
+			// *p++: V would read *(p++)
+			t.lvalue = true
+			x := t.expr(se.X)
+			t.lvalue = false
+			t.p("unsafe { (*%s)%s }", x, s.Tok.String())
+			return
+		}
 		if ix, ok := ast.Unparen(s.X).(*ast.IndexExpr); ok {
 			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
 				op := "+"
@@ -422,6 +430,12 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			return
 		}
 		// multi assignment
+		if len(s.Rhs) == 1 {
+			if pos := t.tupleErrPos(s.Rhs[0]); pos != nil {
+				t.emitTupleAssignErrV(s.Lhs, t.rawExpr(s.Rhs[0]), define, pos)
+				return
+			}
+		}
 		if define {
 			t.predeclareBoxed(s.Lhs)
 		}
@@ -537,7 +551,28 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		// e.g. fnv's s[1] ^= c): V has no `^=` and reads through the
 		// pointer need unsafe, so desugar to a plain assignment.
 		if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
+			if st, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
+				if _, isPtr := t.typeOf(st.X).Underlying().(*types.Pointer); isPtr && s.Tok != token.AND_NOT_ASSIGN {
+					// *p op= v: V modifies through a pointer only in unsafe
+					t.p("unsafe { %s %s %s }", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					return
+				}
+			}
 			if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
+				arrPtr := isArrayPtr(t.typeOf(ix.X))
+				if se, deref := ast.Unparen(ix.X).(*ast.StarExpr); deref && isArrayPtr(t.typeOf(se.X)) {
+					arrPtr = true
+				}
+				if arrPtr {
+					// p[i] op= v on *[N]T: renders as (*p)[i] op= v
+					t.p("%s %s %s", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					return
+				}
+				if _, deref := ast.Unparen(ix.X).(*ast.StarExpr); deref {
+					// (*p)[i] op= v: V indexes through a pointer only in unsafe
+					t.p("unsafe { %s[%s] %s %s }", t.expr(ix.X), t.expr(ix.Index), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					return
+				}
 				if p, ok2 := t.typeOf(ix.X).(*types.Pointer); ok2 {
 					if _, isArr := p.Elem().Underlying().(*types.Array); isArr {
 						l := t.expr(ix.X) + "[" + t.expr(ix.Index) + "]"
@@ -587,6 +622,9 @@ func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 
 // emitStore assigns val to an lvalue.
 func (t *pkgT) emitStore(l ast.Expr, val string) {
+	for strings.HasPrefix(val, "unsafe { unsafe { ") && strings.HasSuffix(val, " } }") {
+		val = val[len("unsafe { ") : len(val)-2] // V rejects nested unsafe
+	}
 	if t.pmapStore(l, val) {
 		return
 	}
@@ -709,12 +747,8 @@ func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) 
 	k := t.valueExpr(r.Index, mt.Key(), false)
 	vl, okl := s.Lhs[0], s.Lhs[1]
 	if _, pm := t.isPMap(mt); pm {
-		lv, lo := t.lhsName(vl, define), t.lhsName(okl, define)
-		op := "="
-		if define && (t.isNewDef(vl) || t.isNewDef(okl)) {
-			op = ":="
-		}
-		t.p("%s, %s %s %s.lookup(%s, %s)", lv, lo, op, m, k, t.zeroValue(mt.Elem()))
+		// (emitTupleAssign handles a mix of new and redeclared names)
+		t.emitTupleAssign([]ast.Expr{vl, okl}, m+".lookup("+k+", "+t.zeroValue(mt.Elem())+")", define)
 		return
 	}
 	okName := t.lhsName(okl, define)
@@ -836,10 +870,16 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		t.p("%s = IError(none)", errName)
 	}
 	onErr := ""
-	if errName != "" {
+	zeros := t.resultZeros(sig)
+	if t.mayPartial(call) {
+		t.imports["go2v"] = true
+		if errName != "" {
+			onErr = errName + " = go2v.partial_err(err); "
+		}
+		zeros = t.partialZeros(sig)
+	} else if errName != "" {
 		onErr = errName + " = err; "
 	}
-	zeros := t.resultZeros(sig)
 	orBlock := " or { " + onErr + zeros + " }"
 	if zeros == "" {
 		orBlock = " or { " + strings.TrimSuffix(onErr, "; ") + " }"
@@ -850,6 +890,10 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 	c := t.rawExpr(call)
 	if len(vals) == 0 {
 		t.p("%s%s", c, orBlock)
+		return
+	}
+	if pos := t.tupleErrPos(call); pos != nil {
+		t.emitTupleAssignErrV(vals, c+orBlock, define, pos)
 		return
 	}
 	t.emitTupleAssign(vals, c+orBlock, define)
@@ -892,6 +936,15 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 	if define && !anyNew {
 		define = false
 	}
+	if len(vals) == 1 {
+		if _, isStar := ast.Unparen(vals[0]).(*ast.StarExpr); isStar {
+			// *p = f() or {...}: V needs the deref store in unsafe
+			tmp := t.tmp("sv")
+			t.p("%s := %s", tmp, rhs)
+			t.emitStore(vals[0], tmp)
+			return
+		}
+	}
 	var names []string
 	for _, v := range vals {
 		names = append(names, t.lhsName(v, define))
@@ -921,27 +974,65 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 	define := as.Tok == token.DEFINE
 	c := t.rawExpr(call)
 	var rhs string
+	partial := t.mayPartial(call)
+	if partial {
+		t.imports["go2v"] = true
+	}
 	if t.isPropagateOnly(pat.ifs.Body, pat.errObj) {
-		rhs = t.stripTemplateOr(c) + "!"
+		if partial {
+			// strip the carried value: Go returned it zeroed here
+			rhs = t.stripTemplateOr(c) + " or { return go2v.partial_err(err) }"
+		} else {
+			rhs = t.stripTemplateOr(c) + "!"
+		}
 	} else {
 		saved := t.out
 		savedInd := t.ind
+		callPre := t.pre // statements the call needs go before it, not in the body
+		t.pre = nil
 		t.out = &bytes.Buffer{}
 		t.ind = savedInd + 1
 		if t.fn.errRename == nil {
 			t.fn.errRename = map[types.Object]string{}
 		}
 		t.fn.errRename[pat.errObj] = "err"
+		if partial {
+			pe := t.tmp("perr")
+			t.p("%s := go2v.partial_err(err)", pe)
+			t.fn.errRename[pat.errObj] = pe
+		}
 		t.stmtList(pat.ifs.Body.List)
 		delete(t.fn.errRename, pat.errObj)
 		body := t.out.String()
 		t.out = saved
 		t.ind = savedInd
+		t.pre = append(callPre, t.pre...)
 		rhs = c + " or {\n" + body + strings.Repeat("\t", savedInd) + "}"
 	}
 	if len(vals) == 0 {
 		t.p("%s", rhs)
 		return
+	}
+	if pos := t.tupleErrPos(call); pos != nil {
+		t.emitTupleAssignErrV(vals, rhs, define, pos)
+		return
+	}
+	if define && t.inGenLitFunc(as) {
+		// V bug: a closure capturing a variable whose declaration
+		// propagates (`q := f()!`) re-checks that expression inside the
+		// closure when the generic function is instantiated. Declare first.
+		any := false
+		for _, v := range vals {
+			if id, ok := v.(*ast.Ident); ok && t.isNewDef(v) {
+				if obj := t.info.Defs[id]; obj != nil && !t.boxed[obj] {
+					t.p("mut %s := %s", t.objName(obj), t.zeroValue(obj.Type()))
+					any = true
+				}
+			}
+		}
+		if any {
+			define = false
+		}
 	}
 	t.emitTupleAssign(vals, rhs, define)
 }
@@ -965,7 +1056,21 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 				t.info.Types[id] = types.TypeAndValue{Type: r.Type()}
 				lhs = append(lhs, id)
 			}
-			t.emitAssign(&ast.AssignStmt{Lhs: lhs, Tok: token.ASSIGN, Rhs: s.Results, TokPos: s.Pos()})
+			if len(lhs) > 1 && len(lhs) == len(s.Results) && !t.anyResultCall(s.Results) {
+				// evaluate into temps, then store one by one (V miscompiles
+				// `a, err = a, error(..)` tuple assignments)
+				var tmps []string
+				for i, r := range s.Results {
+					tmp := t.tmp("rv")
+					t.p("%s := %s", tmp, t.valueExpr(r, ctx.named[i].Type(), false))
+					tmps = append(tmps, tmp)
+				}
+				for i, l := range lhs {
+					t.emitStore(l, tmps[i])
+				}
+			} else {
+				t.emitAssign(&ast.AssignStmt{Lhs: lhs, Tok: token.ASSIGN, Rhs: s.Results, TokPos: s.Pos()})
+			}
 		}
 		ds := ctx.deferStack
 		t.p("for di_ := %s.len - 1; di_ >= 0; di_-- {", ds)
@@ -1020,11 +1125,18 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	if len(vs) > 0 {
 		retVals = "return " + strings.Join(vs, ", ")
 	}
+	partial := len(vs) > 0 && partialSig(sig) && isPartialReturn(t.info, results)
+	wrapErr := func(e string) string {
+		if !partial {
+			return e
+		}
+		return t.partialWrap(sig, vs, e)
+	}
 	switch t.errKind(errE) {
 	case errNil:
 		t.p("%s", retVals)
 	case errNonNil:
-		t.p("return %s", t.errExpr(errE))
+		t.p("return %s", wrapErr(t.errExpr(errE)))
 	case errCall:
 		// return x, validate()
 		if len(vs) == 0 {
@@ -1037,7 +1149,7 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	default:
 		e := t.expr(errE)
 		t.p("if %s !is none {", e)
-		t.p("\treturn %s", e)
+		t.p("\treturn %s", wrapErr(e))
 		t.p("}")
 		t.p("%s", retVals)
 	}
@@ -1195,6 +1307,10 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 	}
 	init, simpleInit := t.simpleStmt(s.Init)
 	post, simplePost := t.simpleStmt(s.Post)
+	if strings.Contains(init, "{") || strings.Contains(post, "{") {
+		// braces (a struct literal) in a V for header misparse
+		simpleInit = false
+	}
 	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost && lbl == "" {
 		// V's for-init must declare; hoist a plain assignment
 		t.p("%s", init)
@@ -1281,6 +1397,13 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	if p, ok := xt.(*types.Pointer); ok {
 		xt = p.Elem().Underlying()
 	}
+	if isIterSeq(t.typeOf(s.X)) {
+		// iter.Seq[T] is lowered to []T: the single Go var is the element
+		s2 := *s
+		s2.Key, s2.Value = nil, s.Key
+		s = &s2
+		xt = types.NewSlice(types.Unalias(t.typeOf(s.X)).(*types.Named).TypeArgs().At(0))
+	}
 	name := func(e ast.Expr) (string, string) {
 		// returns loop var name and optional prologue
 		if e == nil {
@@ -1314,6 +1437,11 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	k, kpro := name(s.Key)
 	v, vpro := name(s.Value)
 	x := t.expr(s.X)
+	if p, ok := t.typeOf(s.X).Underlying().(*types.Pointer); ok {
+		if _, isArr := p.Elem().Underlying().(*types.Array); isArr {
+			x = "(*" + x + ")[..]" // range over *[N]T walks the pointee
+		}
+	}
 	var prologue []string
 	if kpro != "" {
 		prologue = append(prologue, kpro)
@@ -1508,7 +1636,7 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 			if s.Tag == nil {
 				conds = append(conds, t.condOperand(e))
 			} else {
-				conds = append(conds, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
+				conds = append(conds, tag+" == "+parenIfBinary(e, t.valueExpr(e, t.typeOf(s.Tag), false)))
 			}
 		}
 		pre := t.pre
@@ -1571,7 +1699,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 			if s.Tag == nil {
 				cs = append(cs, t.condOperand(e))
 			} else {
-				cs = append(cs, tag+" == "+t.valueExpr(e, t.typeOf(s.Tag), false))
+				cs = append(cs, tag+" == "+parenIfBinary(e, t.valueExpr(e, t.typeOf(s.Tag), false)))
 			}
 		}
 		if len(cs) > 0 {
@@ -2138,6 +2266,15 @@ func (t *pkgT) tupleCallOnTarget(s *ast.AssignStmt) bool {
 // retValue renders a returned value. In V multi-returns, a pointer param
 // declared `mut x T` must be turned back into a reference explicitly.
 func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
+	if multi && isErrorType(rt) {
+		// V rejects IError inside a multi-return: box it (see resultString)
+		t.imports["go2v"] = true
+		v := "IError(none)"
+		if !t.info.Types[r].IsNil() {
+			v = t.errExpr(r)
+		}
+		return "go2v.ErrV{e: " + v + "}"
+	}
 	if _, isPtr := rt.(*types.Pointer); isPtr && multi && t.derefdIdent(r) {
 		return "unsafe { " + t.vType(rt) + "(voidptr(&" + t.expr(r) + ")) }"
 	}
@@ -2148,6 +2285,12 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 				t.imports["go2v"] = true
 				return "go2v.cp(" + t.expr(id) + ")"
 			}
+		}
+	}
+	if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil && t.fn.sig.Recv() != nil {
+		if _, isPtr := rt.(*types.Pointer); isPtr && t.info.Uses[id] == t.fn.sig.Recv() {
+			// V refuses returning a pointer receiver of a non-@[heap] type
+			return "unsafe { " + t.expr(id) + " }"
 		}
 	}
 	return t.valueExpr(r, rt, false)
@@ -2251,4 +2394,84 @@ func anySliceExpr(es []ast.Expr) bool {
 		})
 	}
 	return found
+}
+
+// parenIfBinary parenthesizes v, the rendering of e, when e is a binary
+// expression: `switch true { case c == '_': }` must compare true == (c == '_').
+func parenIfBinary(e ast.Expr, v string) string {
+	if _, ok := ast.Unparen(e).(*ast.BinaryExpr); ok {
+		return "(" + v + ")"
+	}
+	return v
+}
+
+// anyResultCall reports whether one of es is a call returning a V result
+// (those need the assignment lowering's or-blocks).
+func (t *pkgT) anyResultCall(es []ast.Expr) bool {
+	for _, e := range es {
+		if t.isResultCall(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// tupleErrPos reports, for a call returning a V tuple, which tuple slots
+// hold a boxed error (go2v.ErrV); nil when none do.
+func (t *pkgT) tupleErrPos(call ast.Expr) []bool {
+	c, ok := ast.Unparen(call).(*ast.CallExpr)
+	if !ok {
+		return nil
+	}
+	tv, ok := t.info.Types[c.Fun]
+	if !ok || tv.IsType() || tv.Type == nil {
+		return nil
+	}
+	sig, ok := tv.Type.Underlying().(*types.Signature)
+	if !ok {
+		return nil
+	}
+	n := sig.Results().Len()
+	if isResultSig(sig) {
+		n--
+	}
+	if n < 2 {
+		return nil
+	}
+	var pos []bool
+	any := false
+	for i := 0; i < n; i++ {
+		e := isErrorType(sig.Results().At(i).Type())
+		pos = append(pos, e)
+		any = any || e
+	}
+	if !any {
+		return nil
+	}
+	return pos
+}
+
+// emitTupleAssignErrV destructures a tuple whose error slots are boxed.
+func (t *pkgT) emitTupleAssignErrV(vals []ast.Expr, rhs string, define bool, pos []bool) {
+	var tmps []string
+	for i := range vals {
+		if i < len(pos) && !pos[i] {
+			if id, ok := vals[i].(*ast.Ident); ok && id.Name == "_" {
+				tmps = append(tmps, "_")
+				continue
+			}
+		}
+		tmps = append(tmps, t.tmp("tv"))
+	}
+	t.p("%s := %s", strings.Join(tmps, ", "), rhs)
+	for i, v := range vals {
+		if tmps[i] == "_" {
+			continue
+		}
+		val := tmps[i]
+		if i < len(pos) && pos[i] {
+			val += ".e"
+		}
+		t.emitTupleAssign([]ast.Expr{v}, val, define && t.isNewDef(v))
+	}
 }

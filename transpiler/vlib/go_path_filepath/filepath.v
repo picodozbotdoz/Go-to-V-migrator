@@ -379,3 +379,29 @@ pub fn split_list(path string) []string {
 pub fn volume_name(path string) string {
 	return ''
 }
+
+// eval_symlinks is filepath.EvalSymlinks (via realpath; the result is
+// absolute when path is, relative paths come back absolute too).
+pub fn eval_symlinks(path string) !string {
+	if !os.exists(path) {
+		return error('lstat ${path}: no such file or directory')
+	}
+	return os.real_path(path)
+}
+
+// is_local is filepath.IsLocal (Unix rules).
+pub fn is_local(path string) bool {
+	if is_abs(path) || path == '' {
+		return false
+	}
+	hasdots := path.contains('..')
+	if !hasdots {
+		return true
+	}
+	for p in path.split('/') {
+		if p == '..' {
+			return clean(path) != '..' && !clean(path).starts_with('../')
+		}
+	}
+	return true
+}

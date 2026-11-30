@@ -185,3 +185,6 @@ pub fn unwrap(e IError) IError {
 	}
 	return IError(none)
 }
+
+// err_unsupported is errors.ErrUnsupported.
+pub const err_unsupported = new('unsupported operation')

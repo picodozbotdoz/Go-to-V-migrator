@@ -104,7 +104,7 @@ pub fn (mut w WaitGroup) wait() {
 // Pool mirrors sync.Pool's observable ordering: Put fills the private slot
 // when empty and pushes to shared otherwise; Get drains the private slot
 // first, then pops shared (LIFO), and returns the nil interface sentinel
-// when empty (Go's New option is not supported). Everything is guarded by
+// when empty (or New's result when New is set). Everything is guarded by
 // a mutex; Go's per-P caches and victim GC have no observable effect on
 // deterministic programs. Put(nil) is ignored, as in Go.
 pub struct Pool {
@@ -113,6 +113,8 @@ mut:
 	private     go2v.Any
 	items       []go2v.Any
 	mu          sync.Mutex
+pub mut:
+	new fn () go2v.Any = unsafe { nil }
 }
 
 pub fn (mut p Pool) get() go2v.Any {
@@ -126,6 +128,9 @@ pub fn (mut p Pool) get() go2v.Any {
 	}
 	if p.items.len > 0 {
 		return p.items.pop()
+	}
+	if p.new != unsafe { nil } {
+		return p.new()
 	}
 	return go2v.Any(go2v.Nil{})
 }
@@ -264,6 +269,21 @@ pub fn (mut m Map_) load_or_store(k go2v.Any, v go2v.Any) (go2v.Any, bool) {
 	return v, false
 }
 
+// swap is Map.Swap: stores v and returns the previous value, if any.
+pub fn (mut m Map_) swap(k go2v.Any, v go2v.Any) (go2v.Any, bool) {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	prev := m.m[sk] or { go2v.Any(go2v.Nil{}) }
+	loaded := sk in m.m
+	m.m[sk] = v
+	m.keys[sk] = k
+	return prev, loaded
+}
+
 pub fn (mut m Map_) load_and_delete(k go2v.Any) (go2v.Any, bool) {
 	m.mu.lock()
 	defer {
@@ -313,6 +333,8 @@ mut:
 pub struct Cond {
 mut:
 	c sync.Cond
+pub mut:
+	l Locker = Locker(&Mutex{})
 }
 
 pub fn new_cond(l Locker) &Cond {
@@ -325,6 +347,7 @@ pub fn new_cond(l Locker) &Cond {
 	mp := go2v.unref2[Locker, Mutex](l)
 	return &Cond{
 		c: sync.new_cond(&mp.m)
+		l: l
 	}
 }
 

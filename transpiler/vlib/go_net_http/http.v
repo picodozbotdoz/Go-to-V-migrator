@@ -5,6 +5,7 @@
 module go_net_http
 
 import strings
+import os
 import net.http as vhttp
 import go2v
 import go_io
@@ -877,10 +878,43 @@ pub mut:
 	disable_keep_alives     bool
 	disable_compression     bool
 	force_attempt_http2     bool
+	proxy                   ?fn (&Request) !&go_net_url.URL
 }
 
 pub fn (mut t Transport) round_trip(r &Request) !&Response {
+	if pf := t.proxy {
+		if u := pf(r) {
+			if !isnil(u) {
+				return do_fetch_proxy(r, 0, u.str())
+			}
+		}
+	}
 	return do_fetch(r, 0)
+}
+
+// proxy_url is http.ProxyURL: a Proxy func that always returns u.
+pub fn proxy_url(u &go_net_url.URL) fn (&Request) !&go_net_url.URL {
+	return fn [u] (r &Request) !&go_net_url.URL {
+		return u
+	}
+}
+
+// proxy_from_environment is http.ProxyFromEnvironment (HTTPS_PROXY /
+// HTTP_PROXY, lower-case variants too; NO_PROXY is not consulted).
+pub fn proxy_from_environment(r &Request) !&go_net_url.URL {
+	https := r.url.scheme == 'https'
+	mut v := ''
+	keys := if https { ['HTTPS_PROXY', 'https_proxy'] } else { ['HTTP_PROXY', 'http_proxy'] }
+	for k in keys {
+		v = os.getenv(k)
+		if v != '' {
+			break
+		}
+	}
+	if v == '' {
+		return unsafe { nil }
+	}
+	return go_net_url.parse(v)
 }
 
 pub fn (mut t Transport) close_idle_connections() {
@@ -919,11 +953,18 @@ fn method_title(m string) string {
 }
 
 fn do_fetch(r &Request, timeout go_time.Duration_) !&Response {
+	return do_fetch_proxy(r, timeout, '')
+}
+
+fn do_fetch_proxy(r &Request, timeout go_time.Duration_, proxy string) !&Response {
 	mut cfg := vhttp.FetchConfig{
 		url:            r.url.str()
 		method:         vhttp.method_from_str(r.method)
 		allow_redirect: true
 		user_agent:     'Go-http-client/1.1'
+	}
+	if proxy != '' {
+		cfg.proxy = vhttp.new_http_proxy(proxy)!
 	}
 	if timeout > 0 {
 		cfg.read_timeout = i64(timeout)

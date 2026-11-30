@@ -30,7 +30,7 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 		return nil, false
 	}
 	switch m.Key().Underlying().(type) {
-	case *types.Pointer, *types.Interface, *types.Struct:
+	case *types.Pointer, *types.Interface, *types.Struct, *types.Array:
 		return m, true
 	}
 	if t.prog.refMaps[types.TypeString(m, nil)] {
@@ -558,6 +558,12 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 			f := u.Field(j)
 			if !f.Exported() && f.Pkg() != nil && f.Pkg() != t.pkg {
 				return // V cannot read another package's unexported fields
+			}
+			switch f.Type().Underlying().(type) {
+			case *types.Chan, *types.Pointer:
+				// identity, as Go compares them
+				parts = append(parts, "'${voidptr(k."+t.objName(f)+")}'+'\\x1f'")
+				continue
 			}
 			parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
 		}
