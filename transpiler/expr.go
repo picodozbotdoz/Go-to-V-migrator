@@ -785,6 +785,10 @@ func (t *pkgT) needImportsFor(v string) {
 func (t *pkgT) unary(x *ast.UnaryExpr) string {
 	switch x.Op {
 	case token.AND:
+		if obj, ok := t.foreignGlobalObj(x.X); ok {
+			// &pkg.Var of another module's __global: its address accessor
+			return "unsafe { &" + t.vType(obj.Type()) + "(" + t.modRef(obj.Pkg()) + ".go2v_g_" + t.objName(obj) + "_ptr()) }"
+		}
 		if cl, ok := x.X.(*ast.CompositeLit); ok {
 			if ty := t.typeOf(cl); ty != nil && t.vType(ty) == "strings.Builder" {
 				// &bytes.Buffer{} / &strings.Builder{}: V's Builder is an
@@ -865,7 +869,14 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		_, rp := rt.Underlying().(*types.Pointer)
 		if lp && rp {
 			// V's == on references compares the pointees; Go compares addresses
-			return "voidptr(" + t.expr(x.X) + ") " + x.Op.String() + " voidptr(" + t.expr(x.Y) + ")"
+			ptrOf := func(e ast.Expr) string {
+				v := t.expr(e)
+				if strings.HasPrefix(v, "&") {
+					v = "unsafe { " + v + " }" // V: `&a` of a param might be on the stack
+				}
+				return "voidptr(" + v + ")"
+			}
+			return ptrOf(x.X) + " " + x.Op.String() + " " + ptrOf(x.Y)
 		}
 	}
 	l := t.operand(x.X, rt, x.Op)
@@ -2174,12 +2185,39 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	body := t.out.String()
 	t.fn, t.out, t.ind = saved, savedOut, savedInd
 	gen := ""
-	if len(caps) > 0 {
-		// V treats closures inside generic functions as non-generic unless
-		// they list the type parameters they use: fn [caps] [T, U] (...)
-		if tps := funcLitTypeParams(t.info, fl); len(tps) > 0 {
-			gen = "[" + strings.Join(tps, ", ") + "] "
+	// V treats closures inside generic functions as non-generic unless
+	// they list the type parameters they use: fn [caps] [T, U] (...)
+	if tps := funcLitTypeParams(t.info, fl); len(tps) > 0 {
+		gen = "[" + strings.Join(tps, ", ") + "] "
+		if len(caps) == 0 {
+			// `fn [] [T]` does not parse: capture a dummy
+			gc := t.tmp("gc")
+			savedPre = append(savedPre, gc+" := 0")
+			caps = []string{gc}
 		}
+		// V's C backend only declares generic instances a generic closure
+		// uses when the enclosing body mentions them too
+		seenInst := map[string]bool{}
+		ast.Inspect(fl.Body, func(n ast.Node) bool {
+			e, ok := n.(ast.Expr)
+			if !ok {
+				return true
+			}
+			tt := t.typeOf(e)
+			if tt == nil {
+				return true
+			}
+			tt = derefType(tt)
+			if nt, ok := tt.(*types.Named); ok && nt.TypeArgs().Len() > 0 && hasTypeParam(nt) && !types.IsInterface(nt) {
+				if _, isSt := nt.Underlying().(*types.Struct); isSt {
+					if vt := t.vType(nt); !seenInst[vt] {
+						seenInst[vt] = true
+						savedPre = append(savedPre, "_ := unsafe { &"+vt+"(nil) }")
+					}
+				}
+			}
+			return true
+		})
 	}
 	lit := "fn " + capList(caps) + gen + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
 	t.pre = savedPre
@@ -2260,7 +2298,7 @@ func (t *pkgT) shimMutCall(c *ast.CallExpr) bool {
 	}
 	if !t.isShim(f.Pkg().Path()) {
 		// mapped interfaces listed explicitly (io/fs.File.Read)
-		if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil && f.Pkg().Path() == "io/fs" {
+		if sig, ok := f.Type().(*types.Signature); ok && sig.Recv() != nil {
 			if named, ok := derefType(sig.Recv().Type()).(*types.Named); ok {
 				return stdMutCalls[f.Pkg().Path()+"."+named.Obj().Name()+"."+f.Name()]
 			}

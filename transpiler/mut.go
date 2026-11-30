@@ -604,6 +604,12 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 		}
 		if t.mutParam[p] {
 			markContent(a)
+			if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if ix, ok := ast.Unparen(u.X).(*ast.IndexExpr); ok {
+					// f(&s[i]) with f's param mut: rendered `mut s[i]`
+					markContent(ix.X)
+				}
+			}
 		}
 	}
 }

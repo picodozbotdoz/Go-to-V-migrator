@@ -2251,7 +2251,8 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 			// immutable V parameter (e.g. *T written through unsafe deref)
 		} else if _, isSl := obj.Type().Underlying().(*types.Slice); isSl && isParam && t.copyParm[obj] && !t.writesIn(n, obj) {
 			// read-only capture (V mis-derefs mut slice captures in nested closures)
-		} else if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] {
+		} else if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] || (isParam && isDuckParam(v)) {
+			// (duck params are `mut` copies: their methods may need it)
 			name = "mut " + name
 		}
 		caps = append(caps, name)

@@ -89,6 +89,10 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		return v
 	}
 	if fromNil == "" {
+		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && t.vType(from) == "go2v.FsFile" {
+			// go2v cannot embed go_io interfaces: enumerate implementers
+			return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+		}
 		if toV := t.vType(to); t.nilIface(to) == "" && toV != t.vType(from) && toV != "go2v.Any" && !isErrorType(to) && !strings.HasPrefix(v, toV+"(") {
 			// shim to shim interface (hash.Hash -> io.Writer): V casts
 			// to an embedded interface

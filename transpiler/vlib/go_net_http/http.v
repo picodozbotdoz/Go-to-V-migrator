@@ -950,7 +950,11 @@ pub mut:
 	transport      RoundTripper = RoundTripper(unsafe { nil })
 	timeout        go_time.Duration_
 	check_redirect fn (&Request, []&Request) ! = unsafe { nil }
+	jar            CookieJar   = CookieJar(unsafe { nil }) // carried, not consulted
 }
+
+// CookieJar is http.CookieJar (cookies are not managed by this shim).
+pub interface CookieJar {}
 
 __global default_client = &Client{}
 

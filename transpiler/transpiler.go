@@ -1385,6 +1385,10 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 				t.p("\treturn %s", t.objName(obj))
 				t.p("}")
 				t.p("")
+				t.p("pub fn go2v_g_%s_ptr() voidptr {", t.objName(obj)) // V rejects &[]T results
+				t.p("\treturn &%s", t.objName(obj))
+				t.p("}")
+				t.p("")
 				t.p("pub fn go2v_g_%s_set(v %s) {", t.objName(obj), gt)
 				_, isMap := obj.Type().Underlying().(*types.Map)
 				_, isPtr := obj.Type().Underlying().(*types.Pointer)
