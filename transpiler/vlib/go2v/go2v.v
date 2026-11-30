@@ -2152,3 +2152,472 @@ pub fn non_nil[T](a []T) []T {
 	}
 	return a
 }
+
+// log_print writes a line in the standard log format (LstdFlags) to stderr.
+pub fn log_print(msg string) {
+	t := time.now()
+	mut line := '${t.year:04d}/${t.month:02d}/${t.day:02d} ${t.hour:02d}:${t.minute:02d}:${t.second:02d} ' + msg
+	if !line.ends_with('\n') {
+		line += '\n'
+	}
+	eprint(line)
+}
+
+pub fn log_fatal(msg string) {
+	log_print(msg)
+	exit(1)
+}
+
+pub fn log_panic(msg string) {
+	log_print(msg)
+	panic(msg)
+}
+
+// debug_stack stands in for runtime/debug.Stack: V has no goroutine traces.
+pub fn debug_stack() []u8 {
+	return 'goroutine 1 [running]:\n\t(stack trace unavailable in go2v)\n'.bytes()
+}
+
+// ---- os.File: an unbuffered file descriptor, like Go's *os.File ----
+
+fn C.open(&char, int, ...int) int
+fn C.close(int) int
+fn C.read(int, voidptr, usize) isize
+fn C.write(int, voidptr, usize) isize
+fn C.fsync(int) int
+fn C.fchmod(int, u32) int
+fn C.lseek(int, i64, int) i64
+fn C.getpid() int
+fn C.rename(&char, &char) int
+
+pub const o_rdonly = 0
+pub const o_wronly = 1
+pub const o_rdwr = 2
+pub const o_create = 0o100
+pub const o_excl = 0o200
+pub const o_trunc = 0o1000
+pub const o_append = 0o2000
+pub const o_sync = 0o4010000
+
+@[heap]
+pub struct File {
+pub mut:
+	fd     int
+	name   string
+	closed bool
+}
+
+// errno_text is strerror in Go's spelling (lowercase first letter).
+fn errno_text() string {
+	m := os.posix_get_error_msg(C.errno)
+	if m.len > 0 && m[0] >= `A` && m[0] <= `Z` {
+		return m[..1].to_lower() + m[1..]
+	}
+	return m
+}
+
+fn path_err(op string, path string) IError {
+	return error('${op} ${path}: ${errno_text()}')
+}
+
+pub fn os_open_file(name string, flag int, perm u32) !&File {
+	fd := C.open(&char(name.str), flag | 0o2000000, int(perm)) // O_CLOEXEC
+	if fd < 0 {
+		return path_err('open', name)
+	}
+	return &File{
+		fd:   fd
+		name: name
+	}
+}
+
+pub fn os_open(name string) !&File {
+	return os_open_file(name, o_rdonly, 0)
+}
+
+pub fn os_create(name string) !&File {
+	return os_open_file(name, o_rdwr | o_create | o_trunc, 0o666)
+}
+
+// os_create_temp follows os.CreateTemp: the last `*` in pattern is replaced
+// by a random string (appended when there is none).
+pub fn os_create_temp(dir string, pattern string) !&File {
+	d := if dir == '' { os.temp_dir() } else { dir }
+	mut prefix := pattern
+	mut suffix := ''
+	if i := pattern.last_index('*') {
+		prefix = pattern[..i]
+		suffix = pattern[i + 1..]
+	}
+	for try in 0 .. 10000 {
+		r := (u64(time.now().unix_nano()) + u64(try) * 7919) % 4294967296
+		name := os.join_path(d, prefix + r.str() + suffix)
+		f := os_open_file(name, o_rdwr | o_create | o_excl, 0o600) or {
+			if err.msg().ends_with('file exists') {
+				continue
+			}
+			return err
+		}
+		return f
+	}
+	return error('open ${os.join_path(d, pattern)}: file exists')
+}
+
+pub fn stdin_file() &File {
+	return &File{
+		fd:   0
+		name: '/dev/stdin'
+	}
+}
+
+pub fn stdout_file() &File {
+	return &File{
+		fd:   1
+		name: '/dev/stdout'
+	}
+}
+
+pub fn stderr_file() &File {
+	return &File{
+		fd:   2
+		name: '/dev/stderr'
+	}
+}
+
+fn (f &File) check(op string) ! {
+	if isnil(f) {
+		return error('invalid argument')
+	}
+	if f.closed {
+		return error('${op} ${f.name}: file already closed')
+	}
+}
+
+pub fn (f &File) name() string {
+	return f.name
+}
+
+pub fn (f &File) fd() u64 {
+	return u64(f.fd)
+}
+
+pub fn (mut f File) read(mut p []u8) !int {
+	f.check('read')!
+	if p.len == 0 {
+		return 0
+	}
+	n := C.read(f.fd, p.data, usize(p.len))
+	if n < 0 {
+		return path_err('read', f.name)
+	}
+	if n == 0 {
+		return error('EOF')
+	}
+	return int(n)
+}
+
+pub fn (mut f File) write(p []u8) !int {
+	f.check('write')!
+	mut off := 0
+	for off < p.len {
+		n := C.write(f.fd, unsafe { &u8(p.data) + off }, usize(p.len - off))
+		if n < 0 {
+			return path_err('write', f.name)
+		}
+		off += int(n)
+	}
+	return off
+}
+
+pub fn (mut f File) write_string(s string) !int {
+	return f.write(s.bytes())
+}
+
+pub fn (mut f File) seek(offset i64, whence int) !i64 {
+	f.check('seek')!
+	r := C.lseek(f.fd, offset, whence)
+	if r < 0 {
+		return path_err('seek', f.name)
+	}
+	return r
+}
+
+pub fn (mut f File) sync() ! {
+	f.check('sync')!
+	if C.fsync(f.fd) != 0 {
+		return path_err('sync', f.name)
+	}
+}
+
+pub fn (mut f File) chmod(mode u32) ! {
+	f.check('chmod')!
+	if C.fchmod(f.fd, mode & 0o7777) != 0 {
+		return path_err('chmod', f.name)
+	}
+}
+
+pub fn (mut f File) close() ! {
+	if isnil(f) {
+		return error('invalid argument')
+	}
+	if f.closed {
+		return error('close ${f.name}: file already closed')
+	}
+	f.closed = true
+	if C.close(f.fd) != 0 {
+		return path_err('close', f.name)
+	}
+}
+
+pub fn getpid() int {
+	return C.getpid()
+}
+
+pub fn os_rename(from string, to string) ! {
+	if C.rename(&char(from.str), &char(to.str)) != 0 {
+		return error('rename ${from} ${to}: ${errno_text()}')
+	}
+}
+
+pub fn user_home_dir() !string {
+	h := os.getenv('HOME')
+	if h == '' {
+		return error('\$HOME is not defined')
+	}
+	return h
+}
+
+// ---- io/fs.FileInfo, io/fs.DirEntry and FileMode ----
+
+pub const mode_dir = u32(1) << 31
+pub const mode_symlink = u32(1) << 27
+pub const mode_device = u32(1) << 26
+pub const mode_named_pipe = u32(1) << 25
+pub const mode_socket = u32(1) << 24
+pub const mode_char_device = u32(1) << 21
+pub const mode_type = mode_dir | mode_symlink | u32(1) << 25 | u32(1) << 24 | u32(1) << 26 | u32(1) << 21 | u32(1) << 19
+
+pub struct FileInfo {
+pub:
+	name       string
+	size       i64
+	mode       u32
+	mtime_sec  i64
+	mtime_nsec i64
+}
+
+pub fn (fi FileInfo) is_dir() bool {
+	return fi.mode & mode_dir != 0
+}
+
+pub struct DirEntry {
+pub:
+	name string
+	mode u32 // type bits only, like Go's DirEntry.Type
+	path string
+}
+
+pub fn (d DirEntry) is_dir() bool {
+	return d.mode & mode_dir != 0
+}
+
+pub fn (d DirEntry) info() !FileInfo {
+	return os_lstat(d.path)
+}
+
+fn go_mode(st os.Stat) u32 {
+	mut m := st.mode & 0o777
+	match st.get_filetype() {
+		.directory { m |= mode_dir }
+		.symbolic_link { m |= mode_symlink }
+		.block_device { m |= mode_device }
+		.character_device { m |= mode_device | mode_char_device }
+		.fifo { m |= mode_named_pipe }
+		.socket { m |= mode_socket }
+		else {}
+	}
+	if st.mode & 0o4000 != 0 {
+		m |= u32(1) << 23
+	}
+	if st.mode & 0o2000 != 0 {
+		m |= u32(1) << 22
+	}
+	if st.mode & 0o1000 != 0 {
+		m |= u32(1) << 20
+	}
+	return m
+}
+
+fn base_name(path string) string {
+	mut p := path
+	for p.len > 1 && p.ends_with('/') {
+		p = p[..p.len - 1]
+	}
+	if i := p.last_index('/') {
+		if p.len > 1 {
+			return p[i + 1..]
+		}
+	}
+	return p
+}
+
+fn info_of(path string, st os.Stat) FileInfo {
+	return FileInfo{
+		name:      base_name(path)
+		size:      i64(st.size)
+		mode:      go_mode(st)
+		mtime_sec: st.mtime
+	}
+}
+
+pub fn os_stat(path string) !FileInfo {
+	st := os.stat(path) or { return error('stat ${path}: ${errno_text()}') }
+	return info_of(path, st)
+}
+
+pub fn os_lstat(path string) !FileInfo {
+	st := os.lstat(path) or { return error('lstat ${path}: ${errno_text()}') }
+	return info_of(path, st)
+}
+
+pub fn (f &File) stat() !FileInfo {
+	f.check('stat')!
+	return os_stat(f.name)
+}
+
+pub fn os_read_dir(dir string) ![]DirEntry {
+	if !os.is_dir(dir) {
+		if !os.exists(dir) {
+			return error('open ${dir}: no such file or directory')
+		}
+		return error('readdirent ${dir}: not a directory')
+	}
+	mut names := os.ls(dir) or { return error('open ${dir}: ${errno_text()}') }
+	names.sort()
+	mut out := []DirEntry{cap: names.len}
+	for n in names {
+		p := os.join_path(dir, n)
+		mut m := u32(0)
+		if st := os.lstat(p) {
+			m = go_mode(st) & mode_type
+		}
+		out << DirEntry{
+			name: n
+			mode: m
+			path: p
+		}
+	}
+	return out
+}
+
+// file_mode_str is FileMode.String: type letters then rwx bits.
+pub fn file_mode_str(m u32) string {
+	letters := 'dalTLDpSugct?'
+	mut b := []u8{}
+	for i, c in letters {
+		if m & (u32(1) << (31 - i)) != 0 {
+			b << c
+		}
+	}
+	if b.len == 0 {
+		b << `-`
+	}
+	rwx := 'rwxrwxrwx'
+	for i, c in rwx {
+		if m & (u32(1) << (8 - i)) != 0 {
+			b << c
+		} else {
+			b << `-`
+		}
+	}
+	return b.bytestr()
+}
+
+fn C.mkdir(&char, u32) int
+
+// write_file is os.WriteFile: perm (before umask) applies to new files.
+pub fn write_file(name string, data []u8, perm u32) ! {
+	mut f := os_open_file(name, o_wronly | o_create | o_trunc, perm)!
+	f.write(data) or {
+		f.close() or {}
+		return err
+	}
+	f.close()!
+}
+
+pub fn mkdir(path string, perm u32) ! {
+	if C.mkdir(&char(path.str), perm) != 0 {
+		return error('mkdir ${path}: ${errno_text()}')
+	}
+}
+
+// mkdir_all is os.MkdirAll: nil when path already is a directory.
+pub fn mkdir_all(path string, perm u32) ! {
+	if os.is_dir(path) {
+		return
+	}
+	if os.exists(path) {
+		return error('mkdir ${path}: not a directory')
+	}
+	mut p := path
+	for p.len > 1 && p.ends_with('/') {
+		p = p[..p.len - 1]
+	}
+	if i := p.last_index('/') {
+		if i > 0 {
+			mkdir_all(p[..i], perm)!
+		}
+	}
+	mkdir(p, perm) or {
+		if os.is_dir(p) {
+			return
+		}
+		return err
+	}
+}
+
+// Stringer is fmt.Stringer (Go String methods translate to str).
+pub interface Stringer {
+	str() string
+	go2v_stringer() // see stringerOnly in transpiler.go
+}
+
+// parse_hex reads a hexadecimal count (HTTP chunk sizes); -1 when invalid.
+pub fn parse_hex(s string) i64 {
+	if s.len == 0 {
+		return -1
+	}
+	mut n := i64(0)
+	for c in s {
+		d := if c >= `0` && c <= `9` {
+			i64(c - `0`)
+		} else if c >= `a` && c <= `f` {
+			i64(c - `a` + 10)
+		} else if c >= `A` && c <= `F` {
+			i64(c - `A` + 10)
+		} else {
+			return -1
+		}
+		n = n * 16 + d
+	}
+	return n
+}
+
+// constant_time_compare is crypto/subtle.ConstantTimeCompare.
+pub fn constant_time_compare(x []u8, y []u8) int {
+	if x.len != y.len {
+		return 0
+	}
+	mut v := u8(0)
+	for i in 0 .. x.len {
+		v |= x[i] ^ y[i]
+	}
+	return if v == 0 { 1 } else { 0 }
+}
+
+// maps_copy is maps.Copy.
+pub fn maps_copy[K, V](mut dst map[K]V, src map[K]V) {
+	for k, v in src {
+		dst[k] = v
+	}
+}

@@ -139,7 +139,15 @@ func TranspileDir(dir string) (*Result, error) {
 		return nil, err
 	}
 	res := &Result{Files: map[string]string{}}
-	addShim := func(vmod string) error {
+	// addShim copies a vlib module, plus the vlib modules it imports (a
+	// shim may build on another, e.g. net/netip on go_net), once each.
+	shimAdded := map[string]bool{}
+	var addShim func(vmod string) error
+	addShim = func(vmod string) error {
+		if shimAdded[vmod] {
+			return nil
+		}
+		shimAdded[vmod] = true
 		ents, err := fs.ReadDir(vlib, "vlib/"+vmod)
 		if err != nil {
 			return err
@@ -150,6 +158,14 @@ func TranspileDir(dir string) (*Result, error) {
 				return err
 			}
 			res.Files[vmod+"/"+e.Name()] = string(b)
+			for _, ln := range strings.Split(string(b), "\n") {
+				f := strings.Fields(ln)
+				if len(f) >= 2 && f[0] == "import" && f[1] != vmod && hasShim(f[1]) {
+					if err := addShim(f[1]); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		return nil
 	}
@@ -181,6 +197,16 @@ func TranspileDir(dir string) (*Result, error) {
 	// Exported package variables become V `__global`s, which V cannot make
 	// pub: cross-module reads go through pub accessor functions.
 	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeShim {
+			// shims opt in by defining the getter (e.g. http.DefaultClient)
+			scope := pk.Types.Scope()
+			for _, nm := range scope.Names() {
+				if v, ok := scope.Lookup(nm).(*types.Var); ok && ast.IsExported(nm) && shimHasFn(pk.VMod, "go2v_g_"+safeIdent(snake(nm))) {
+					prog.globalFns[v] = true
+				}
+			}
+			continue
+		}
 		if pk.Mode != modeTranslate {
 			continue
 		}
@@ -312,7 +338,7 @@ func (t *pkgT) findSlicedArrays() {
 // loweredArray reports whether this anonymous fixed array must become a
 // V slice (see findSlicedArrays).
 func (t *pkgT) loweredArray(x *types.Array) bool {
-	return t.slicedArrays[types.TypeString(x, nil)]
+	return x.Len() == 0 || t.slicedArrays[types.TypeString(x, nil)]
 }
 
 func (t *pkgT) analyze() {
@@ -656,6 +682,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		for _, l := range plain {
 			t.p("%s", l)
 		}
+		if stringerOnly(u) {
+			t.p("go2v_stringer()")
+		}
 		if len(mutMs) > 0 {
 			t.ind--
 			t.p("mut:")
@@ -776,7 +805,8 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		if f.Embedded() {
-			if _, ok := f.Type().(*types.Pointer); ok {
+			if _, ok := f.Type().(*types.Pointer); ok || types.IsInterface(f.Type()) {
+				// (V cannot embed interfaces either)
 				ptrEmbeds = append(ptrEmbeds, f)
 			} else {
 				embeds = append(embeds, f)
@@ -1042,9 +1072,8 @@ func sortedNames(m map[string]bool) []string {
 
 // go2vEmbedFSHelper is the inline V type backing embed.FS variables. It
 // covers the io/fs surface go2v-mapped code uses: ReadFile (method form),
-// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir; fs.ReadDir
-// returns sorted names so fs.DirEntry.Name renders as the string itself;
-// stat returns V's os.Stat so the mapped io/fs.FileInfo zero agrees).
+// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir, returning the
+// go2v.FileInfo and go2v.DirEntry structs that os.Stat/os.ReadDir use).
 const go2vEmbedFSHelper = `pub struct Go2vEmbedFS {
 pub:
 	root string
@@ -1056,23 +1085,16 @@ pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
 	}
 }
 
-pub fn (efs Go2vEmbedFS) stat(name string) !os.Stat {
-	full := os.join_path(efs.root, name)
-	if os.exists(full) {
-		st := os.stat(full) or {
-			return error('stat ' + name + ': file does not exist')
-		}
-		return st
+pub fn (efs Go2vEmbedFS) stat(name string) !go2v.FileInfo {
+	return go2v.os_stat(os.join_path(efs.root, name)) or {
+		return error('stat ' + name + ': file does not exist')
 	}
-	return error('stat ' + name + ': file does not exist')
 }
 
-pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]string {
-	mut ns := os.ls(os.join_path(efs.root, dir)) or {
+pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]go2v.DirEntry {
+	return go2v.os_read_dir(os.join_path(efs.root, dir)) or {
 		return error('open ' + dir + ': file does not exist')
 	}
-	ns.sort()
-	return ns
 }
 
 `
@@ -1248,6 +1270,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		name = overrideName
 	}
 	recv := ""
+	recvBase := ""
 	var copies []string
 	if sig.Recv() != nil {
 		rv := sig.Recv()
@@ -1266,6 +1289,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			}
 			base = t.objName(named.Obj()) + "[" + strings.Join(ps, ", ") + "]"
 		}
+		recvBase = base
 		primRecv := false
 		if named0, ok := derefType(rt).(*types.Named); ok {
 			_, isBasic := named0.Underlying().(*types.Basic)
@@ -1283,6 +1307,8 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			t.derefdVal[rv] = true
 		case isPtr:
 			recv = fmt.Sprintf("(%s &%s) ", rname, base)
+		case t.mutRecvMethods[obj] && isMapType(rt):
+			recv = fmt.Sprintf("(mut %s %s) ", rname, base)
 		case t.copyParm[rv]:
 			cp := t.copyName(rname)
 			recv = fmt.Sprintf("(%s %s) ", cp, base)
@@ -1386,13 +1412,22 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	}
 	if len(ctx.named) > 0 && !terminates(d.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
-	} else if sig.Results().Len() > 0 && endsInfiniteFor(d.Body.List) {
+	} else if sig.Results().Len() > 0 && (endsInfiniteFor(d.Body.List) || endsSelect(d.Body.List)) {
 		// e.g. a final `for {}`: Go knows it never falls through, V does not
 		t.p("panic('go2v: unreachable')")
 	}
 	t.ind--
 	t.p("}")
 	t.p("")
+	if sig.Recv() != nil && name == "str" && isStringMethod(obj) {
+		// marks implementers of String-only interfaces (see stringerOnly)
+		mrecv := "_ " + recvBase
+		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+			mrecv = "_ &" + recvBase
+		}
+		t.p("pub fn (%s) go2v_stringer() {}", mrecv)
+		t.p("")
+	}
 	t.fn = nil
 }
 
@@ -1408,6 +1443,13 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 		ty := v.Type()
 		typ := t.vType(ty)
+		if n, ok := ty.(*types.Named); ok && sig.Recv() != nil {
+			// V fails to match an interface method whose implementation
+			// takes a fn-type alias with a struct param; spell it inline.
+			if _, isSig := n.Underlying().(*types.Signature); isSig {
+				typ = t.vType(n.Underlying())
+			}
+		}
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.vType(ty.(*types.Slice).Elem())
 		}
@@ -1576,6 +1618,12 @@ func (t *pkgT) sigString(sig *types.Signature, withFn bool) string {
 // requires on functions with bodies.
 func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 	var ps []string
+	for i := 0; i < sig.Params().Len() && !named; i++ {
+		// V cannot parse an unnamed `&T` parameter after the first one
+		if i > 0 && strings.HasPrefix(t.vType(sig.Params().At(i).Type()), "&") {
+			named = true
+		}
+	}
 	for i := 0; i < sig.Params().Len(); i++ {
 		v := sig.Params().At(i)
 		ty := t.vType(v.Type())
@@ -1719,4 +1767,38 @@ func (t *pkgT) globalizeDependents() {
 			}
 		}
 	}
+}
+
+// endsSelect reports a final (possibly labeled) select: its V lowering is an
+// if-chain or loop that V does not see as terminating.
+func endsSelect(list []ast.Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	st := list[len(list)-1]
+	if l, ok := st.(*ast.LabeledStmt); ok {
+		st = l.Stmt
+	}
+	_, ok := st.(*ast.SelectStmt)
+	return ok
+}
+
+// isStringMethod reports a `String() string` method.
+func isStringMethod(f *types.Func) bool {
+	sig, ok := f.Type().(*types.Signature)
+	return ok && f.Name() == "String" && sig.Params().Len() == 0 && sig.Results().Len() == 1 &&
+		types.Identical(sig.Results().At(0).Type(), types.Typ[types.String])
+}
+
+// stringerOnly reports an interface whose method set is just String() string.
+// V counts builtin types (with their builtin str()) as implementers of such an
+// interface and miscompiles their string conversions, so the V interface gets
+// a marker method that only translated String methods provide.
+func stringerOnly(u *types.Interface) bool {
+	return u.NumMethods() == 1 && isStringMethod(u.Method(0))
+}
+
+func isMapType(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Map)
+	return ok
 }

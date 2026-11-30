@@ -14,8 +14,9 @@ import (
 var stdValues = map[string]string{
 	"os.Args":         "os.args",
 	"strconv.IntSize": "32", // V int is 32-bit
-	"os.Stdout":       "os.stdout()",
-	"os.Stderr":       "os.stderr()",
+	"os.Stdin":        "go2v.stdin_file()",
+	"os.Stdout":       "go2v.stdout_file()",
+	"os.Stderr":       "go2v.stderr_file()",
 }
 
 // stdFuncs maps stdlib functions to V templates. $N is the N-th argument,
@@ -94,17 +95,31 @@ var stdFuncs = map[string]string{
 	"sort.Search":                          "go2v.search($0, $1)",
 	"unicode.IsGraphic":                    "go2v.is_graphic($0)",
 	"runtime.Caller":                       "go2v.caller($0)",
+	"runtime/debug.Stack":                  "go2v.debug_stack()",
+	"os.Open":                              "go2v.os_open($0)",
+	"os.Create":                            "go2v.os_create($0)",
+	"os.OpenFile":                          "go2v.os_open_file($0, $1, u32($2))",
+	"os.CreateTemp":                        "go2v.os_create_temp($0, $1)",
+	"os.Getpid":                            "go2v.getpid()",
+	"os.Rename":                            "go2v.os_rename($0, $1)",
+	"os.UserHomeDir":                       "go2v.user_home_dir()",
+	"maps.Keys":                            "$0.keys()", // iter.Seq lowered to an array
+	"maps.Values":                          "$0.values()",
+	"crypto/subtle.ConstantTimeCompare":    "go2v.constant_time_compare($0, $1)",
+	"maps.Copy":                            "go2v.maps_copy(mut $0, $1)",
+	"maps.Clone":                           "$0.clone()",
 	"os.Exit":                              "exit($0)",
 	"os.Getenv":                            "os.getenv($0)",
 	"os.ReadFile":                          "os.read_bytes($0)",
-	"os.WriteFile":                         "os.write_file($0, $1.bytestr())",
-	"os.MkdirAll":                          "os.mkdir_all($0)",
-	"os.Mkdir":                             "os.mkdir($0)",
+	"os.WriteFile":                         "go2v.write_file($0, $1, u32($2))",
+	"os.MkdirAll":                          "go2v.mkdir_all($0, u32($1))",
+	"os.Mkdir":                             "go2v.mkdir($0, u32($1))",
 	"os.Chdir":                             "os.chdir($0)",
 	"os.Remove":                            "os.rm($0)",
-	"os.Stat":                              "os.stat($0)",
+	"os.Stat":                              "go2v.os_stat($0)",
+	"os.Lstat":                             "go2v.os_lstat($0)",
 	"os.TempDir":                           "os.temp_dir()",
-	"os.ReadDir":                           "go2v_read_dir_os($0)",
+	"os.ReadDir":                           "go2v.os_read_dir($0)",
 	"os.LookupEnv":                         "go2v.lookup_env($0)",
 	"os.Setenv":                            "go2v.setenv($0, $1)",
 	"os.Unsetenv":                          "go2v.unsetenv($0)",
@@ -162,8 +177,6 @@ var stdHelpers = map[string]string{
 	"go2v_is_letter":     "fn go2v_is_letter(r rune) bool {\n\ts := r.str()\n\treturn s.to_upper() != s.to_lower() || (r >= `a` && r <= `z`) || (r >= `A` && r <= `Z`)\n}\n",
 	"go2v_to_upper_rune": "fn go2v_to_upper_rune(r rune) rune {\n\treturn r.str().to_upper().runes()[0]\n}\n",
 	"go2v_to_lower_rune": "fn go2v_to_lower_rune(r rune) rune {\n\treturn r.str().to_lower().runes()[0]\n}\n",
-	// go2v_read_dir_os is os.ReadDir reduced to entry names, sorted like Go.
-	"go2v_read_dir_os": "fn go2v_read_dir_os(dir string) ![]string {\n\tmut names := os.ls(dir)!\n\tnames.sort()\n\treturn names\n}\n",
 	// go2v_path_base is path.Base on slash paths.
 	"go2v_path_base": "fn go2v_path_base(p string) string {\n\tif p == '' {\n\t\treturn '.'\n\t}\n\tmut s := p\n\tfor s.len > 0 && s[s.len - 1] == `/` {\n\t\ts = s[..s.len - 1]\n\t}\n\tif s == '' {\n\t\treturn '/'\n\t}\n\tif x := s.last_index('/') {\n\t\treturn s[x + 1..]\n\t}\n\treturn s\n}\n",
 }
@@ -191,6 +204,12 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "print(" + t.sprintf(c, c.Args[0], c.Args[1:]) + ")", true
 	case "fmt.Sprintf":
 		return t.sprintf(c, c.Args[0], c.Args[1:]), true
+	case "log.Printf", "log.Fatalf", "log.Panicf":
+		return t.logCall(key, t.sprintf(c, c.Args[0], c.Args[1:])), true
+	case "log.Println", "log.Fatalln", "log.Panicln":
+		return t.logCall(key, t.sprint(c.Args, true)), true
+	case "log.Print", "log.Fatal", "log.Panic":
+		return t.logCall(key, t.sprint(c.Args, false)), true
 	case "fmt.Sprint":
 		return t.sprint(c.Args, false), true
 	case "fmt.Sprintln":
@@ -241,8 +260,9 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 				}
 			}
 		}
-		t.warn(c, "fmt.%s to arbitrary writer not supported yet", name)
-		return "print(" + s + ")", true
+		// any other io.Writer (an *os.File, a shim or translated type, an
+		// interface value): call its Write
+		return t.expr(c.Args[0]) + ".write((" + s + ").bytes()) or { 0 }", true
 	case "slices.Contains", "slices.Index":
 		// identity semantics for pointers and interfaces (V == compares pointees)
 		st, _ := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
@@ -453,15 +473,35 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Truncate":                  "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":                     "$v[0..$v.len]",
 	"bytes.Buffer.Reset":                     "$r.clear()",
-	// os.ReadDir/fs.ReadDir map to name slices (os.ReadDir reduces to
-	// go2v_read_dir_os, io/fs.ReadDir to Go2vEmbedFS.read_dir); DirEntry
-	// methods therefore render on plain strings.
-	"io/fs.DirEntry.Name": "$v",
-	// os.Stat maps to V's single-result os.stat; FileInfo.IsDir reads the
-	// V Stat file type (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo).
-	"io/fs.FileInfo.IsDir":     "($r.get_filetype() == .directory)",
-	"io/fs.FileInfo.Size":      "i64($r.size)",
+	// os.ReadDir/os.Stat and the embed fs helpers return go2v.DirEntry and
+	// go2v.FileInfo structs (vlib/go2v).
+	"io/fs.DirEntry.Name":      "$r.name",
+	"io/fs.DirEntry.IsDir":     "$r.is_dir()",
+	"io/fs.DirEntry.Type":      "$r.mode",
+	"io/fs.DirEntry.Info":      "$r.info()",
+	"io/fs.FileInfo.Name":      "$r.name",
+	"io/fs.FileInfo.Mode":      "$r.mode",
+	"io/fs.FileInfo.ModTime":   "go_time.unix($r.mtime_sec, $r.mtime_nsec)",
+	"io/fs.FileInfo.Sys":       "go2v.Any(go2v.Empty{})",
+	"io/fs.FileMode.IsDir":     "($r & go2v.mode_dir != 0)",
+	"io/fs.FileMode.IsRegular": "($r & go2v.mode_type == 0)",
+	"io/fs.FileMode.Perm":      "($r & 0o777)",
+	"io/fs.FileMode.Type":      "($r & go2v.mode_type)",
+	"io/fs.FileMode.String":    "go2v.file_mode_str($r)",
+	"os.File.Stat":             "$r.stat()",
+	// (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo)
+	"io/fs.FileInfo.IsDir":     "$r.is_dir()",
+	"io/fs.FileInfo.Size":      "$r.size",
 	"strings.Replacer.Replace": "$r.replace($0)",
+	"os.File.Name":             "$r.name()",
+	"os.File.Fd":               "$r.fd()",
+	"os.File.Close":            "$r.close()",
+	"os.File.Sync":             "$r.sync()",
+	"os.File.Chmod":            "$r.chmod(u32($0))",
+	"os.File.Write":            "$r.write($0)",
+	"os.File.WriteString":      "$r.write_string($0)",
+	"os.File.Read":             "$r.read(mut $0)",
+	"os.File.Seek":             "$r.seek($0, $1)",
 	"embed.FS.ReadFile":        "$r.read_file($0)",
 }
 
@@ -514,14 +554,18 @@ var stdResultFuncs = map[string]bool{
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
-	"os.Stat": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
+	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
+	"os.UserHomeDir": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
+	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }
 
 // stdZero gives zero values for stdlib types.
 var stdZero = map[string]string{
 	"strings.Builder": "strings.new_builder(0)",
 	"bytes.Buffer":    "strings.new_builder(0)",
-	"io/fs.FileInfo":  "os.Stat{}",
+	"io/fs.FileInfo":  "go2v.FileInfo{}",
+	"io/fs.DirEntry":  "go2v.DirEntry{}",
 }
 
 func hasTemplate(key string) bool {
@@ -535,7 +579,19 @@ func hasTemplate(key string) bool {
 	case "sort.Sort", "sort.Stable", "sort.Slice", "sort.SliceStable", "strings.Cut", "strings.Replace":
 		return true
 	}
-	return strings.HasPrefix(key, "fmt.")
+	return strings.HasPrefix(key, "fmt.") || strings.HasPrefix(key, "log.P") || strings.HasPrefix(key, "log.F")
+}
+
+// logCall renders the standard logger: a timestamped line on stderr, then
+// exit(1) for Fatal* or a panic for Panic*.
+func (t *pkgT) logCall(key, msg string) string {
+	switch {
+	case strings.HasPrefix(key, "log.Fatal"):
+		return "go2v.log_fatal(" + msg + ")"
+	case strings.HasPrefix(key, "log.Panic"):
+		return "go2v.log_panic(" + msg + ")"
+	}
+	return "go2v.log_print(" + msg + ")"
 }
 
 // go2vUnquote is a V port of strconv.Unquote.

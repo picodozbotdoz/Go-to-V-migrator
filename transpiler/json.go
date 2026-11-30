@@ -79,8 +79,10 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 		at := t.typeOf(c.Args[0])
 		h := t.jsonMarshalHelper(at)
 		name := "go2v_je_" + strings.TrimPrefix(h, "go2v_jm_")
-		t.addHelper(name, fmt.Sprintf("fn %s(mut e %s.Encoder, v %s) ! {\n\te.write_value(%s(v, e.html())!)!\n}\n", name, jmod, t.vType(at), h))
-		return name + "(mut " + t.expr(sel.X) + ", " + t.jsonArg(c.Args[0], at) + ")", true
+		// the encoder is a reference: no mut argument, so a call result
+		// (json.NewEncoder(w).Encode(v)) can be passed directly
+		t.addHelper(name, fmt.Sprintf("fn %s(e_ &%s.Encoder, v %s) ! {\n\tmut e := unsafe { e_ }\n\te.write_value(%s(v, e.html())!)!\n}\n", name, jmod, t.vType(at), h))
+		return name + "(" + t.expr(sel.X) + ", " + t.jsonArg(c.Args[0], at) + ")", true
 	case "Decoder.Decode":
 		h, arg, ok := t.jsonDecodeTarget(c.Args[0])
 		if !ok {

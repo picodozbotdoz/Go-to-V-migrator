@@ -127,7 +127,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if !fok {
 			continue // method signatures referencing unmapped types
 		}
-		mut := t.mutRecvMethods[m.Origin()]
+		mut := t.forwardMut(m)
 		recv := "(b " + stripMod(name) + ")"
 		if mut {
 			recv = "(mut b " + stripMod(name) + ")"
@@ -162,6 +162,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 		body += "\t" + ret + strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")\n"
 		b.WriteString("fn " + recv + " " + t.objName(m) + "(" + params + ")" + t.resultString(sig) + " {\n" + body + "}\n")
+		if isStringMethod(m) {
+			b.WriteString("fn (b " + stripMod(name) + ") go2v_stringer() {}\n")
+		}
 	}
 	owner.hoisted = append(owner.hoisted, b.String())
 	return name
@@ -379,17 +382,12 @@ func (t *pkgT) boxWrap(st types.Type, s string) string {
 			// it. Bind the pointer in a hoisted statement first; V's
 			// address-taken analysis then moves the pointee to the heap and
 			// every later use of the local hits the same cell.
-			el := types.Unalias(x.Elem())
-			switch el.Underlying().(type) {
-			case *types.Struct, *types.Interface:
-				// V struct values are heap references already; interfaces
-				// are never boxed here
-			default:
-				if strings.HasPrefix(s, "&") {
-					tmp := t.tmp("pbx")
-					t.pre = append(t.pre, "mut "+tmp+" := "+s)
-					s = tmp
-				}
+			// (struct locals too: `t2 := *t; return I(&t2)` otherwise
+			// returns a box over a dead stack slot)
+			if strings.HasPrefix(s, "&") {
+				tmp := t.tmp("pbx")
+				t.pre = append(t.pre, "mut "+tmp+" := "+s)
+				s = tmp
 			}
 			inner = name + "{p: " + s + "}"
 		}
@@ -568,7 +566,7 @@ func embedForwardersNeeded(st *types.Struct) bool {
 	for i := 0; i < st.NumFields(); i++ {
 		f := st.Field(i)
 		if f.Embedded() {
-			if _, ok := f.Type().(*types.Pointer); ok {
+			if _, ok := f.Type().(*types.Pointer); ok || types.IsInterface(f.Type()) {
 				return true
 			}
 		}
@@ -620,7 +618,7 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 				break
 			}
 			if f.Embedded() {
-				if _, isPtr := f.Type().(*types.Pointer); isPtr {
+				if _, isPtr := f.Type().(*types.Pointer); isPtr || types.IsInterface(f.Type()) {
 					crossed = true
 				}
 			}
@@ -652,7 +650,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	if !ok {
 		return // method signatures referencing unmapped types
 	}
-	mut := t.mutRecvMethods[m.Origin()]
+	mut := t.forwardMut(m)
 	// the receiver form follows the forwarded method's mutability
 	recv := fmt.Sprintf("(%s %s)", fwdRecv, t.vType(nt))
 	if mut {
@@ -688,4 +686,17 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 		pub = "pub "
 	}
 	t.helpers[key] = fmt.Sprintf("%sfn %s %s %s {\n%s}\n", pub, recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
+}
+
+// forwardMut reports whether a forwarder for m needs a mut receiver: m has
+// one, or m is a method of an interface (shim interfaces declare theirs mut).
+func (t *pkgT) forwardMut(m *types.Func) bool {
+	if t.mutRecvMethods[m.Origin()] {
+		return true
+	}
+	sig := m.Type().(*types.Signature)
+	if sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
+		return t.stdMethodMut(m) || t.ifaceMethodMut(m)
+	}
+	return false
 }

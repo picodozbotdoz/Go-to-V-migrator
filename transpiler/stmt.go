@@ -478,7 +478,8 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				wrapped = wrapped || strings.HasPrefix(v, "unsafe {")
 				rhs = append(rhs, v)
 			}
-			if wrapped && !define {
+			if (wrapped || anySliceExpr(s.Rhs)) && !define {
+				// (slicing too: `h, p = h[:i], h[i+1:]` reslices the new h)
 				// V's parallel assignment does not see through unsafe { }
 				// and stores sequentially (a, b = b, a loses a): use temps
 				var tmps []string
@@ -2236,4 +2237,18 @@ func (t *pkgT) objOfName(v string) types.Object {
 		}
 	}
 	return nil
+}
+
+// anySliceExpr reports a slice expression anywhere in es.
+func anySliceExpr(es []ast.Expr) bool {
+	found := false
+	for _, e := range es {
+		ast.Inspect(e, func(n ast.Node) bool {
+			if _, ok := n.(*ast.SliceExpr); ok {
+				found = true
+			}
+			return !found
+		})
+	}
+	return found
 }

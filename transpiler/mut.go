@@ -8,15 +8,25 @@ import (
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
 var stdMutCalls = map[string]bool{
-	"sort.Ints": true, "sort.Strings": true, "io.ReadAll": true, "sort.Float64s": true, "sort.Slice": true,
+	"sort.Ints": true, "sort.Strings": true, "maps.Copy": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
 	"container/heap.Init": true, "container/heap.Push": true, "container/heap.Pop": true,
 	"container/heap.Fix": true, "container/heap.Remove": true,
-	"io.Reader.Read":         true, // shim interface: read(mut p []u8)
-	"slices.Grow":            true, // shim: extends the slice with zero elements
-	"io.WriterTo.WriteTo":    true, // shim interface: write_to(mut w Writer) !i64
-	"io.ReaderFrom.ReadFrom": true, // shim interface: read_from(mut r Reader) !i64
+	"io.Reader.Read":             true, // shim interface: read(mut p []u8)
+	"os.File.Read":               true,
+	"net.Conn.Read":              true,
+	"net/http.Handler.ServeHTTP": true, // shim interface: serve_http(mut w ResponseWriter, r &Request)
+	"net.TCPConn.Read":           true,
+	"io.ReadCloser.Read":         true,
+	"io.ReadWriter.Read":         true,
+	"io.ReadWriteCloser.Read":    true,
+	"fmt.Fprintf":                true, // the writer's Write
+	"fmt.Fprintln":               true,
+	"fmt.Fprint":                 true,
+	"slices.Grow":                true, // shim: extends the slice with zero elements
+	"io.WriterTo.WriteTo":        true, // shim interface: write_to(mut w Writer) !i64
+	"io.ReaderFrom.ReadFrom":     true, // shim interface: read_from(mut r Reader) !i64
 }
 
 // stdMutMethods lists stdlib methods with mutable receivers.
@@ -26,6 +36,8 @@ var stdMutMethods = map[string]bool{
 	"strings.Builder.Grow": true, "strings.Builder.String": true,
 	"bytes.Buffer.WriteString": true, "bytes.Buffer.WriteByte": true, "bytes.Buffer.WriteRune": true,
 	"bytes.Buffer.Write": true, "bytes.Buffer.Reset": true, "bytes.Buffer.String": true,
+	"os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true, "os.File.Write": true,
+	"os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 }
 
 type paramInfo struct {
@@ -44,6 +56,26 @@ func (t *pkgT) analyzeMut() {
 	t.mutRecvMethods = t.prog.mutRecv
 	t.funcValues = map[*types.Func]bool{}
 	t.mutParam = t.prog.mutParam
+	// V consts cannot hold fn literals: such package vars (often hooks other
+	// packages reassign, like zerolog.LevelFieldMarshalFunc) stay globals
+	for _, f := range t.files {
+		for _, d := range f.Decls {
+			gd, ok := d.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, sp := range gd.Specs {
+				vs := sp.(*ast.ValueSpec)
+				for i, v := range vs.Values {
+					if _, isLit := ast.Unparen(v).(*ast.FuncLit); isLit && i < len(vs.Names) {
+						if obj := t.info.Defs[vs.Names[i]]; obj != nil {
+							t.globals[obj] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	params := map[types.Object]paramInfo{}
 	var bodies []ast.Node
 	for _, f := range t.files {
@@ -86,9 +118,9 @@ func (t *pkgT) analyzeMut() {
 				return true
 			}
 			if fo, ok := t.info.Uses[id].(*types.Func); ok && fo.Pkg() == t.pkg {
-				if s := fo.Type().(*types.Signature); s.Recv() == nil {
-					t.funcValues[fo] = true
-				}
+				// functions and method values (mux.HandleFunc("/", s.handler))
+				// keep their V type: no mut params
+				t.funcValues[fo] = true
 			}
 			return true
 		})
@@ -174,6 +206,13 @@ func (t *pkgT) analyzeMut() {
 			t.mut[obj] = true
 			if pi.recv {
 				if pi.isPtr {
+					if !t.mutRecvMethods[pi.fn] {
+						t.mutRecvMethods[pi.fn] = true
+						changed = true
+					}
+				} else if _, isMap := obj.Type().Underlying().(*types.Map); isMap {
+					// a value-receiver method writing its map must reach the
+					// caller's map (a V copy may not): make the receiver mut
 					if !t.mutRecvMethods[pi.fn] {
 						t.mutRecvMethods[pi.fn] = true
 						changed = true
@@ -480,6 +519,9 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 				}
 			}
 		}
+	}
+	if len(c.Args) > 0 && t.shimMutCall(c) {
+		markContent(c.Args[0]) // e.g. conn.Read(buf) on a shim interface
 	}
 	// arguments passed to mut params
 	sig, ok := t.info.Types[c.Fun].Type.(*types.Signature)

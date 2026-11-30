@@ -261,6 +261,10 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 	if !validLeafVerb(t, tt, verb) {
 		return t.fmtBad(x, tt, verb, plus, f)
 	}
+	if n, ok := types.Unalias(tt).(*types.Named); ok && (verb == 'v' || verb == 's') && n.Obj().Pkg() != nil &&
+		n.Obj().Pkg().Path() == "io/fs" && n.Obj().Name() == "FileMode" {
+		return t.methodFinish("go2v.file_mode_str("+x+")", verb, f) // mapped to u32: no V str()
+	}
 	if verb == 'v' || verb == 's' || verb == 'q' || verb == 'x' || verb == 'X' {
 		if _, pm := t.isPMap(tt); pm {
 			for _, mn := range []string{"Error", "String"} {

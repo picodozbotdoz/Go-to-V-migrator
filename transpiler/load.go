@@ -59,6 +59,7 @@ var translateStd = map[string]bool{
 	"bufio":                 true,
 	"encoding/base64":       true,
 	"hash/fnv":              true,
+	"net/url":               true,
 }
 
 // skipFiles lists std source files left out of translation (debug helpers
@@ -77,9 +78,7 @@ var skipFiles = map[string]bool{
 // OS facilities go2v does not map yet. Calling them from translated code
 // fails at V compile time.
 var skipFuncs = map[string]bool{
-	"go/parser.ParseDir":       true,
-	"bufio.Writer.WriteString": true, // nil compare on the io.StringWriter shim interface (see nilface)
-	"bufio.Writer.WriteRune":   true, // calls WriteString
+	"go/parser.ParseDir": true,
 	// fnv's 128-bit variants: New128 returns a pointer to a stack fixed
 	// array, which V cannot heap-allocate (dangles after return)
 	"hash/fnv.New128":   true,
@@ -175,7 +174,16 @@ func (p *Program) pkgTOf(tp *types.Package) *pkgT {
 	return p.tOf[tp]
 }
 
+// extShims maps non-std import paths that have a hand-written V module in
+// vlib/ to that module's name (translating them needs OS facilities).
+var extShims = map[string]string{
+	"golang.org/x/sys/unix": "x_sys_unix",
+}
+
 func (p *Program) modeOf(bp *build.Package) pkgMode {
+	if extShims[bp.ImportPath] != "" {
+		return modeShim
+	}
 	if !bp.Goroot || translateStd[bp.ImportPath] {
 		return modeTranslate
 	}
@@ -183,6 +191,21 @@ func (p *Program) modeOf(bp *build.Package) pkgMode {
 		return modeShim
 	}
 	return modeMapped
+}
+
+// shimHasFn reports whether the shim module defines `pub fn name(`.
+func shimHasFn(vmod, name string) bool {
+	ents, err := fs.ReadDir(vlib, "vlib/"+vmod)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+		if err == nil && strings.Contains(string(b), "pub fn "+name+"(") {
+			return true
+		}
+	}
+	return false
 }
 
 func hasShim(vmod string) bool {
@@ -205,7 +228,9 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 		return "main"
 	}
 	var base string
-	if bp.Goroot {
+	if m := extShims[bp.ImportPath]; m != "" {
+		base = m
+	} else if bp.Goroot {
 		base = stdVMod(bp.ImportPath)
 	} else {
 		name := path.Base(bp.ImportPath)
@@ -214,7 +239,7 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 			// module after its directory instead.
 			name = path.Base(bp.Dir)
 		}
-		base = safeIdent(snake(strings.ReplaceAll(name, "-", "_")))
+		base = safeIdent(snake(strings.NewReplacer("-", "_", ".", "_").Replace(name))) // gopkg.in/yaml.v3
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
 		}
@@ -298,7 +323,11 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		// std internals may use features the default Go version disallows
 		conf.Error = func(error) {}
 	}
-	tp, err := conf.Check(bp.ImportPath, p.Fset, pk.Files, pk.Info)
+	// NewChecker + Files rather than conf.Check: the package must survive
+	// a (tolerated) type error even in the self-hosted build, whose
+	// result-or-error calls drop partial results
+	tp := types.NewPackage(bp.ImportPath, bp.Name)
+	err := types.NewChecker(&conf, p.Fset, tp, pk.Info).Files(pk.Files)
 	if err != nil && pk.Mode == modeTranslate {
 		return nil, err
 	}
