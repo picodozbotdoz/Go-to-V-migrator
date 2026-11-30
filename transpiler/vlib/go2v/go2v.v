@@ -3303,6 +3303,18 @@ pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
 	return out
 }
 
+// any_tix is x.type_idx() as a plain function (see transpiler/erased.go).
+pub fn any_tix(x Any) int {
+	return x.type_idx()
+}
+
+// ptr_from casts a type-erased (voidptr) field back to its pointer type.
+pub fn ptr_from[T](p voidptr) T {
+	mut r := unsafe { T(nil) }
+	unsafe { vmemcpy(&r, &p, int(sizeof(voidptr))) }
+	return r
+}
+
 // zero returns the Go zero value of a type parameter (V's T{} cannot
 // build interfaces or nil pointers; a nil any is Nil).
 pub fn zero[T]() T {

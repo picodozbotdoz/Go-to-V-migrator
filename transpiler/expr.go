@@ -666,6 +666,9 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 			// distinct (Scanner.line vs embedded Position.Line).
 			return embBase() + t.promotedPath(sel, idx) + "." + t.objName(sel.Obj())
 		}
+		if fv, ok := sel.Obj().(*types.Var); ok && !t.lvalue && t.prog.erasedField(fv) {
+			return "go2v.ptr_from[" + t.vType(sel.Type()) + "](" + t.expr(x.X) + "." + t.objName(fv) + ")"
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && sel.Kind() == types.MethodExpr && t.callFun != x {
@@ -688,7 +691,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 			if _, isTP := sel.Recv().(*types.TypeParam); isTP {
 				mutM = true // the instantiation's method may take a mut receiver
 			}
-			if _, isConv := t.info.Types[rx]; mutM && isConv && !t.addressable(rx) && !t.info.Types[rx].IsType() {
+			if _, isConv := t.info.Types[rx]; mutM && isConv && (!t.addressable(rx) || strings.HasPrefix(recv, "go2v.ptr_from[")) && !t.info.Types[rx].IsType() {
 				tmp := t.tmp("recv")
 				t.pre = append(t.pre, "mut "+tmp+" := "+recv)
 				recv = tmp

@@ -1,0 +1,121 @@
+package transpiler
+
+import (
+	"go/types"
+	"regexp"
+	"strings"
+)
+
+// Erased fields: V's generic instantiation recurses forever when a generic
+// struct S has a field whose type instantiates another generic type with S
+// itself as a type argument (go-ordered-map: Pair[K,V].element is
+// *list.Element[*Pair[K,V]]). Such fields are stored as voidptr and cast
+// back with go2v.ptr_from on read.
+
+func (p *Program) erasedField(f *types.Var) bool {
+	if p.erasedFields == nil {
+		p.erasedFields = map[*types.Var]bool{}
+		for _, pk := range p.Pkgs {
+			if pk.Mode != modeTranslate || pk.Types == nil {
+				continue
+			}
+			sc := pk.Types.Scope()
+			for _, n := range sc.Names() {
+				tn, ok := sc.Lookup(n).(*types.TypeName)
+				if !ok || tn.IsAlias() {
+					continue
+				}
+				nt, ok := tn.Type().(*types.Named)
+				if !ok || nt.TypeParams().Len() == 0 {
+					continue
+				}
+				st, ok := nt.Underlying().(*types.Struct)
+				if !ok {
+					continue
+				}
+				for i := 0; i < st.NumFields(); i++ {
+					fv := st.Field(i)
+					if _, isPtr := fv.Type().(*types.Pointer); isPtr && cyclicInst(fv.Type(), nt.Origin(), false, map[types.Type]bool{}) {
+						p.erasedFields[fv] = true
+					}
+				}
+			}
+		}
+	}
+	return p.erasedFields[f.Origin()]
+}
+
+// cyclicInst reports whether tt holds an instance of another generic type
+// whose type arguments mention owner.
+func cyclicInst(tt types.Type, owner *types.Named, inArgs bool, seen map[types.Type]bool) bool {
+	if seen[tt] {
+		return false
+	}
+	seen[tt] = true
+	switch u := tt.(type) {
+	case *types.Named:
+		if u.Origin() == owner {
+			return inArgs
+		}
+		args := u.TypeArgs()
+		for i := 0; i < args.Len(); i++ {
+			if cyclicInst(args.At(i), owner, true, seen) {
+				return true
+			}
+		}
+	case *types.Pointer:
+		return cyclicInst(u.Elem(), owner, inArgs, seen)
+	case *types.Slice:
+		return cyclicInst(u.Elem(), owner, inArgs, seen)
+	case *types.Map:
+		return cyclicInst(u.Key(), owner, inArgs, seen) || cyclicInst(u.Elem(), owner, inArgs, seen)
+	}
+	return false
+}
+
+// anyTix rewrites v.type_idx() on immutable go2v.Any params of generated
+// helpers into go2v.any_tix(v). V's unused-code walker visits every type
+// implementing the receiver interface for each interface method call and
+// allocates on each miss; go2v.Any has thousands of implementers and the
+// fmt/json dispatchers call type_idx() tens of thousands of times, which
+// exhausts memory (pkg/tools). The plain function is walked once.
+func anyTix(src string) string {
+	if !strings.Contains(src, ".type_idx()") {
+		return src
+	}
+	lines := strings.SplitAfter(src, "\n")
+	var out strings.Builder
+	for i := 0; i < len(lines); {
+		j := i + 1
+		if anyParamRe.MatchString(lines[i]) {
+			for j < len(lines) && !strings.HasPrefix(lines[j], "fn ") && !strings.HasPrefix(lines[j], "pub fn ") {
+				j++
+			}
+			out.WriteString(anyTixFn(lines[i:j]))
+		} else {
+			out.WriteString(lines[i])
+		}
+		i = j
+	}
+	return out.String()
+}
+
+var anyParamRe = regexp.MustCompile(`^(pub )?fn [^(]*\((.*)\)`)
+var anyParamNameRe = regexp.MustCompile(`(?:^|, )(\w+) go2v\.Any(?:,|$)`)
+
+func anyTixFn(fn []string) string {
+	src := strings.Join(fn, "")
+	m := anyParamRe.FindStringSubmatch(fn[0])
+	if m == nil || !strings.Contains(src, ".type_idx()") {
+		return src
+	}
+	body := strings.Join(fn[1:], "")
+	for _, pm := range anyParamNameRe.FindAllStringSubmatch(m[2], -1) {
+		n := pm[1]
+		if n == "mut" || regexp.MustCompile(`(?:^|\s)`+n+`(?:\s*:=|\s*=[^=]|,[^\n]*:=)|for (?:\w+, )?`+n+` in|[(,|]\s*`+n+`\s+[\w&\[]`).MatchString(body) {
+			continue
+		}
+		body = strings.ReplaceAll(body, n+".type_idx()", "go2v.any_tix("+n+")")
+	}
+	return fn[0] + body
+}

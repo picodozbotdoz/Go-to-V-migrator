@@ -485,7 +485,7 @@ func (t *pkgT) assemble() *Result {
 			b.WriteString("\n")
 		}
 		for _, k := range t.helperNm {
-			b.WriteString(t.helpers[k])
+			b.WriteString(anyTix(t.helpers[k]))
 			b.WriteString("\n")
 		}
 		var hdr bytes.Buffer
@@ -1031,6 +1031,10 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 				fn += "_" // several blank (padding) fields
 			}
 			blanks[fn] = true
+		}
+		if t.prog.erasedField(f) {
+			t.p("%s voidptr // %s", fn, t.vType(f.Type()))
+			continue
 		}
 		t.p("%s %s%s", fn, t.vType(f.Type()), def)
 	}

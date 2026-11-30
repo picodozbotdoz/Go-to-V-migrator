@@ -170,6 +170,8 @@ type Program struct {
 	jsonDynDone bool
 	// partialFuncs: translated (T, error) funcs with a partial return.
 	partialFuncs map[*types.Func]bool
+	// erasedFields: generic struct fields stored as voidptr (see erased.go)
+	erasedFields map[*types.Var]bool
 	ctxt         build.Context
 	vmods        map[string]string // V module name -> import path
 	errs         []error
