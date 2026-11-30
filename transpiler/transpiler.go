@@ -41,8 +41,9 @@ type pkgT struct {
 	imports      map[string]bool // V imports of the current file
 	helpers      map[string]string
 	helperNm     []string
-	hoisted      []string                  // hoisted local type declarations
-	skippedSpans [][2]token.Pos            // dropped top-level specs: their expressions need no helpers
+	hoisted      []string       // hoisted local type declarations
+	skippedSpans [][2]token.Pos // dropped top-level specs and funcs: their expressions need no helpers
+	spansSorted  bool
 	genTypes     []string                  // generic type declarations (emitted in a file V parses first)
 	globalInit   map[types.Object][]string // init statements of __global vars
 	initFns      []string                  // translated Go init functions, in order
@@ -604,6 +605,8 @@ func (t *pkgT) emitFile(f *ast.File) {
 			t.emitGenDecl(d, true)
 		case *ast.FuncDecl:
 			if t.skippedFunc(d) || d.Name.Name == "_" {
+				t.skippedSpans = append(t.skippedSpans, [2]token.Pos{d.Pos(), d.End()})
+				t.spansSorted = false
 				continue
 			}
 			if d.Recv == nil && d.Name.Name == "init" {
@@ -722,6 +725,7 @@ func (t *pkgT) emitGenDecl(d *ast.GenDecl, top bool) {
 			vs := s.(*ast.ValueSpec)
 			if top && (t.prog.prunedSpecs[vs] || t.blankTypeCheck(vs)) {
 				t.skippedSpans = append(t.skippedSpans, [2]token.Pos{vs.Pos(), vs.End()})
+				t.spansSorted = false
 				continue
 			}
 			if top {
@@ -2396,12 +2400,17 @@ func (t *pkgT) blankTypeCheck(vs *ast.ValueSpec) bool {
 
 // inSkippedSpec reports whether e lies in a dropped top-level spec.
 func (t *pkgT) inSkippedSpec(e ast.Node) bool {
-	for _, sp := range t.skippedSpans {
-		if e.Pos() >= sp[0] && e.End() <= sp[1] {
-			return true
-		}
+	if !t.spansSorted {
+		sort.Slice(t.skippedSpans, func(i, j int) bool { return t.skippedSpans[i][0] < t.skippedSpans[j][0] })
+		t.spansSorted = true
 	}
-	return false
+	// spans do not nest: the last one starting at or before e decides
+	i := sort.Search(len(t.skippedSpans), func(i int) bool { return t.skippedSpans[i][0] > e.Pos() })
+	if i == 0 {
+		return false
+	}
+	sp := t.skippedSpans[i-1]
+	return e.End() <= sp[1]
 }
 
 // isDuckParam reports a parameter of a generic function typed by an

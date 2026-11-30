@@ -1114,8 +1114,71 @@ pub fn post_form(url string, data go_net_url.Values) !&Response {
 	return default_client.post_form(url, data)
 }
 
+// MaxBytesError is returned by a MaxBytesReader past its limit.
+pub struct MaxBytesError {
+pub mut:
+	limit i64
+}
+
+pub fn (e &MaxBytesError) msg() string {
+	return 'http: request body too large'
+}
+
+pub fn (e &MaxBytesError) code() int {
+	return 0
+}
+
+struct MaxBytesReader {
+mut:
+	r   go_io.ReadCloser
+	i   i64 // bytes remaining
+	n   i64 // the limit
+	err IError = none
+}
+
+pub fn (mut l MaxBytesReader) read(mut p []u8) !int {
+	if l.err !is none {
+		return l.err
+	}
+	if p.len == 0 {
+		return 0
+	}
+	// read one extra byte to tell EOF at the limit from overflow
+	mut lim := i64(p.len)
+	if lim > l.i + 1 {
+		lim = l.i + 1
+	}
+	mut q := unsafe { p[..int(lim)] }
+	n := l.r.read(mut q) or {
+		l.err = err
+		return err
+	}
+	if i64(n) <= l.i {
+		l.i -= i64(n)
+		return n
+	}
+	got := int(l.i)
+	l.i = 0
+	l.err = &MaxBytesError{
+		limit: l.n
+	}
+	return go2v.partial([go2v.pany(got)], l.err)
+}
+
+pub fn (mut l MaxBytesReader) close() ! {
+	l.r.close()!
+}
+
 pub fn max_bytes_reader(w ResponseWriter, r go_io.ReadCloser, n i64) go_io.ReadCloser {
-	return r
+	mut nn := n
+	if nn < 0 {
+		nn = 0
+	}
+	return &MaxBytesReader{
+		r: r
+		i: nn
+		n: nn
+	}
 }
 
 // ---- small helpers ----

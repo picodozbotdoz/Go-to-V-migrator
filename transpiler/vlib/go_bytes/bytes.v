@@ -262,6 +262,26 @@ pub fn builder_write_to(mut b strings.Builder, w go_io.Writer) !i64 {
 	return n
 }
 
+// builder_read_from is bytes.Buffer.ReadFrom: reads r to EOF.
+pub fn builder_read_from(mut b strings.Builder, r go_io.Reader) !i64 {
+	mut rr := r
+	mut buf := []u8{len: 4096}
+	mut total := i64(0)
+	for {
+		n := rr.read(mut buf) or {
+			if err.msg() == 'EOF' {
+				return total
+			}
+			return err
+		}
+		if n > 0 {
+			b.write(buf[..n]) or {}
+			total += i64(n)
+		}
+	}
+	return total
+}
+
 pub fn new_buffer(b []u8) &strings.Builder {
 	return go2v.new_buffer(b)
 }

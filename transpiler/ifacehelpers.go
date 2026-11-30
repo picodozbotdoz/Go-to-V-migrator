@@ -319,13 +319,9 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 		if variadic {
 			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
 		}
-		nm := ""
-		if v.Name() != "" && v.Name() != "_" {
-			nm = safeIdent(snake(v.Name()))
-		}
-		if nm == "" || nm == recvName || taken[nm] {
-			nm = fmt.Sprintf("p%d_", i) // (a and A both snake to a)
-		}
+		// positional names: Go's may shadow modules the helpers file
+		// imports (html, session, tools), and a and A both snake to a
+		nm := fmt.Sprintf("p%d_", i)
 		mut := ""
 		switch {
 		case m != nil && t.shimIfaceMutParam(m, i):

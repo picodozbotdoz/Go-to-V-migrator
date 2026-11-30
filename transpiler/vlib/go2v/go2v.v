@@ -3475,3 +3475,12 @@ pub fn opaque_decode(s string) !string {
 	}
 	return vbase64.url_decode_str(s)
 }
+
+// xml_unsupported stands in for encoding/xml (reflect-driven, not translated).
+pub fn xml_unsupported() ! {
+	return error('go2v: encoding/xml is not supported')
+}
+
+pub fn xml_marshal_unsupported() ![]u8 {
+	return error('go2v: encoding/xml is not supported')
+}

@@ -122,6 +122,8 @@ var stdFuncs = map[string]string{
 	"net/http/httputil.DumpRequest":    "go2v.http_dump_unsupported()",
 	"net/http/httputil.DumpResponse":   "go2v.http_dump_unsupported()",
 	"fmt.Sscanf":                       "go2v.scan_unsupported()",
+	"encoding/xml.Unmarshal":           "go2v.xml_unsupported()",
+	"encoding/xml.Marshal":             "go2v.xml_marshal_unsupported()",
 	"fmt.Sscan":                        "go2v.scan_unsupported()",
 	"fmt.Sscanln":                      "go2v.scan_unsupported()",
 	"runtime.Stack":                    "go2v.runtime_stack($0, $1)",
@@ -604,6 +606,7 @@ var stdMethods = map[string]string{
 	"log.Logger.Flags":                       "$r.flags()",
 	"runtime.Func.Name":                      "$r.name",
 	"bytes.Buffer.WriteTo":                   "go_bytes.builder_write_to(mut $v, $0)",
+	"bytes.Buffer.ReadFrom":                  "go_bytes.builder_read_from(mut $v, $0)",
 	// os.ReadDir/os.Stat and the embed fs helpers return go2v.DirEntry and
 	// go2v.FileInfo structs (vlib/go2v).
 	"io/fs.DirEntry.Name":      "$r.name",
@@ -724,13 +727,13 @@ var stdResultFuncs = map[string]bool{
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
-	"bytes.Buffer.WriteTo": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
+	"bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
-	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "encoding/xml.Unmarshal": true, "encoding/xml.Marshal": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
 	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }

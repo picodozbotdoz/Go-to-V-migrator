@@ -447,6 +447,37 @@ pub fn (mut a Value) load() go2v.Any {
 	return a.v
 }
 
+fn any_same(a go2v.Any, b go2v.Any) bool {
+	an := isnil(voidptr(unsafe { *(&voidptr(&a)) })) || a is go2v.Nil
+	bn := isnil(voidptr(unsafe { *(&voidptr(&b)) })) || b is go2v.Nil
+	if an || bn {
+		return an && bn
+	}
+	return a.type_idx() == b.type_idx() && go2v.ikey(a) == go2v.ikey(b)
+}
+
+pub fn (mut a Value) swap(x go2v.Any) go2v.Any {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	old := a.v
+	a.v = x
+	return old
+}
+
+pub fn (mut a Value) compare_and_swap(old go2v.Any, new go2v.Any) bool {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	if !any_same(a.v, old) {
+		return false
+	}
+	a.v = new
+	return true
+}
+
 pub fn (mut a Value) store(x go2v.Any) {
 	a.m.lock()
 	defer {

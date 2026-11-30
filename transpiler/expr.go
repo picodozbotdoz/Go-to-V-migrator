@@ -293,7 +293,9 @@ func (t *pkgT) expr(e ast.Expr) string {
 				// *p of *[N]T read as a value: a copy
 				if t.loweredArray(at) {
 					if _, named := pt.Elem().(*types.Named); named {
-						return t.vType(pt.Elem()) + "((*" + t.expr(x.X) + ").clone())"
+						// through the plain slice: the named type may
+						// declare its own Clone method (fnv.Sum128)
+						return t.vType(pt.Elem()) + "([]" + t.vType(at.Elem()) + "((*" + t.expr(x.X) + ")).clone())"
 					}
 					return "(*" + t.expr(x.X) + ").clone()"
 				}
