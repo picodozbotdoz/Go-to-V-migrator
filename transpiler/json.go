@@ -66,6 +66,11 @@ func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
 		if types.IsInterface(t.typeOf(c.Args[1])) {
 			return t.jsonDynCall(t.expr(c.Args[0]), c.Args[1], ""), true
 		}
+		if pt, ok := t.typeOf(c.Args[1]).Underlying().(*types.Pointer); ok && hasTypeParam(pt.Elem()) {
+			t.warn(c, "json: decoding into a type parameter is not supported")
+			t.imports["go2v"] = true
+			return "go2v.json_type_param_unsupported()", true
+		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[1])
 		if !ok {
 			return "", false
@@ -95,6 +100,11 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 		}
 		if types.IsInterface(t.typeOf(c.Args[0])) {
 			return t.jsonDynCall("", c.Args[0], recv), true
+		}
+		if pt, ok := t.typeOf(c.Args[0]).Underlying().(*types.Pointer); ok && hasTypeParam(pt.Elem()) {
+			t.warn(c, "json: decoding into a type parameter is not supported")
+			t.imports["go2v"] = true
+			return "go2v.json_type_param_unsupported()", true
 		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[0])
 		if !ok {
@@ -234,6 +244,9 @@ func (t *pkgT) jsonOwnMethods(tt types.Type) (*types.Named, bool) {
 	}
 	if _, isIface := n.Underlying().(*types.Interface); isIface {
 		return nil, false
+	}
+	if vt := owner.vType(n); strings.ContainsAny(vt, ".&[") {
+		return nil, false // rendered as an alias of a non-local type (PMap): no methods
 	}
 	return n, true
 }
@@ -757,7 +770,19 @@ func (t *pkgT) jEncMap(w *jw, x string, m *types.Map) {
 	}
 	keys, k, i := w.tmp("keys"), w.tmp("k"), w.tmp("i")
 	w.p("b.write_u8(`{`)")
-	if kb.Info()&types.IsString != 0 {
+	if _, pm := t.isPMap(m); pm && kb.Info()&types.IsString != 0 {
+		// a map stored inside another map: synthesized PMap
+		w.p("mut %s := %s.key_list()", keys, x)
+		w.p("%s.sort(a < b)", keys)
+		w.p("for %s, %s in %s {", i, k, keys)
+		w.ind++
+		w.p("if %s > 0 { b.write_u8(`,`) }", i)
+		w.p("%s.write_str(mut b, string(%s), st.html)", jmod, k)
+		w.p("b.write_u8(`:`)")
+		ev := w.tmp("v")
+		w.p("%s := %s.get(%s, %s)", ev, x, k, t.zeroValue(m.Elem()))
+		t.jEnc(w, ev, m.Elem())
+	} else if kb.Info()&types.IsString != 0 {
 		w.p("mut %s := %s.keys()", keys, x)
 		w.p("%s.sort(a < b)", keys)
 		w.p("for %s, %s in %s {", i, k, keys)
@@ -1046,10 +1071,18 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 			w.p("st.type_err(%s, %s)", j, tn)
 			return
 		}
+		_, isPM := t.isPMap(u)
 		w.p("if %s.kind == .null {", j)
-		w.p("\t%s = %s{}", lv, vt)
+		if isPM {
+			w.p("\t%s = %s", lv, t.zeroValue(tt))
+		} else {
+			w.p("\t%s = %s{}", lv, vt)
+		}
 		w.p("} else if %s.kind == .object {", j)
 		w.ind++
+		if isPM {
+			w.p("if isnil(%s) { %s = go2v.new_pmap[%s, %s]() }", lv, lv, t.vType(u.Key()), t.elemType(u.Elem()))
+		}
 		ki, kk := w.tmp("i"), w.tmp("k")
 		w.p("for %s, %s in %s.keys {", ki, kk, j)
 		w.ind++
@@ -1057,7 +1090,13 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.p("mut %s := %s", e, t.zeroValue(u.Elem()))
 		t.jDec(w, e, u.Elem(), j+".vals["+ki+"]")
 		kv := t.vType(u.Key())
-		if kb.Info()&types.IsString != 0 {
+		if isPM {
+			if kb.Info()&types.IsString == 0 {
+				w.p("st.type_err(%s, %s)", j, tn)
+			} else {
+				w.p("%s.set(%s(%s), %s)", lv, kv, kk, e)
+			}
+		} else if kb.Info()&types.IsString != 0 {
 			w.p("%s[%s(%s)] = %s", lv, kv, kk, e)
 		} else {
 			n, okv := w.tmp("n"), w.tmp("ok")

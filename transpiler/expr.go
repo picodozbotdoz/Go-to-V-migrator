@@ -50,6 +50,17 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			return t.nilFor(target)
 		}
 	}
+	if r, ok := t.fsInfoValue(e, target); ok {
+		return r
+	}
+	if tb, ok := types.Unalias(target).(*types.Basic); ok && tb.Kind() == types.Int32 {
+		if sb, ok := types.Unalias(t.typeOf(e)).(*types.Basic); ok && sb.Kind() == types.Int32 && basicV(sb) != basicV(tb) {
+			if tv := t.info.Types[e]; tv.Value == nil {
+				// rune and int32 are one Go type but two V types
+				return basicV(tb) + "(" + t.expr(e) + ")"
+			}
+		}
+	}
 	if isIterSeq(target) {
 		if st := t.typeOf(e); st != nil && !isIterSeq(st) {
 			if _, isFn := st.Underlying().(*types.Signature); isFn {
@@ -106,6 +117,13 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 		if named, ok := st.(*types.Named); ok && named.NumMethods() > 0 {
 			if _, isFn := named.Underlying().(*types.Signature); isFn {
 				return t.vType(target) + "(" + t.vType(named) + "IBox{v: " + s + "})"
+			}
+			if _, pm := t.isPMap(named); pm && named.TypeParams().Len() == 0 {
+				bx := t.objName(named.Obj()) + "IBox"
+				if pk := named.Obj().Pkg(); pk != t.pkg {
+					bx = t.modRef(pk) + "." + bx
+				}
+				return t.vType(target) + "(" + bx + "{v: " + s + "})"
 			}
 		}
 		if _, isFn := st.Underlying().(*types.Signature); isFn {
@@ -240,6 +258,9 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.StarExpr:
 		if t.derefdIdent(x.X) {
 			return t.expr(x.X)
+		}
+		if r, ok := t.bytesStringPun(x); ok {
+			return r
 		}
 		if pt, ok := t.typeOf(x.X).(*types.Pointer); ok {
 			if _, isSlice := pt.Elem().Underlying().(*types.Slice); isSlice {
@@ -433,6 +454,15 @@ func (t *pkgT) expr(e ast.Expr) string {
 				}
 			}
 			gen = "[" + strings.Join(uniq, ", ") + "]"
+		}
+		if tp, isTP := ct.(*types.TypeParam); isTP && types.IsInterface(st) {
+			if _, done := t.helpers[fn]; !done {
+				t.addHelper(fn, "")
+				tn := tpName(tp)
+				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\tif x.type_idx() == typeof[" + tn + "]().idx {\n\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
+				t.imports["go2v"] = true
+			}
+			return fn + gen + "(" + sv + ")"
 		}
 		if _, done := t.helpers[fn]; !done {
 			t.addHelper(fn, "")
@@ -641,6 +671,9 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				t.pre = append(t.pre, "mut "+tmp+" := "+recv)
 				recv = tmp
 			}
+		}
+		if strings.HasPrefix(recv, "&") {
+			recv = "(" + recv + ")" // &T{}.m() would take the address of the call
 		}
 		return recv + "." + t.objName(sel.Obj())
 	}
@@ -1048,6 +1081,17 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 	sig, _ := ftv.Type.Underlying().(*types.Signature)
 	t.callFun = fun
 	f := t.expr(fun)
+	if isIterSeq(t.typeOf(fun)) && len(c.Args) == 1 {
+		// iter.Seq is lowered to a slice: calling it feeds yield
+		t.imports["go2v"] = true
+		return "go2v.seq_call(" + f + ", " + t.expr(c.Args[0]) + ")"
+	}
+	if _, isCall := fun.(*ast.CallExpr); isCall {
+		// V cannot call a call's result directly: f()(x)
+		tmp := t.tmp("cf")
+		t.pre = append(t.pre, tmp+" := "+f)
+		f = tmp
+	}
 	return f + t.inferredTypeArgs(fun) + "(" + t.args(c, sig) + ")"
 }
 
@@ -1357,6 +1401,14 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	}
 	if _, ok := tu.(*types.Signature); ok {
 		return a
+	}
+	if b, ok := tu.(*types.Basic); ok && b.Kind() == types.UnsafePointer {
+		if fp, ok := fu.(*types.Pointer); ok {
+			if eb, ok := fp.Elem().Underlying().(*types.Basic); ok && eb.Info()&types.IsString != 0 {
+				// V: casting &string to voidptr needs unsafe
+				return "unsafe { voidptr(" + stripUnsafe(a) + ") }"
+			}
+		}
 	}
 	if _, ok := tu.(*types.Struct); ok {
 		// V cannot cast between struct types: reinterpret a copy (Go
@@ -1782,6 +1834,27 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 			f := u.Field(i)
 			parts = append(parts, t.objName(f)+": "+t.fieldValue(el, f.Type()))
 		}
+		if shadow := t.embedShadowed(u); len(shadow) > 0 {
+			// V rejects a literal naming an outer field that shadows a
+			// field promoted from an embed: assign those afterwards
+			var keep, late []string
+			for _, p := range parts {
+				if shadow[p[:strings.Index(p, ":")]] {
+					late = append(late, p)
+				} else {
+					keep = append(keep, p)
+				}
+			}
+			if len(late) > 0 {
+				tmp := t.tmp("cl")
+				t.pre = append(t.pre, "mut "+tmp+" := "+t.vType(ty)+"{"+strings.Join(keep, ", ")+"}")
+				for _, p := range late {
+					i := strings.Index(p, ":")
+					t.pre = append(t.pre, tmp+"."+p[:i]+" ="+p[i+1:])
+				}
+				return tmp
+			}
+		}
 		return t.vType(ty) + "{" + strings.Join(parts, ", ") + "}"
 	case *types.Slice:
 		if len(cl.Elts) == 0 {
@@ -2034,6 +2107,10 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 		for i := 0; i < sig.Results().Len(); i++ {
 			r := sig.Results().At(i)
 			t.fn.named = append(t.fn.named, r)
+			if t.boxed[r] {
+				t.p("%s", t.defineLine(r, t.zeroValue(r.Type())))
+				continue
+			}
 			t.p("mut %s := %s", t.objName(r), t.zeroValue(r.Type()))
 		}
 	}
@@ -2335,4 +2412,138 @@ func derefParen(s string) string {
 		return "(" + s + ")"
 	}
 	return s
+}
+
+// bytesStringPun lowers the zero-copy idioms *(*string)(unsafe.Pointer(&b))
+// and *(*[]byte)(unsafe.Pointer(&s)) to V's copying conversions: V strings
+// and arrays have different headers, so reinterpreting memory would break.
+func (t *pkgT) bytesStringPun(x *ast.StarExpr) (string, bool) {
+	if t.lvalue {
+		return "", false
+	}
+	c, ok := ast.Unparen(x.X).(*ast.CallExpr)
+	if !ok || len(c.Args) != 1 {
+		return "", false
+	}
+	if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
+		return "", false
+	}
+	pt, ok := t.typeOf(c).(*types.Pointer)
+	if !ok {
+		return "", false
+	}
+	inner, ok := ast.Unparen(c.Args[0]).(*ast.CallExpr)
+	if !ok || len(inner.Args) != 1 {
+		return "", false
+	}
+	if b, ok := t.typeOf(inner).Underlying().(*types.Basic); !ok || b.Kind() != types.UnsafePointer {
+		return "", false
+	}
+	var src types.Type
+	var srcV func() string
+	if u, ok := ast.Unparen(inner.Args[0]).(*ast.UnaryExpr); ok && u.Op == token.AND {
+		src = t.typeOf(u.X).Underlying()
+		srcV = func() string { return t.expr(u.X) }
+	} else if p, ok := t.typeOf(inner.Args[0]).Underlying().(*types.Pointer); ok {
+		src = p.Elem().Underlying()
+		arg := inner.Args[0]
+		srcV = func() string { return "(*" + t.expr(arg) + ")" }
+	} else {
+		return "", false
+	}
+	isBytes := func(ty types.Type) bool {
+		if sl, ok := ty.Underlying().(*types.Slice); ok {
+			if eb, ok := sl.Elem().Underlying().(*types.Basic); ok && eb.Kind() == types.Byte {
+				return true
+			}
+		}
+		return false
+	}
+	isStr := func(ty types.Type) bool {
+		b, ok := ty.Underlying().(*types.Basic)
+		return ok && b.Info()&types.IsString != 0
+	}
+	if sl, ok := pt.Elem().Underlying().(*types.Slice); ok {
+		if st, ok := src.(*types.Struct); ok && st.NumFields() >= 3 {
+			// a hand-built slice header: rebuild the V array over its data
+			t.imports["go2v"] = true
+			tmp := t.tmp("sh")
+			t.pre = append(t.pre, tmp+" := "+srcV())
+			f := func(i int) string { return tmp + "." + t.objName(st.Field(i)) }
+			return "go2v.slice_from_raw[" + t.vType(sl.Elem()) + "](voidptr(" + f(0) + "), int(" + f(1) + "), int(" + f(2) + "))", true
+		}
+	}
+	switch {
+	case isStr(pt.Elem()) && isBytes(src):
+		return srcV() + ".bytestr()", true
+	case isBytes(pt.Elem()) && isStr(src):
+		a := srcV()
+		if !isIdentLike(a) {
+			a = "(" + a + ")"
+		}
+		return a + ".bytes()", true
+	}
+	return "", false
+}
+
+// embedShadowed lists the V names of st's own fields that shadow a field
+// of one of its (value-)embedded structs.
+func (t *pkgT) embedShadowed(st *types.Struct) map[string]bool {
+	inner := map[string]bool{}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Embedded() || isRefEmbed(f.Type()) {
+			continue
+		}
+		if es, ok := f.Type().Underlying().(*types.Struct); ok {
+			for j := 0; j < es.NumFields(); j++ {
+				inner[t.objName(es.Field(j))] = true
+			}
+		}
+	}
+	if len(inner) == 0 {
+		return nil
+	}
+	out := map[string]bool{}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Embedded() && inner[t.objName(f)] {
+			out[t.objName(f)] = true
+		}
+	}
+	return out
+}
+
+// fsInfoValue converts a concrete implementer of io/fs.FileInfo or
+// io/fs.DirEntry (both V structs, see types.go) into that struct by
+// calling its methods.
+func (t *pkgT) fsInfoValue(e ast.Expr, target types.Type) (string, bool) {
+	nt, ok := types.Unalias(target).(*types.Named)
+	if !ok || nt.Obj().Pkg() == nil || nt.Obj().Pkg().Path() != "io/fs" {
+		return "", false
+	}
+	kind := nt.Obj().Name()
+	if kind != "FileInfo" && kind != "DirEntry" {
+		return "", false
+	}
+	st := t.typeOf(e)
+	if st == nil || types.IsInterface(st) {
+		return "", false
+	}
+	meth := func(name string) string {
+		obj, _, _ := types.LookupFieldOrMethod(st, true, nil, name)
+		if f, ok := obj.(*types.Func); ok {
+			return t.objName(f)
+		}
+		return snake(name)
+	}
+	tmp := t.tmp("fi")
+	t.pre = append(t.pre, tmp+" := "+t.expr(e))
+	t.imports["go2v"] = true
+	if kind == "DirEntry" {
+		return "go2v.DirEntry{name: " + tmp + "." + meth("Name") + "(), mode: u32(" + tmp + "." + meth("Type") + "())}", true
+	}
+	mt := t.tmp("mt")
+	t.pre = append(t.pre, mt+" := "+tmp+"."+meth("ModTime")+"()")
+	return "go2v.FileInfo{name: " + tmp + "." + meth("Name") + "(), size: i64(" + tmp + "." + meth("Size") + "()), mode: u32(" + tmp + "." + meth("Mode") + "()), mtime_sec: " + mt + ".unix(), mtime_nsec: i64(" + mt + ".nanosecond())}", true
 }

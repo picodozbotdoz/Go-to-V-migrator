@@ -105,6 +105,10 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		// V cannot convert between distinct interfaces: enumerate implementers
 		return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
 	}
+	if _, tp := from.(*types.TypeParam); tp {
+		// a non-generic helper cannot take T; box directly
+		return toV + "(" + v + ")"
+	}
 	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
 	fn := "go2v_" + strings.ToLower(key)
 	t.addHelper(key, "fn "+fn+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
@@ -133,6 +137,12 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 			}
 			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
 				continue
+			}
+			if _, pm := t.isPMap(tn.Type()); pm {
+				continue // boxed as <Name>IBox in interfaces
+			}
+			if skipFuncs[pk.Path+"."+tn.Name()] {
+				continue // left out of translation
 			}
 			if it.Empty() {
 				for _, ptr := range []bool{false, true} {

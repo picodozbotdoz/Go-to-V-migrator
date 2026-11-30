@@ -339,7 +339,7 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 			return "go2v.Any(" + t.vType(named) + "IBox{v: " + s + "})"
 		}
 	}
-	if _, isFn := st.Underlying().(*types.Signature); isFn {
+	if _, isFn := st.Underlying().(*types.Signature); isFn && !isIterSeq(st) {
 		return "go2v.Any(go2v.FnVal{p: voidptr(" + s + ")})"
 	}
 	if cvt := t.boxWrap(st, s); cvt != "" {
@@ -440,7 +440,7 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 				off := "int(__offsetof(" + vt + ", " + vname + "))"
 				if cReservedField[vname] {
 					// V renames C keywords (_v_class) but __offsetof does not
-					off = "(fn () int { z := " + vt + "{}\n\t\t\t\treturn int(u64(voidptr(unsafe { &z." + vname + " })) - u64(voidptr(unsafe { &z }))) }())"
+					off = "(fn () int { z := " + vt + "{}\n\t\t\t\treturn int(u64(unsafe { voidptr(&z." + vname + ") }) - u64(unsafe { voidptr(&z) }))  }())"
 				}
 				b.WriteString(fmt.Sprintf("\t\t\tgo_reflect.RField{name: %s, pkg_path: %s, typ: %s, offset: %s, tag: %s, embedded: %v},\n",
 					vQuote(fl.Name()), vQuote(pp), t.fieldIdx(fl.Type()), off, vQuote(u.Tag(i)), fl.Embedded()))
@@ -575,6 +575,12 @@ func (t *pkgT) reflectCall0(tt types.Type, vt string, f func(string, ...any)) {
 	}
 	if _, ok := base.(*types.Named); !ok {
 		return
+	}
+	if _, pm := t.isPMap(base); pm {
+		return // PMap-lowered named maps have free-function methods
+	}
+	if bn := base.(*types.Named); bn.TypeArgs().Len() > 0 {
+		return // V cannot cast a voidptr to a generic instance pointer
 	}
 	mset := types.NewMethodSet(tt)
 	var cases []string

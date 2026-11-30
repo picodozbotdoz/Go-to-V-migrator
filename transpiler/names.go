@@ -135,15 +135,26 @@ func (t *pkgT) assignPackage() {
 			typeUsed[v] = true
 			n.names[obj] = v
 			if named, ok := o.Type().(*types.Named); ok {
-				t.nameMethods(named)
 				if st, ok := named.Underlying().(*types.Struct); ok {
+					plain := map[string]bool{}
+					for i := 0; i < st.NumFields(); i++ {
+						if f := st.Field(i); !f.Embedded() {
+							plain[t.fieldVName(f)] = true
+						}
+					}
 					for i := 0; i < st.NumFields(); i++ {
 						f := st.Field(i)
 						if _, done := n.names[f]; !done {
-							n.names[f] = fieldName(f)
+							fn := t.fieldVName(f)
+							if f.Embedded() && isRefEmbed(f.Type()) && plain[fn] {
+								// embedded Span vs field span: one V name
+								fn += "_embed"
+							}
+							n.names[f] = fn
 						}
 					}
 				}
+				t.nameMethods(named)
 			}
 		default:
 			v := safeIdent(snake(nm))
@@ -197,7 +208,7 @@ func (t *pkgT) assignPackage() {
 				// embedded pointer (and interface) fields are plain reference fields named
 				// like regular fields (see fieldName)
 				if _, done := n.names[f]; !done {
-					fnm := fieldName(f)
+					fnm := t.fieldVName(f)
 					// V forbids a field and a method of the same name
 					// (struct{ DefaultReader } promotes defaultReader())
 					ms := types.NewMethodSet(types.NewPointer(tn.Type()))
@@ -230,7 +241,7 @@ func fieldName(f *types.Var) string {
 			return safeIdent(snake(f.Name()))
 		}
 		// V embeds by type name.
-		t := f.Type()
+		t := types.Unalias(f.Type())
 		if nt, ok := t.(*types.Named); ok {
 			return pascal(nt.Obj().Name())
 		}
@@ -271,7 +282,10 @@ func (t *pkgT) nameMethods(named *types.Named) {
 	if st, ok := named.Underlying().(*types.Struct); ok {
 		for i := 0; i < st.NumFields(); i++ {
 			f := st.Field(i)
-			fn := fieldName(f)
+			fn := t.fieldVName(f)
+			if prev, ok := t.nm.names[f]; ok && strings.HasSuffix(prev, "_embed") {
+				fn = prev
+			}
 			for used[fn] {
 				fn += "_"
 			}
@@ -351,7 +365,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 		switch o := obj.(type) {
 		case *types.Var:
 			if o.IsField() {
-				t.nm.names[obj] = fieldName(o)
+				t.nm.names[obj] = t.fieldVName(o)
 				return true
 			}
 		case *types.TypeName:
@@ -422,7 +436,7 @@ func (t *pkgT) objName(obj types.Object) string {
 		return pascal(o.Name())
 	case *types.Var:
 		if o.IsField() {
-			n := fieldName(o)
+			n := t.fieldVName(o)
 			t.nm.names[obj] = n
 			return n
 		}
@@ -438,6 +452,15 @@ func (t *pkgT) objName(obj types.Object) string {
 			}
 			if nm := safeIdent(snake(o.Name())); vSpecialMethod[nm] {
 				return nm + "_"
+			}
+			if named, ok := sig.Recv().Type().(*types.Named); ok && named.Obj().Pkg() != nil {
+				if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
+					// the shim's V declaration decides (reflect.Type.bits)
+					shimIfaceMethodMut(pk.VMod, named.Obj().Name(), "")
+					if _, has := shimIfaceMut[pk.VMod+"."+named.Obj().Name()][snake(o.Name())]; has {
+						return snake(o.Name())
+					}
+				}
 			}
 		}
 		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil {
@@ -496,6 +519,7 @@ func labelName(name string) string {
 // named V field: pointers and interfaces (V embeds hold struct values
 // only), and named non-struct types (V embeds structs only).
 func isRefEmbed(et types.Type) bool {
+	et = types.Unalias(et)
 	if _, isPtr := et.(*types.Pointer); isPtr || types.IsInterface(et) {
 		return true
 	}
@@ -508,4 +532,29 @@ func isRefEmbed(et types.Type) bool {
 func isIfaceMethod(m *types.Func) bool {
 	r := m.Type().(*types.Signature).Recv()
 	return r != nil && types.IsInterface(r.Type())
+}
+
+// fieldVName is fieldName with value embeds named by their emitted V type
+// (renamed local types such as Alias2, mapped types such as
+// strings.Builder for bytes.Buffer).
+func (t *pkgT) fieldVName(o *types.Var) string {
+	n := fieldName(o)
+	if nt, ok := types.Unalias(o.Type()).(*types.Named); ok && o.Embedded() && !isRefEmbed(o.Type()) && nt.Obj().Pkg() != nil && (nt.Obj().Parent() != nt.Obj().Pkg().Scope() || !t.isTranslated(nt.Obj().Pkg().Path())) {
+		var vn string
+		if m, ok := stdTypes[nt.Obj().Pkg().Path()+"."+nt.Obj().Name()]; ok {
+			vn = m
+		} else if t.isTranslated(nt.Obj().Pkg().Path()) {
+			vn = t.objName(nt.Obj())
+		} else {
+			return n // shim types keep their Go name
+		}
+		if i := strings.Index(vn, "["); i >= 0 {
+			vn = vn[:i]
+		}
+		if i := strings.LastIndex(vn, "."); i >= 0 {
+			vn = vn[i+1:]
+		}
+		n = vn
+	}
+	return n
 }

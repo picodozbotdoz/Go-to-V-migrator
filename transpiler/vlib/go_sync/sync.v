@@ -243,6 +243,14 @@ pub fn (mut m Map_) store(k go2v.Any, v go2v.Any) {
 	m.keys[sk] = k
 }
 
+// clear is Map.Clear.
+pub fn (mut m Map_) clear() {
+	m.mu.lock()
+	m.keys = map[string]go2v.Any{}
+	m.m = map[string]go2v.Any{}
+	m.mu.unlock()
+}
+
 pub fn (mut m Map_) delete(k go2v.Any) {
 	m.mu.lock()
 	defer {

@@ -739,6 +739,9 @@ func (t *pkgT) isPkgQualified(sel *ast.SelectorExpr) bool {
 
 var shimIfaceMut = map[string]map[string]bool{}
 
+// shimIfaceLines: the declaration line of each shim interface method.
+var shimIfaceLines = map[string]map[string]string{}
+
 // shimIfaceMethodMut reports whether shim interface iface in module vmod
 // declares method under its `mut:` section. Unknown methods count as mut.
 func shimIfaceMethodMut(vmod, iface, method string) bool {
@@ -769,6 +772,10 @@ func shimIfaceMethodMut(vmod, iface, method string) bool {
 					}
 					if j := strings.Index(tl, "("); j > 0 {
 						ms[tl[:j]] = inMut
+						if shimIfaceLines[key] == nil {
+							shimIfaceLines[key] = map[string]string{}
+						}
+						shimIfaceLines[key][tl[:j]] = tl
 					}
 				}
 			}
@@ -777,6 +784,31 @@ func shimIfaceMethodMut(vmod, iface, method string) bool {
 	}
 	isMut, found := ms[method]
 	return isMut || !found
+}
+
+// shimIfaceLacks reports whether m is a method of a shim interface whose
+// hand-written V declaration omits it (reflect.Type.NumIn etc.), so a
+// forwarder to it cannot be emitted.
+func (t *pkgT) shimIfaceLacks(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig.Recv() == nil {
+		return false
+	}
+	named, ok := derefType(sig.Recv().Type()).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || !types.IsInterface(named) {
+		return false
+	}
+	pk := t.prog.pkgOf(named.Obj().Pkg())
+	if pk == nil || pk.Mode != modeShim {
+		return false
+	}
+	shimIfaceMethodMut(pk.VMod, named.Obj().Name(), "")
+	ms := shimIfaceMut[pk.VMod+"."+named.Obj().Name()]
+	if len(ms) == 0 {
+		return false // interface not found in the shim: keep old behavior
+	}
+	_, found := ms[t.objName(m)]
+	return !found
 }
 
 // callsFunc reports whether e calls a declared function or method (not a

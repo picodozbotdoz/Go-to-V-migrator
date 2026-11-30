@@ -123,6 +123,26 @@ pub fn (mut a Bool) store(v bool) {
 	a.m.unlock()
 }
 
+pub fn (mut a Bool) swap(v bool) bool {
+	a.m.lock()
+	old := a.v
+	a.v = v
+	a.m.unlock()
+	return old
+}
+
+pub fn (mut a Bool) compare_and_swap(old bool, new bool) bool {
+	a.m.lock()
+	defer {
+		a.m.unlock()
+	}
+	if a.v == old {
+		a.v = new
+		return true
+	}
+	return false
+}
+
 // Function forms on plain integers. V has no 32/64-bit atomics on
 // arbitrary addresses here; a global mutex keeps them consistent.
 __global atomic_mu = sync.new_mutex()

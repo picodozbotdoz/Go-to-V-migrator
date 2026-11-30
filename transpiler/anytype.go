@@ -185,7 +185,14 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 	if t.vType(ct) == "rune" {
 		return "rune(go2v.unbox2[" + sv + ", i32](" + subj + "))"
 	}
-	return "go2v.unbox2[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
+	cv := t.vType(ct)
+	if i := strings.Index(cv, "]["); i >= 0 && i+2 < len(cv) && cv[i+2] >= '0' && cv[i+2] <= '9' {
+		// V misparses a second generic argument like [][2]T: name it
+		al := "Go2vArrT" + mangleUpper(strings.ReplaceAll(cv, "[]", "S"))
+		t.addHelper("arrt_"+al, "pub type "+al+" = "+cv+"\n")
+		cv = al
+	}
+	return "go2v.unbox2[" + sv + ", " + cv + "](" + subj + ")"
 }
 
 // ifaceHelper generates helpers testing/converting a value of interface st

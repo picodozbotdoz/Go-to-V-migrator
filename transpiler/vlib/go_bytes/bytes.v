@@ -399,3 +399,56 @@ pub fn trim_prefix(s []u8, prefix []u8) []u8 {
 	}
 	return s
 }
+
+fn last_rune_start(s []u8, end int) int {
+	mut i := end - 1
+	for i > 0 && s[i] & 0xc0 == 0x80 && end - i < 4 {
+		i--
+	}
+	return i
+}
+
+// index_func mirrors bytes.IndexFunc.
+pub fn index_func(s []u8, f fn (rune) bool) int {
+	mut i := 0
+	for i < s.len {
+		n := utf8_char_len(s[i])
+		w := if n < 1 || i + n > s.len { 1 } else { n }
+		r := if w == 1 { rune(s[i]) } else { s[i..i + w].bytestr().runes()[0] }
+		if f(r) {
+			return i
+		}
+		i += w
+	}
+	return -1
+}
+
+// trim_left_func mirrors bytes.TrimLeftFunc.
+pub fn trim_left_func(s []u8, f fn (rune) bool) []u8 {
+	i := index_func(s, fn [f] (r rune) bool {
+		return !f(r)
+	})
+	if i < 0 {
+		return []u8{}
+	}
+	return s[i..]
+}
+
+// trim_right_func mirrors bytes.TrimRightFunc.
+pub fn trim_right_func(s []u8, f fn (rune) bool) []u8 {
+	mut end := s.len
+	for end > 0 {
+		st := last_rune_start(s, end)
+		r := s[st..end].bytestr().runes()[0]
+		if !f(r) {
+			break
+		}
+		end = st
+	}
+	return s[..end]
+}
+
+// trim_func mirrors bytes.TrimFunc.
+pub fn trim_func(s []u8, f fn (rune) bool) []u8 {
+	return trim_right_func(trim_left_func(s, f), f)
+}

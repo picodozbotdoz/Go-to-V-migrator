@@ -186,6 +186,7 @@ pub interface Type {
 	num_field() int
 	field(i int) StructField
 	field_by_name(name string) (StructField, bool)
+	field_by_index(index []int) StructField
 	num_method() int
 	implements_(u Type) bool
 	assignable_to(u Type) bool
@@ -1838,4 +1839,66 @@ pub fn (v Value) call(args []Value) []Value {
 		out << value_of(r)
 	}
 	return out
+}
+
+// SliceHeader and StringHeader mirror V's array and string layouts (not
+// Go's), so the unsafe header idioms read and write the right words.
+pub struct SliceHeader {
+pub mut:
+	data         usize
+	offset       int
+	len          int
+	cap          int
+	flags        u32
+	element_size int = 1
+}
+
+pub struct StringHeader {
+pub mut:
+	data   usize
+	len    int
+	is_lit int
+}
+
+pub fn (v Value) set_zero() {
+	v.must_set('SetZero')
+	if v.typ.zero_fn != unsafe { nil } {
+		v.typ.zero_fn(v.ptr)
+	} else {
+		unsafe { vmemset(v.ptr, 0, v.typ.size) }
+	}
+}
+
+pub fn (t &RType) field_by_index(index []int) StructField {
+	mut ft := unsafe { t }
+	mut f := StructField{}
+	for i, x in index {
+		if i > 0 {
+			mut nt := f.type_.go2v_rtype()
+			if nt.kind == k_ptr {
+				nt = nt.elem().go2v_rtype()
+			}
+			ft = nt
+		}
+		f = ft.field(x)
+	}
+	f.index = index.clone()
+	return f
+}
+
+// grow mirrors reflect.Value.Grow for slices.
+pub fn (v Value) grow(n int) {
+	v.must_set('Grow')
+	mut arr := unsafe { &array(v.ptr) }
+	if arr.len + n > arr.cap {
+		unsafe { arr.grow_cap(arr.len + n - arr.cap) }
+	}
+}
+
+// equal mirrors reflect.Value.Equal (by value, through interfaces).
+pub fn (v Value) equal(u Value) bool {
+	if !v.is_valid() || !u.is_valid() {
+		return v.is_valid() == u.is_valid()
+	}
+	return deep_equal(v.interface_(), u.interface_())
 }

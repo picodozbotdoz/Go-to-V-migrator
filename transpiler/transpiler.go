@@ -61,6 +61,7 @@ type pkgT struct {
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
 	genLitRanges   []posRange
+	ifaceSig       bool // rendering an interface method signature
 	hoistingTP     bool // valueExpr: rendering a type-param call to hoist // generic funcs holding closures (V checker bugs)
 	swBreak        string
 	jsonTmp        int
@@ -726,7 +727,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		for i := 0; i < u.NumExplicitMethods(); i++ {
 			m := u.ExplicitMethod(i)
 			t.sigMut0 = t.shimIfaceMutParam(m, 0)
+			t.ifaceSig = true
 			line := t.objName(m) + t.sigString(m.Type().(*types.Signature), false)
+			t.ifaceSig = false
 			t.sigMut0 = false
 			if t.ifaceMethodMut(m) {
 				mutMs = append(mutMs, line)
@@ -754,12 +757,47 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("")
 			t.emitNilStruct(pub, name, u)
 		}
+	case *types.Signature:
+		t.p("%stype %s%s = %s", pub, name, tparams, t.vType(u))
 	default:
 		t.p("%stype %s = %s", pub, name, t.vType(u))
 	}
 	t.p("")
 	// error implementers need code()
 	named, _ := obj.Type().(*types.Named)
+	if _, pm := t.isPMap(obj.Type()); pm && named != nil && named.NumMethods() > 0 && named.TypeParams().Len() == 0 {
+		// PMap-lowered named maps cannot implement interfaces (their
+		// methods are free functions): box them
+		box := name + "IBox"
+		t.p("%sstruct %s {", pub, box)
+		t.p("pub:")
+		t.p("\tv %s", name)
+		t.p("}")
+		t.p("")
+		for i := 0; i < named.NumMethods(); i++ {
+			m := named.Method(i)
+			fn, ok := t.pmapMethodFunc(m)
+			if !ok {
+				continue
+			}
+			msig := m.Type().(*types.Signature)
+			args := []string{"b.v"}
+			var ps []string
+			for j := 0; j < msig.Params().Len(); j++ {
+				a := fmt.Sprintf("a%d", j)
+				args = append(args, a)
+				ps = append(ps, a+" "+t.vType(msig.Params().At(j).Type()))
+			}
+			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
+			ret := "return "
+			if msig.Results().Len() == 0 {
+				ret = ""
+			}
+			t.p("\t%s%s(%s)", ret, fn, strings.Join(args, ", "))
+			t.p("}")
+			t.p("")
+		}
+	}
 	if _, isFn := obj.Type().Underlying().(*types.Signature); isFn && named != nil && named.NumMethods() > 0 {
 		// V function types cannot implement interfaces; box them.
 		box := name + "IBox"
@@ -813,7 +851,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	if named != nil && t.implementsError(named) {
 		if _, isStruct := named.Underlying().(*types.Struct); isStruct || true {
 			recv := "_"
-			t.p("fn (%s %s) code() int {", recv, name)
+			t.p("fn (%s %s%s) code() int {", recv, name, tparams)
 			t.p("\treturn 0")
 			t.p("}")
 			t.p("")
@@ -1262,7 +1300,8 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 				t.p("")
 				t.p("pub fn go2v_g_%s_set(v %s) {", t.objName(obj), gt)
 				_, isMap := obj.Type().Underlying().(*types.Map)
-				if _, isSl := obj.Type().Underlying().(*types.Slice); isSl || isMap {
+				_, isPtr := obj.Type().Underlying().(*types.Pointer)
+				if _, isSl := obj.Type().Underlying().(*types.Slice); isSl || isMap || isPtr {
 					// V rejects array = array; Go's assignment aliases the
 					// source slice, which unsafe preserves (clone would not)
 					t.p("\t%s = unsafe { v }", t.objName(obj))
@@ -1431,6 +1470,10 @@ var bodylessFuncs = map[string]string{
 	"internal/chacha8rand.block":                "fn block(seed &Go2vSlicearr_u64, blocks &Go2vSlicearr_u64, counter u32) {\n\tblock_generic(seed, blocks, counter)\n}",
 	"crypto/internal/boring/sig.FIPSOnly":       "pub fn fips_only() {}",
 	"crypto/internal/boring/sig.StandardCrypto": "pub fn standard_crypto() {}",
+	// hash/crc32 amd64 assembly: unreachable, internal/cpu reports no SSE4.2/CLMUL
+	"hash/crc32.castagnoliSSE42":       "fn castagnoli_sse42(crc u32, p []u8) u32 {\n\tpanic('go2v: no SSE4.2')\n}",
+	"hash/crc32.castagnoliSSE42Triple": "fn castagnoli_sse42_triple(crc_a u32, crc_b u32, crc_c u32, a []u8, b []u8, c []u8, rounds u32) (u32, u32, u32) {\n\tpanic('go2v: no SSE4.2')\n}",
+	"hash/crc32.ieeeCLMUL":             "fn ieee_clmul(crc u32, p []u8) u32 {\n\tpanic('go2v: no CLMUL')\n}",
 }
 
 func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
@@ -1841,7 +1884,15 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 			ts = append(ts, "go2v.ErrV")
 			continue
 		}
-		ts = append(ts, t.vType(r.At(i).Type()))
+		rt := t.vType(r.At(i).Type())
+		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.ifaceSig {
+			// V misparses `m() fn ()` in an interface (the method reads as
+			// returning void): name the fn type
+			al := "Go2vFnT" + mangleUpper(rt)
+			t.addHelper("fnt_"+al, "pub type "+al+" = "+rt+"\n")
+			rt = al
+		}
+		ts = append(ts, rt)
 	}
 	switch len(ts) {
 	case 0:
@@ -2177,7 +2228,8 @@ func importUsed(imp, body string) bool {
 			for i < len(body) && body[i] != '\n' {
 				i++
 			}
-		case i+n < len(body) && body[i+n] == '.' && body[i:i+n] == alias && (i == 0 || !isIdentByte(body[i-1])):
+		case i+n < len(body) && body[i+n] == '.' && body[i:i+n] == alias && (i == 0 || !isIdentByte(body[i-1])) &&
+			(i == 0 || body[i-1] != '.' || (i >= 3 && body[i-3:i] == "...")):
 			return true
 		}
 	}

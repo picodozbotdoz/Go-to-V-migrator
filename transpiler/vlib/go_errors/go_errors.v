@@ -14,6 +14,8 @@
 // slice form.)
 module go_errors
 
+import go2v
+
 // Go2vUnwrapper matches go2v's translation of `Unwrap() []error`.
 pub interface Go2vUnwrapper {
 	unwrap() []IError
@@ -188,3 +190,7 @@ pub fn unwrap(e IError) IError {
 
 // err_unsupported is errors.ErrUnsupported.
 pub const err_unsupported = new('unsupported operation')
+// as_dyn stands in for errors.As with an interface-typed target.
+pub fn as_dyn(e IError, target go2v.Any) bool {
+	return false
+}

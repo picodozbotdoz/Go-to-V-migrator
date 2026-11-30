@@ -260,3 +260,23 @@ pub fn sorted[E](s []E) []E {
 pub fn collect[E](s []E) []E {
 	return s.clone()
 }
+
+// compare mirrors slices.Compare.
+pub fn compare[E](a []E, b []E) int {
+	n := if a.len < b.len { a.len } else { b.len }
+	for i in 0 .. n {
+		if a[i] < b[i] {
+			return -1
+		}
+		if a[i] > b[i] {
+			return 1
+		}
+	}
+	if a.len < b.len {
+		return -1
+	}
+	if a.len > b.len {
+		return 1
+	}
+	return 0
+}

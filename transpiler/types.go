@@ -25,6 +25,7 @@ var stdTypes = map[string]string{
 	"io/fs.FileInfo":  "go2v.FileInfo",
 	"io/fs.FileMode":  "u32",
 	"os.File":         "go2v.File",
+	"log.Logger":      "go_io.GoLogger",
 	"os.Process":      "go2v.OsProcess",
 	"os.Signal":       "go2v.OsSignal",
 	"fmt.Stringer":    "go2v.Stringer",
@@ -137,7 +138,14 @@ func (t *pkgT) elemType(tt types.Type) string {
 		t.addHelper("fnalias_"+name, "pub type "+name+" = "+s+"\n")
 		return name
 	}
-	return t.vType(tt)
+	v := t.vType(tt)
+	if strings.HasPrefix(v, "fn ") {
+		// a named fn type spelled inline: `[]fn () !T{}` misparses
+		name := "Go2vFn" + mangleUpper(v)
+		t.addHelper("fnalias_"+name, "pub type "+name+" = "+v+"\n")
+		return name
+	}
+	return v
 }
 
 func mangleUpper(s string) string {
@@ -189,6 +197,9 @@ func (t *pkgT) anonType(tt types.Type) string {
 	}
 	t.anon[key] = name + tps
 	saved, savedInd := t.out, t.ind
+	savedPre := t.pre // pending statements belong to the enclosing body
+	t.pre = nil
+	defer func() { t.pre = savedPre }()
 	t.out = &bytes.Buffer{}
 	t.ind = 0
 	switch u := tt.(type) {
@@ -202,7 +213,9 @@ func (t *pkgT) anonType(tt types.Type) string {
 		for i := 0; i < u.NumMethods(); i++ {
 			m := u.Method(i)
 			t.sigMut0 = t.shimIfaceMutParam(m, 0)
+			t.ifaceSig = true
 			line := t.objName(m) + t.sigString(m.Type().(*types.Signature), false)
+			t.ifaceSig = false
 			t.sigMut0 = false
 			if t.ifaceMethodMut(m) {
 				mutMs = append(mutMs, line) // must match the Go2vNil sentinel
@@ -326,6 +339,9 @@ func basicV(b *types.Basic) string {
 		return "voidptr"
 	case types.UntypedNil:
 		return "voidptr"
+	case types.Complex64, types.Complex128, types.UntypedComplex:
+		// V has no complex numbers: the real part (see constLit, real())
+		return "f64"
 	}
 	return "UNSUPPORTED_" + b.Name()
 }
@@ -412,7 +428,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Signature:
 		return t.elemType(tt) + "(unsafe { nil })"
 	case *types.Chan:
-		return t.vType(tt) + "{}"
+		return "(" + t.vType(tt) + "{})" // `or { chan T{} }` does not parse
 	case *types.Interface:
 		if z := t.nilIfaceValue(tt); z != "" {
 			return z
@@ -439,6 +455,10 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 	vt := t.vType(tt)
 	switch v.Kind() {
+	case constant.Complex:
+		// V has no complex numbers; go2v models them by their real part
+		re, _ := constant.Float64Val(constant.Real(v))
+		return "f64(" + strconv.FormatFloat(re, 'g', -1, 64) + ")"
 	case constant.Bool:
 		return strconv.FormatBool(constant.BoolVal(v))
 	case constant.String:

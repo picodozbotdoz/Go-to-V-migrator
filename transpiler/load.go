@@ -62,6 +62,9 @@ var translateStd = map[string]bool{
 	"net/url":               true,
 	"internal/saferio":      true,
 	"archive/zip":           true,
+	"go/doc":                true,
+	"internal/lazyregexp":   true,
+	"go/doc/comment":        true,
 	"mime":                  true,
 	"mime/multipart":        true,
 	"mime/quotedprintable":  true,
@@ -126,6 +129,15 @@ var skipFuncs = map[string]bool{
 	"math/big.byteReader":            true,
 	"math/big.byteReader.ReadByte":   true,
 	"math/big.byteReader.UnreadByte": true,
+	// archive/zip's fs.FS view (fs.File is not mapped)
+	"archive/zip.Reader.Open":          true,
+	"archive/zip.openDir":              true,
+	"archive/zip.openDir.Close":        true,
+	"archive/zip.openDir.Stat":         true,
+	"archive/zip.openDir.Read":         true,
+	"archive/zip.openDir.ReadDir":      true,
+	"archive/zip.fileInfoDirEntry":     true,
+	"archive/zip.fileListEntry.stat":   true,
 }
 
 // Package is one Go package of a program.
@@ -289,6 +301,10 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
 		}
+		if vlibModules[base] {
+			// a local module would shadow V's own (vlib/log imports term)
+			base += "_"
+		}
 	}
 	name := base
 	for i := 2; p.vmods[name] != "" && p.vmods[name] != bp.ImportPath; i++ {
@@ -391,4 +407,14 @@ func (p *Program) pkgOf(tp *types.Package) *Package {
 		return nil
 	}
 	return p.byPath[tp.Path()]
+}
+
+// vlibModules are V standard modules that a translated module must not
+// shadow (V resolves local modules first, also inside vlib).
+var vlibModules = map[string]bool{}
+
+func init() {
+	for _, m := range strings.Fields("archive arrays benchmark bitfield build builtin cli clipboard compress context coroutines crypto datatypes db dl dlmalloc encoding eventbus fasthttp flag fontstash gg goroutines gx hash i18n image io ios js json log macos maps math mcp ncurses net orm os pico_http_parser picoev picohttpparser pool rand readline regex runtime semver sokol stbi strconv strings sync term time toml v v2 v3 veb wasm x yaml") {
+		vlibModules[m] = true
+	}
 }

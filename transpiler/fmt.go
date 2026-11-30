@@ -397,6 +397,13 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			}
 			return t.fmtFinish("go2v_fmt_f64(f64("+x+"))", false, f)
 		case u.Info()&types.IsInteger != 0:
+			if f.prec != "" && f.width == "" && verb != 'c' && verb != 'q' && verb != 'U' {
+				// %.Nd: at least N digits, which V spells as zero-padding
+				f.width, f.prec, f.zero = strings.TrimPrefix(f.prec, "."), "", true
+				if f.width == "" || f.width == "0" {
+					f.width, f.zero = "", false
+				}
+			}
 			// i64-cast when V cannot format the type directly
 			vt := t.vType(tt)
 			vx := x
@@ -480,7 +487,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			}
 			return "'&' + " + t.fmtOf("(*"+x+")", u.Elem(), verb, plus, f)
 		}
-		return "'0x' + u64(voidptr(" + x + ")).hex()"
+		return "'0x' + u64(unsafe { voidptr(" + stripUnsafe(x) + ") }).hex()"
 	case *types.Slice, *types.Array:
 		var elem types.Type
 		if s, ok := u.(*types.Slice); ok {
@@ -550,9 +557,9 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				if _, isPtr := fld.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(fld.Type(), "String") && !t.hasMethod(fld.Type(), "Error") {
 					// Go prints nested pointers as addresses
 					if fld.Embedded() {
-						p = "'0x' + u64(voidptr(&s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(&s." + t.objName(fld) + ") }).hex()"
 					} else {
-						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(s." + t.objName(fld) + ") }).hex()"
 					}
 				} else {
 					// Go's + flag adds field names, never signs: propagate it
@@ -986,9 +993,9 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 				var p string
 				if _, isPtr := fld.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(fld.Type(), "String") && !t.hasMethod(fld.Type(), "Error") {
 					if fld.Embedded() {
-						p = "'0x' + u64(voidptr(&s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(&s." + t.objName(fld) + ") }).hex()"
 					} else {
-						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(s." + t.objName(fld) + ") }).hex()"
 					}
 				} else {
 					p = t.fmtOf("s."+t.objName(fld), fld.Type(), 'v', false, f)
@@ -1479,7 +1486,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		if tt != nil {
 			if _, isPtr := tt.Underlying().(*types.Pointer); isPtr {
 				// nil prints 0x0 exactly like Go; live addresses differ
-				return t.fmtFinish("'0x' + u64(voidptr("+x+")).hex()", false, f)
+				return t.fmtFinish("'0x' + u64(unsafe { voidptr("+stripUnsafe(x)+") }).hex()", false, f)
 			}
 			switch tt.Underlying().(type) {
 			case *types.Slice, *types.Map, *types.Signature:

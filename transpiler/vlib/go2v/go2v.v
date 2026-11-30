@@ -113,6 +113,14 @@ pub fn (m &PMap[K, V]) len() int {
 	return m.vals.len
 }
 
+// key_list returns the keys (empty for a nil map).
+pub fn (m &PMap[K, V]) key_list() []K {
+	if isnil(m) {
+		return []K{}
+	}
+	return m.keys.values()
+}
+
 // rvals returns the values map for ranging (empty for a nil map).
 pub fn (m &PMap[K, V]) rvals() map[string]V {
 	if isnil(m) {
@@ -1819,6 +1827,7 @@ pub fn same[T](pa voidptr, pb voidptr) bool {
 // NewReplacer was called with. replace applies the pairs sequentially, which
 // matches Go's single pass as long as an earlier replacement does not
 // contain a later pattern (true for go2v's own uses).
+@[heap]
 pub struct GoReplacer {
 pub mut:
 	pairs []string
@@ -2264,6 +2273,7 @@ fn C.write(int, voidptr, usize) isize
 fn C.fsync(int) int
 fn C.fchmod(int, u32) int
 fn C.lseek(int, i64, int) i64
+fn C.pread(int, voidptr, usize, i64) isize
 fn C.getpid() int
 fn C.rename(&char, &char) int
 
@@ -2391,6 +2401,27 @@ pub fn (mut f File) read(mut p []u8) !int {
 		return error('EOF')
 	}
 	return int(n)
+}
+
+// read_at mirrors os.File.ReadAt (a short read at end of file returns
+// the bytes read; EOF only when none were).
+pub fn (mut f File) read_at(mut p []u8, off i64) !int {
+	f.check('read')!
+	mut got := 0
+	for got < p.len {
+		n := C.pread(f.fd, unsafe { &u8(p.data) + got }, usize(p.len - got), off + got)
+		if n < 0 {
+			return path_err('read', f.name)
+		}
+		if n == 0 {
+			break
+		}
+		got += int(n)
+	}
+	if got == 0 && p.len > 0 {
+		return error('EOF')
+	}
+	return got
 }
 
 pub fn (mut f File) write(p []u8) !int {
@@ -3114,4 +3145,44 @@ pub fn seq_collect[T](f fn (fn (T) bool)) []T {
 pub struct ErrV {
 pub:
 	e IError = IError(none)
+}
+
+// slice_from_raw builds a slice over existing memory (Go's
+// *(*[]T)(unsafe.Pointer(&sliceHeader{...})) idiom).
+pub fn slice_from_raw[T](data voidptr, len int, cap int) []T {
+	mut a := []T{}
+	unsafe {
+		a.data = data
+		a.len = len
+		a.cap = cap
+	}
+	return a
+}
+
+// callers mirrors runtime.Callers: no stack introspection in V.
+pub fn callers(skip int, pc []usize) int {
+	return 0
+}
+
+// keep_alive mirrors runtime.KeepAlive (V's GC is conservative).
+pub fn keep_alive[T](x T) {}
+
+// seq_call calls a lowered iter.Seq (a slice) with yield.
+pub fn seq_call[T](s []T, yield fn (T) bool) {
+	for x in s {
+		if !yield(x) {
+			return
+		}
+	}
+}
+
+// json_type_param_unsupported stands in for json decoding into a type
+// parameter (the helpers are generated per concrete type).
+pub fn json_type_param_unsupported() ! {
+	return error('json: go2v cannot decode into a type parameter')
+}
+
+// runtime_stack mirrors runtime.Stack: no traceback is available.
+pub fn runtime_stack(buf []u8, all bool) int {
+	return 0
 }

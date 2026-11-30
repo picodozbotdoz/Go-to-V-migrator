@@ -280,7 +280,7 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		if zeros == "" {
 			t.p("%s or {}", t.rawExpr(e))
 		} else {
-			t.p("_ := %s or { %s }", t.rawExpr(e), zeros)
+			t.p("_ := %s or { %s }", t.stripTemplateOr(t.rawExpr(e)), zeros)
 		}
 		return
 	}
@@ -348,6 +348,19 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		return
 	}
 	define := s.Tok == token.DEFINE
+	if len(s.Rhs) == 1 && t.allBlankIdents(s.Lhs) {
+		if c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
+			if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
+				// _, _ = f(): a call statement (mapped methods such as
+				// strings.Builder.write_rune return nothing in V)
+				t.emitExprStmt(c)
+				return
+			}
+		}
+	}
+	if t.emitBufWriteAssign(s, define) {
+		return
+	}
 	// result call with error
 	if len(s.Rhs) == 1 && len(s.Lhs) >= 1 && t.isResultCall(s.Rhs[0]) {
 		t.emitResultAssign(s.Lhs, s.Rhs[0], define)
@@ -720,6 +733,12 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 	}
 	for _, a := range c.Args[1:] {
 		v := t.valueExpr(a, st.Elem(), false)
+		if strings.HasPrefix(format, "unsafe") && strings.Contains(v, "unsafe {") {
+			// V rejects nested unsafe blocks
+			tmp := t.tmp("av")
+			t.p("%s := %s", tmp, v)
+			v = tmp
+		}
 		if _, isSlice := st.Elem().Underlying().(*types.Slice); isSlice {
 			v = "[" + v + "]"
 			t.p(format, target, v)
@@ -888,6 +907,9 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		}
 	}
 	c := t.rawExpr(call)
+	if strings.HasSuffix(c, " or { 0 }") {
+		c = t.stripTemplateOr(c) // the template's own error swallowing
+	}
 	if len(vals) == 0 {
 		t.p("%s%s", c, orBlock)
 		return
@@ -1766,7 +1788,41 @@ func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
 	case *ast.ExprStmt:
 		x = a.X.(*ast.TypeAssertExpr).X
 	}
+	t.dropComplexCases(s.Body)
 	t.emitIfaceSwitch(s, x, bind)
+}
+
+// dropComplexCases removes complex64/complex128 cases from a type switch:
+// V has no complex types, so no value can hold one.
+func (t *pkgT) dropComplexCases(body *ast.BlockStmt) {
+	isCx := func(e ast.Expr) bool {
+		tt := t.typeOf(e)
+		if tt == nil {
+			return false
+		}
+		b, ok := tt.Underlying().(*types.Basic)
+		return ok && b.Info()&types.IsComplex != 0
+	}
+	var keep []ast.Stmt
+	for _, c := range body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			keep = append(keep, c)
+			continue
+		}
+		var l []ast.Expr
+		for _, e := range cc.List {
+			if !isCx(e) {
+				l = append(l, e)
+			}
+		}
+		if len(l) == 0 {
+			continue
+		}
+		cc.List = l
+		keep = append(keep, c)
+	}
+	body.List = keep
 }
 
 // emitMatchTypeSwitch is the former match-based translation, kept for
@@ -2474,4 +2530,67 @@ func (t *pkgT) emitTupleAssignErrV(vals []ast.Expr, rhs string, define bool, pos
 		}
 		t.emitTupleAssign([]ast.Expr{v}, val, define && t.isNewDef(v))
 	}
+}
+
+func (t *pkgT) allBlankIdents(es []ast.Expr) bool {
+	for _, e := range es {
+		if id, ok := e.(*ast.Ident); !ok || id.Name != "_" {
+			return false
+		}
+	}
+	return true
+}
+
+// emitBufWriteAssign lowers `n, err = buf.WriteX(v)` on bytes.Buffer and
+// strings.Builder (V builders: no error, some return nothing): the call
+// becomes a statement, n the written length and err nil.
+func (t *pkgT) emitBufWriteAssign(s *ast.AssignStmt, define bool) bool {
+	if len(s.Lhs) != 2 || len(s.Rhs) != 1 {
+		return false
+	}
+	c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr)
+	if !ok || len(c.Args) != 1 {
+		return false
+	}
+	sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	m, ok := t.info.Uses[sel.Sel].(*types.Func)
+	if !ok || m.Type().(*types.Signature).Recv() == nil {
+		return false
+	}
+	rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named)
+	if !ok || rn.Obj().Pkg() == nil {
+		return false
+	}
+	key := rn.Obj().Pkg().Path() + "." + rn.Obj().Name()
+	if key != "bytes.Buffer" && key != "strings.Builder" {
+		return false
+	}
+	var n string
+	switch m.Name() {
+	case "Write", "WriteString":
+		tmp := t.tmp("wv")
+		t.p("%s := %s", tmp, t.expr(c.Args[0]))
+		n = tmp + ".len"
+	case "WriteRune":
+		tmp := t.tmp("wr")
+		t.p("%s := %s", tmp, t.expr(c.Args[0]))
+		n = "rune(" + tmp + ").str().len"
+	default:
+		return false
+	}
+	if call := t.expr(s.Rhs[0]); strings.HasSuffix(call, " or { 0 }") {
+		t.p("_ := %s", call)
+	} else {
+		t.p("%s", call)
+	}
+	if id, ok := s.Lhs[0].(*ast.Ident); !ok || id.Name != "_" {
+		t.assignOrDefine(s.Lhs[0], n, define && t.isNewDef(s.Lhs[0]))
+	}
+	if id, ok := s.Lhs[1].(*ast.Ident); !ok || id.Name != "_" {
+		t.assignOrDefine(s.Lhs[1], "IError(none)", define && t.isNewDef(s.Lhs[1]))
+	}
+	return true
 }

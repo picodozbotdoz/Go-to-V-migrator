@@ -7,6 +7,7 @@ module go_syscall
 #include <string.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/file.h>
 
 fn C.kill(pid int, sig int) int
 fn C.open(path &char, flags int, mode u32) int
@@ -14,6 +15,7 @@ fn C.close(fd int) int
 fn C.read(fd int, buf voidptr, n usize) isize
 fn C.write(fd int, buf voidptr, n usize) isize
 fn C.dup(fd int) int
+fn C.flock(fd int, how int) int
 fn C.strerror(e int) &char
 
 // Errno is syscall.Errno.
@@ -215,5 +217,12 @@ pub fn process_signal(pid int, sig_num int) ! {
 			return error('os: process already finished')
 		}
 		return ErrnoErrBox{e}
+	}
+}
+
+// flock mirrors syscall.Flock.
+pub fn flock(fd int, how int) ! {
+	if C.flock(fd, how) != 0 {
+		return ErrnoErrBox{errno()}
 	}
 }

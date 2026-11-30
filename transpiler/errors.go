@@ -87,7 +87,16 @@ func (t *pkgT) isResultCall(e ast.Expr) bool {
 			}
 		}
 		if s := t.info.Selections[sel]; s != nil {
-			if named, ok := derefType(s.Recv()).(*types.Named); ok && named.Obj().Pkg() != nil && !t.isTranslated(named.Obj().Pkg().Path()) {
+			recvT := s.Recv()
+			if len(s.Index()) > 1 {
+				// promoted through an embed: the method's own receiver
+				if m, ok := s.Obj().(*types.Func); ok {
+					if r := m.Type().(*types.Signature).Recv(); r != nil {
+						recvT = r.Type()
+					}
+				}
+			}
+			if named, ok := derefType(recvT).(*types.Named); ok && named.Obj().Pkg() != nil && !t.isTranslated(named.Obj().Pkg().Path()) {
 				key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + sel.Sel.Name
 				if t.isShim(named.Obj().Pkg().Path()) && stdMethods[key] == "" {
 					return true

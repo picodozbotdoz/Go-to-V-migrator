@@ -79,7 +79,7 @@ var stdFuncs = map[string]string{
 	"math.Cos":               "math.cos($0)",
 	"math.Inf":               "math.inf($0)",
 	"math.NaN":               "math.nan()",
-	"unsafe.String":          "go2v.unsafe_string($0, $1)",
+	"unsafe.String":          "go2v.unsafe_string($0, int($1))",
 	"unsafe.Slice":           "go2v.unsafe_slice($0, int($1))",
 	"unsafe.SliceData":       "go2v.slice_data($0)",
 	"unsafe.StringData":      "$0.str",
@@ -107,6 +107,10 @@ var stdFuncs = map[string]string{
 	"unicode.IsGraphic":      "go2v.is_graphic($0)",
 	"runtime.Caller":         "go2v.caller($0)",
 	"runtime.Version":        "'go1.25-go2v'",
+	"log.New":                "go_io.log_new($0, $1, $2)",
+	"runtime.Stack":          "go2v.runtime_stack($0, $1)",
+	"runtime.Callers":        "go2v.callers($0, $1)",
+	"runtime.KeepAlive":      "go2v.keep_alive($0)",
 	"runtime.FuncForPC":      "go2v.func_for_pc($0)",
 	"runtime.AddCleanup":     "go2v.add_cleanup()",
 	"runtime.LockOSThread":   "go2v.lock_os_thread()",
@@ -408,6 +412,15 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			}
 		}
 	}
+	if (key == "maps.Keys" || key == "maps.Values") && len(c.Args) == 1 {
+		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
+			// synthesized PMap (map stored inside another map)
+			if key == "maps.Keys" {
+				return t.expr(c.Args[0]) + ".key_list()", true
+			}
+			return t.expr(c.Args[0]) + ".rvals().values()", true
+		}
+	}
 	tmpl, ok := stdFuncs[key]
 	if !ok {
 		if t.isMapped(path) {
@@ -526,6 +539,16 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Bytes":                     "$v[0..$v.len]",
 	"bytes.Buffer.Reset":                     "$r.clear()",
 	"bytes.Buffer.Cap":                       "$r.cap",
+	"strings.Builder.Cap":                    "$r.cap",
+	"bytes.Buffer.AvailableBuffer":           "[]u8{}",
+	"bytes.Buffer.Grow":                      "$r.ensure_cap($r.len + $0)",
+	"log.Logger.Output":    "$r.output($0, $1)",
+	"log.Logger.SetOutput": "$r.set_output($0)",
+	"log.Logger.SetPrefix": "$r.set_prefix($0)",
+	"log.Logger.SetFlags":  "$r.set_flags($0)",
+	"log.Logger.Writer":    "$r.writer()",
+	"log.Logger.Prefix":    "$r.prefix()",
+	"log.Logger.Flags":     "$r.flags()",
 	"runtime.Func.Name":                      "$r.name",
 	"bytes.Buffer.WriteTo":                   "go_bytes.builder_write_to(mut $v, $0)",
 	// os.ReadDir/os.Stat and the embed fs helpers return go2v.DirEntry and
@@ -597,6 +620,29 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 	if _, isPtr := t.typeOf(sel.X).(*types.Pointer); isPtr {
 		val = "(*" + recv + ")"
 	}
+	if idx := s.Index(); len(idx) > 1 {
+		// promoted through embedded fields: the template applies to the
+		// embedded value (e.Builder for a bytes.Buffer embed)
+		path := recv
+		var cur types.Type = t.typeOf(sel.X)
+		okPath := true
+		for _, d := range idx[:len(idx)-1] {
+			st, ok := derefType(cur).Underlying().(*types.Struct)
+			if !ok || d >= st.NumFields() {
+				okPath = false
+				break
+			}
+			f := st.Field(d)
+			path += "." + t.objName(f)
+			cur = f.Type()
+		}
+		if okPath {
+			recv, val = path, path
+			if _, isPtr := cur.(*types.Pointer); isPtr {
+				val = "(*" + path + ")"
+			}
+		}
+	}
 	out := strings.ReplaceAll(strings.ReplaceAll(tmpl, "$r", recv), "$v", val)
 	return t.applyTemplate(out, args), true
 }
@@ -614,7 +660,7 @@ var stdResultFuncs = map[string]bool{
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
-	"os.UserHomeDir": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.UserHomeDir": true, "log.Logger.Output": true, "os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true,
 	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }
@@ -838,6 +884,12 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		}
 		ptr, ok := ast.Unparen(c.Args[1]).(*ast.UnaryExpr)
 		if !ok || ptr.Op != token.AND {
+			if types.IsInterface(t.typeOf(c.Args[1])) {
+				// a dynamic target (forwarding As methods): the matching
+				// needs runtime type info go2v does not keep
+				t.warn(c, "errors.As with a dynamic target always reports false")
+				return "go_errors.as_dyn(" + errArg(0) + ", " + t.expr(c.Args[1]) + ")", true
+			}
 			return "", false
 		}
 		// target is any addressable lvalue: a variable, struct field,
