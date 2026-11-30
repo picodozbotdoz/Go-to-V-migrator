@@ -40,6 +40,8 @@ var stdFuncs = map[string]string{
 	"strings.IndexByte":                "$0.index_u8($1)",
 	"strings.IndexRune":                "go2v_index($0, rune($1).str())",
 	"strings.Split":                    "go2v_split($0, $1)",
+	"strings.SplitSeq":                 "go2v_split($0, $1)", // iter.Seq is lowered to []T
+	"strings.FieldsSeq":                "$0.fields()",
 	"strings.SplitN":                   "$0.split_nth($1, $2)",
 	"strings.Join":                     "$0.join($1)",
 	"strings.Repeat":                   "$0.repeat($1)",

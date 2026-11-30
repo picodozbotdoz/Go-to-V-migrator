@@ -272,6 +272,19 @@ func newPkgT(prog *Program, pk *Package) *pkgT {
 		// V rejects locals named like the enclosing module
 		t.nm.pkgUsed[pk.VMod] = true
 	}
+	for _, f := range pk.Files {
+		for _, is := range f.Imports {
+			{
+				// V rejects any name that shadows an imported module (a
+				// dot import has no Go name in scope at all)
+				if im := pk.Info.PkgNameOf(is); im != nil {
+					if ipk := prog.pkgOf(im.Imported()); ipk != nil && ipk.Mode != modeMapped {
+						t.nm.pkgUsed[ipk.VMod] = true
+					}
+				}
+			}
+		}
+	}
 	return t
 }
 
@@ -1001,12 +1014,20 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 		}
 		t.p("%s %s%s", t.objName(f), t.vType(f.Type()), def)
 	}
+	blanks := map[string]bool{}
 	for _, f := range fields {
 		def := t.fieldDefault(f.Type())
 		if def != "" {
 			def = " = " + def
 		}
-		t.p("%s %s%s", t.objName(f), t.vType(f.Type()), def)
+		fn := t.objName(f)
+		if f.Name() == "_" {
+			for blanks[fn] {
+				fn += "_" // several blank (padding) fields
+			}
+			blanks[fn] = true
+		}
+		t.p("%s %s%s", fn, t.vType(f.Type()), def)
 	}
 	t.ind--
 }
@@ -1526,7 +1547,10 @@ var linknamePub = map[string]bool{
 // bodylessFuncs gives V bodies to std functions Go implements in the runtime
 // (go:linkname) or assembly.
 var bodylessFuncs = map[string]string{
-	"mime/multipart.readMIMEHeader": "fn read_mime_header(r &go_net_textproto.Reader, max_memory i64, max_headers i64) !go_net_textproto.MIMEHeader {\n\tmut rr := unsafe { r }\n\treturn go_net_textproto.read_mime_header(mut rr, max_memory, max_headers)\n}",
+	"mime/multipart.readMIMEHeader":             "fn read_mime_header(r &go_net_textproto.Reader, max_memory i64, max_headers i64) !go_net_textproto.MIMEHeader {\n\tmut rr := unsafe { r }\n\treturn go_net_textproto.read_mime_header(mut rr, max_memory, max_headers)\n}",
+	"golang.org/x/sys/cpu.cpuid":                "fn cpuid(eax_arg u32, ecx_arg u32) (u32, u32, u32, u32) {\n\treturn 0, 0, 0, 0\n}", // asm: report no CPU features
+	"golang.org/x/sys/cpu.xgetbv":               "fn xgetbv() (u32, u32) {\n\treturn 0, 0\n}",
+	"golang.org/x/sys/cpu.runtime_getAuxv":      "fn runtime_get_auxv() []usize {\n\treturn []usize{}\n}",
 	"crypto/internal/fips140.fatal":             "fn fatal(s string) {\n\tpanic(s)\n}",
 	"crypto/rand.fatal":                         "fn fatal(s string) {\n\tpanic(s)\n}",
 	"crypto/internal/fips140.getIndicator":      "fn get_indicator() u8 {\n\treturn 0\n}",
@@ -1619,6 +1643,11 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		var ps []string
 		for i := 0; i < sig.TypeParams().Len(); i++ {
 			ps = append(ps, tpName(sig.TypeParams().At(i)))
+		}
+		for i := 0; i < sig.Params().Len(); i++ {
+			if isDuckParam(sig.Params().At(i)) {
+				ps = append(ps, duckTP(sig, i))
+			}
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
@@ -1783,6 +1812,14 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		}
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.vType(ty.(*types.Slice).Elem())
+		}
+		if isDuckParam(v) {
+			// V cannot check generic interfaces: the parameter becomes an
+			// extra type parameter (duck-typed method calls)
+			cp := t.copyName(name)
+			parts = append(parts, cp+" "+duckTP(sig, i))
+			copies = append(copies, fmt.Sprintf("mut %s := %s", name, cp))
+			continue
 		}
 		forced := t.shimMutParm[v]
 		switch {
@@ -2353,4 +2390,33 @@ func (t *pkgT) inSkippedSpec(e ast.Node) bool {
 		}
 	}
 	return false
+}
+
+// isDuckParam reports a parameter of a generic function typed by an
+// instance of a generic interface over its type parameters (binder[H, S]):
+// V's generic interfaces crash its checker, so such a parameter becomes an
+// extra type parameter and callers pass the concrete value.
+func isDuckParam(v *types.Var) bool {
+	if o := v.Origin(); o != nil {
+		v = o
+	}
+	n, ok := types.Unalias(v.Type()).(*types.Named)
+	if !ok || n.TypeArgs().Len() == 0 || !hasTypeParam(n) {
+		return false
+	}
+	it, ok := n.Underlying().(*types.Interface)
+	return ok && it.IsMethodSet() && it.NumMethods() > 0
+}
+
+// duckTP names the extra type parameter of duck parameter i: the letters
+// after the function's own (V wants one-letter generic names).
+func duckTP(sig *types.Signature, i int) string {
+	const letters = "TUWXYZABCDEFGHIJKLMNOPQRS"
+	k := sig.TypeParams().Len()
+	for j := 0; j < i; j++ {
+		if isDuckParam(sig.Params().At(j)) {
+			k++
+		}
+	}
+	return string(letters[k%len(letters)])
 }

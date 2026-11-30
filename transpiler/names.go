@@ -387,7 +387,7 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			// local types are hoisted to package level
 			base := pascal(id.Name)
 			v := base
-			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil; i++ {
+			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil || t.pkgTypeVName(v); i++ {
 				v = fmt.Sprintf("%s%d", base, i)
 			}
 			t.localTypeUsed[v] = true
@@ -582,4 +582,16 @@ func (t *pkgT) fieldVName(o *types.Var) string {
 		n = vn
 	}
 	return n
+}
+
+// pkgTypeVName reports whether a package-level type is spelled v in V
+// (e.g. Go Result becomes Result_, which a hoisted local `result` would
+// also become).
+func (t *pkgT) pkgTypeVName(v string) bool {
+	base := strings.TrimRight(v, "_")
+	if base == v {
+		return false
+	}
+	tn, ok := t.pkg.Scope().Lookup(base).(*types.TypeName)
+	return ok && t.objName(tn) == v
 }

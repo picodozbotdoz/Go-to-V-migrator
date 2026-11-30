@@ -1095,7 +1095,10 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 		t.pre = append(t.pre, tmp+" := "+f)
 		f = tmp
 	}
-	return f + t.inferredTypeArgs(fun) + "(" + t.args(c, sig) + ")"
+	if d := t.duckTypeArgs(fun, c); d != "" && strings.HasSuffix(f, "]") {
+		f = f[:len(f)-1] + d + "]" // explicit f[A, B](...): add the duck types
+	}
+	return f + t.inferredTypeArgs(fun, c) + "(" + t.args(c, sig) + ")"
 }
 
 // ifaceMethodValue renders a method value bound to an interface (V has no
@@ -1141,7 +1144,7 @@ func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool) string {
 
 // inferredTypeArgs spells out type arguments Go inferred for a generic
 // function call; V's inference is weaker.
-func (t *pkgT) inferredTypeArgs(fun ast.Expr) string {
+func (t *pkgT) inferredTypeArgs(fun ast.Expr, c *ast.CallExpr) string {
 	var id *ast.Ident
 	switch f := fun.(type) {
 	case *ast.Ident:
@@ -1172,6 +1175,9 @@ func (t *pkgT) inferredTypeArgs(fun ast.Expr) string {
 			continue
 		}
 		as = append(as, t.vType(inst.TypeArgs.At(i)))
+	}
+	if d := t.duckTypeArgs(fun, c); d != "" {
+		as = append(as, strings.TrimPrefix(d, ", "))
 	}
 	if len(as) == 0 {
 		return ""
@@ -1250,6 +1256,10 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 					pv = o // generic calls record instantiated params; the mut maps in mut.go are keyed on declaration objects (pt stays the concrete instantiated type)
 				}
 			}
+		}
+		if pv != nil && isDuckParam(pv) {
+			out = append(out, t.expr(a)) // passed as is (see isDuckParam)
+			continue
 		}
 		if pv != nil && i == 0 && !t.mutParam[pv] {
 			if sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
@@ -2562,4 +2572,34 @@ func (t *pkgT) fsInfoValue(e ast.Expr, target types.Type) (string, bool) {
 	mt := t.tmp("mt")
 	t.pre = append(t.pre, mt+" := "+tmp+"."+meth("ModTime")+"()")
 	return "go2v.FileInfo{name: " + tmp + "." + meth("Name") + "(), size: i64(" + tmp + "." + meth("Size") + "()), mode: u32(" + tmp + "." + meth("Mode") + "()), mtime_sec: " + mt + ".unix(), mtime_nsec: i64(" + mt + ".nanosecond())}", true
+}
+
+// duckTypeArgs lists (", A, B") the concrete argument types passed to duck
+// parameters of the called generic function (see isDuckParam).
+func (t *pkgT) duckTypeArgs(fun ast.Expr, c *ast.CallExpr) string {
+	switch x := ast.Unparen(fun).(type) {
+	case *ast.IndexExpr:
+		fun = x.X
+	case *ast.IndexListExpr:
+		fun = x.X
+	}
+	id := selIdent(ast.Unparen(fun))
+	if id == nil {
+		return ""
+	}
+	fo, ok := t.info.Uses[id].(*types.Func)
+	if !ok {
+		return ""
+	}
+	osig := fo.Origin().Type().(*types.Signature)
+	if osig.TypeParams().Len() == 0 || osig.Variadic() {
+		return ""
+	}
+	var out string
+	for i := 0; i < osig.Params().Len() && i < len(c.Args); i++ {
+		if isDuckParam(osig.Params().At(i)) {
+			out += ", " + t.vType(t.typeOf(c.Args[i]))
+		}
+	}
+	return out
 }

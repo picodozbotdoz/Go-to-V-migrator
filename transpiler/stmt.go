@@ -550,6 +550,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 		t.p("%s %s %s", strings.Join(lhs, ", "), op, strings.Join(rhs, ", "))
 	case token.AND_NOT_ASSIGN:
+		if _, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
+			l := t.expr(s.Lhs[0])
+			t.p("unsafe { %s = %s & ~(%s) }", l, l, t.expr(s.Rhs[0]))
+			return
+		}
 		t.p("%s &= ~(%s)", t.expr(s.Lhs[0]), t.expr(s.Rhs[0]))
 	default:
 		if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
@@ -572,6 +577,10 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					op := strings.TrimSuffix(s.Tok.String(), "=")
 					l := t.expr(s.Lhs[0])
 					r := t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)
+					if _, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
+						t.p("unsafe { %s = %s %s %s }", l, l, op, r) // V writes through pointers only in unsafe
+						return
+					}
 					t.p("%s = %s %s %s", l, l, op, r)
 					return
 				}
