@@ -1155,6 +1155,18 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 		t.imports["go2v"] = true
 		return "go2v.seq_call(" + f + ", " + t.expr(c.Args[0]) + ")"
 	}
+	if se, ok := fun.(*ast.SelectorExpr); ok {
+		base, _ := ast.Unparen(se.X).(*ast.Ident)
+		if s := t.info.Selections[se]; s != nil && s.Kind() == types.FieldVal && hasTypeParam(derefType(s.Recv())) && base != nil && t.mutParam[t.info.Uses[base]] {
+			// V calls a fn field of a generic struct through a `mut`
+			// param with `.` in C (p.f(x)): call a local copy instead
+			// (only there: generic fn-typed locals elsewhere can take the
+			// first instance's type)
+			tmp := t.tmp("ff")
+			t.pre = append(t.pre, tmp+" := "+f)
+			f = tmp
+		}
+	}
 	if _, isCall := fun.(*ast.CallExpr); isCall {
 		// V cannot call a call's result directly: f()(x)
 		tmp := t.tmp("cf")
