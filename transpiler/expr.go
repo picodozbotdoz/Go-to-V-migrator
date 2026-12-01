@@ -955,6 +955,13 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 			}
 			return wrap(x.X) + " " + op + " " + wrap(x.Y)
 		}
+	case token.EQL, token.NEQ:
+		// V folds `a == a` by comparing the operands' printed forms, and
+		// prints `unsafe { ... }` without its body: f(unsafe { X{p: a} }) ==
+		// f(unsafe { X{p: b} }) became true. Parens keep the forms apart.
+		if l != r && (strings.Contains(l, "unsafe {") || strings.Contains(r, "unsafe {")) {
+			l = "(" + l + ")"
+		}
 	}
 	return l + " " + op + " " + r
 }
