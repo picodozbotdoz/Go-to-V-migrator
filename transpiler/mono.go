@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/types"
 	"sort"
@@ -151,6 +152,9 @@ func (t *pkgT) concreteInsts(owner types.Object, depth int, visiting map[types.O
 			}
 			outer = o
 		}
+		if outer == owner {
+			continue // the declaration's own (receiver) instantiation
+		}
 		sub, ok := t.concreteInsts(outer, depth+1, visiting)
 		if !ok {
 			return nil, false
@@ -263,27 +267,31 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 	if len(t.duckLetters) > 0 {
 		return ""
 	}
-	// V treats a closure capturing a value of a type-parameter type as
-	// generic whatever its signature: keep those generic
-	genCap := false
+	// captured values of type-parameter types are re-typed per instance
+	// (V insists a closure capturing them is generic)
+	var genCaps []*types.Var
+	seenCap := map[*types.Var]bool{}
 	ast.Inspect(fl.Body, func(n ast.Node) bool {
 		id, ok := n.(*ast.Ident)
 		if !ok {
 			return true
 		}
 		v, ok := t.info.Uses[id].(*types.Var)
-		if !ok || v.Pos() >= fl.Pos() && v.Pos() < fl.End() || v.Parent() == t.pkg.Scope() {
+		if !ok || v.IsField() || seenCap[v] || v.Pos() >= fl.Pos() && v.Pos() < fl.End() || v.Parent() == t.pkg.Scope() || v.Pkg() != t.pkg {
 			return true
 		}
 		tps := map[*types.TypeParam]bool{}
 		tparamsIn(v.Type(), tps)
 		if len(tps) > 0 {
-			genCap = true
+			seenCap[v] = true
+			genCaps = append(genCaps, v)
 		}
 		return true
 	})
-	if genCap {
-		return ""
+	for _, v := range genCaps {
+		if t.boxed[v] || t.fn != nil && t.fn.errRename[v] != "" {
+			return ""
+		}
 	}
 	owner, tpl := t.enclosingGenericDecl(fl)
 	if owner == nil {
@@ -329,9 +337,73 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 		} else {
 			b.WriteString(ind + "} $else $if " + k + " {\n")
 		}
-		b.WriteString(ind + "\t" + name + " = fn " + capList(caps) + "(" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + replaceLetters(body, rep) + ind + "\t}\n")
+		bcaps := append([]string(nil), caps...)
+		bbody := replaceLetters(body, rep)
+		for _, v := range genCaps {
+			vn := t.objName(v)
+			nn := vn + "_m" + fmt.Sprint(len(seen))
+			gt := t.vType(v.Type())
+			b.WriteString(ind + "\t" + nn + " := go2v.reint[" + replaceLetters(gt, rep) + ", " + gt + "](" + vn + ")\n")
+			for i, c := range bcaps {
+				if c == vn {
+					bcaps[i] = nn
+				} else if c == "mut "+vn {
+					bcaps[i] = "mut " + nn
+				}
+			}
+			bbody = renameIdent(bbody, vn, nn)
+		}
+		t.imports["go2v"] = true
+		b.WriteString(ind + "\t" + name + " = fn " + capList(bcaps) + "(" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + bbody + ind + "\t}\n")
 	}
 	b.WriteString(ind + "}")
 	t.pre = append(t.pre, b.String())
 	return name
+}
+
+// renameIdent renames the V identifier old to nw in s: whole words not
+// after '.', not struct-init keys (`old: `), outside string literals.
+func renameIdent(s, old, nw string) string {
+	var b strings.Builder
+	isID := func(c byte) bool {
+		return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '"' || c == '`' {
+			j := i + 1
+			for ; j < len(s) && s[j] != c; j++ {
+				if s[j] == '\\' {
+					j++
+				}
+			}
+			if j >= len(s) {
+				j = len(s) - 1
+			}
+			lit := s[i : j+1]
+			// rename inside ${...} interpolations
+			for k := 0; k < len(lit); k++ {
+				if strings.HasPrefix(lit[k:], "${") {
+					if e := matchClose(lit, k+1, '{', '}'); e > 0 {
+						b.WriteString("${" + renameIdent(lit[k+2:e], old, nw) + "}")
+						k = e
+						continue
+					}
+				}
+				b.WriteByte(lit[k])
+			}
+			i = j
+			continue
+		}
+		if strings.HasPrefix(s[i:], old) && (i == 0 || !isID(s[i-1]) && s[i-1] != '.') {
+			e := i + len(old)
+			if (e >= len(s) || !isID(s[e])) && !(e+1 < len(s) && s[e] == ':' && s[e+1] == ' ') {
+				b.WriteString(nw)
+				i = e - 1
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }

@@ -54,6 +54,12 @@ pub fn box_of[T, I](x I) bool {
 	return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
 }
 
+// reint reinterprets s as D (same layout): a captured generic value
+// re-typed for one instance of a monomorphized generic closure.
+pub fn reint[D, S](s S) D {
+	return unsafe { (&Cell[D](voidptr(&s))).v }
+}
+
 // mkey is the PMap key of x: field values for structs, identity otherwise.
 pub fn mkey[T](x T) string {
 	$if T is $struct {
