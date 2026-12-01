@@ -206,6 +206,9 @@ func splitTop(s string) []string {
 // ([]T, map[K]V and fn types read as index expressions), and map values
 // cannot be copied out of a cell.
 func cellType(t string) bool {
+	if t == "go_net.Error_" {
+		return false // V's auto str of Cell[iface embedding IError] is invalid C
+	}
 	if t == "" || t[0] == '&' || strings.ContainsAny(t, "[(") || strings.HasPrefix(t, "map[") || strings.HasPrefix(t, "fn ") || strings.HasPrefix(t, "fn(") || strings.HasPrefix(t, "chan ") {
 		return false
 	}

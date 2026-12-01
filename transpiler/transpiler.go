@@ -20,6 +20,8 @@ var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Inte
 // pkgT holds the state for translating one Go package.
 type pkgT struct {
 	prog  *Program
+	// structGeneric: emitting the fields of a generic struct
+	structGeneric bool
 	vpkg  *Package
 	fset  *token.FileSet
 	pkg   *types.Package
@@ -782,7 +784,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("@[heap]")
 		}
 		t.p("%sstruct %s%s {", pub, name, tparams)
+		t.structGeneric = tparams != ""
 		t.emitStructFields(u)
+		t.structGeneric = false
 		t.p("}")
 		if named, ok := obj.Type().(*types.Named); ok {
 			t.emitEmbedForwarders(named)
@@ -1043,6 +1047,11 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 	blanks := map[string]bool{}
 	for _, f := range fields {
 		def := t.fieldDefault(f.Type())
+		if m := nilIfaceDefRe.FindStringSubmatch(def); m != nil && t.structGeneric {
+			// generic struct instantiated from another module: V resolves
+			// `I(Go2vNilI{})` there as InvalidType; the bare struct converts
+			def = m[1]
+		}
 		if def != "" {
 			def = " = " + def
 		}

@@ -38,7 +38,7 @@ pub fn (mut a Pointer[T]) compare_and_swap(old &T, new &T) bool {
 	defer {
 		a.m.unlock()
 	}
-	if a.p == old {
+	if voidptr(a.p) == voidptr(old) { // identity (V would compare pointees)
 		a.p = unsafe { new }
 		return true
 	}

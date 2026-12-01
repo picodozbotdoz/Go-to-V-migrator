@@ -35,6 +35,10 @@ pub fn mkey[T](x T) string {
 				// pointer fields compare by identity (formatting would
 				// walk, and depend on, the pointee)
 				s += u64(voidptr(fv)).hex() + '\x1f'
+			} $else $if f.typ is $interface {
+				// interface fields: dynamic type + identity (V's '${fv}'
+				// emits invalid C for interface fields here)
+				s += '${fv.type_idx()}:${u64(ikey(fv)).hex()}\x1f'
 			} $else {
 				s += '${fv}' + '\x1f'
 			}
@@ -192,7 +196,7 @@ pub fn unref2[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 struct PtrCell[T] {
@@ -1813,8 +1817,9 @@ pub fn unbox_str[I, T](x I) T {
 // same is Go == on a comparable type parameter: identity for pointers and
 // interfaces (V would compare pointees), value equality otherwise.
 pub fn same[T](pa voidptr, pb voidptr) bool {
-	a := unsafe { *(&T(pa)) }
-	b := unsafe { *(&T(pb)) }
+	// through Cell: V's &T(p) is a value cast when T aliases a string
+	a := unsafe { (&Cell[T](pa)).v }
+	b := unsafe { (&Cell[T](pb)).v }
 	$if T is $interface {
 		return a.type_idx() == b.type_idx() && ikey(a) == ikey(b)
 	} $else $if T is $pointer {

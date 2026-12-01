@@ -90,6 +90,12 @@ pub fn (h Header) values(key string) []string {
 }
 
 pub fn (h Header) clone() Header {
+	return header_clone(h)
+}
+
+// header_clone: V binds r.header.clone() through a pointer to the builtin
+// map clone (invalid C), so internal callers use this.
+pub fn header_clone(h Header) Header {
 	mut out := Header(map[string][]string{})
 	for k, v in h {
 		out[k] = v.clone()
@@ -227,7 +233,7 @@ pub fn (r &Request) with_context(ctx go_context.Context) &Request {
 
 pub fn (r &Request) clone(ctx go_context.Context) &Request {
 	mut r2 := r.with_context(ctx)
-	r2.header = r.header.clone()
+	r2.header = header_clone(r.header)
 	return r2
 }
 

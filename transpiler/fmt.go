@@ -1592,11 +1592,11 @@ func (t *pkgT) ensureQuoteHelper() {
 		c0 := s[i]
 		if c0 >= 0x80 {
 			n := utf8_char_len(c0)
-			mut ok := n > 1 && i + n <= s.len
-			for j := 1; ok && j < n; j++ {
-				ok = s[i + j] & 0xc0 == 0x80
+			mut valid_ := n > 1 && i + n <= s.len
+			for j := 1; valid_ && j < n; j++ {
+				valid_ = s[i + j] & 0xc0 == 0x80
 			}
-			if !ok {
+			if !valid_ {
 				b << '\\x${c0:02x}'.bytes()
 				i++
 				continue

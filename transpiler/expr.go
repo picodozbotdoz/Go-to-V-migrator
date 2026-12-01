@@ -27,7 +27,8 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	if target == nil {
 		return t.expr(e)
 	}
-	if c, ok := e.(*ast.CallExpr); ok && types.IsInterface(target) && !t.hoistingTP {
+	if _, isId := e.(*ast.Ident); !isId && types.IsInterface(target) && !t.hoistingTP {
+		c := e
 		if _, isTP := t.typeOf(c).(*types.TypeParam); isTP {
 			// V bug: `Iface(h())` with h() of type parameter type reuses
 			// one instantiation's cast for all; through a temp it does not
@@ -1475,6 +1476,15 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 				return "unsafe { voidptr(" + stripUnsafe(a) + ") }"
 			}
 		}
+		if n, ok := types.Unalias(from).(*types.Named); ok && strings.HasSuffix(a, ")") {
+			if _, isPtr := n.Underlying().(*types.Pointer); isPtr {
+				// V casts a pointer alias through its address
+				// (`*(voidptr*)&call()`): needs an lvalue
+				tmp := t.tmp("pa")
+				t.pre = append(t.pre, tmp+" := "+a)
+				return "voidptr(" + tmp + ")"
+			}
+		}
 	}
 	if _, ok := tu.(*types.Struct); ok {
 		// V cannot cast between struct types: reinterpret a copy (Go
@@ -1900,7 +1910,26 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 			f := u.Field(i)
 			parts = append(parts, t.objName(f)+": "+t.fieldValue(el, f.Type()))
 		}
-		if shadow := t.embedShadowed(u); len(shadow) > 0 {
+		shadow := t.embedShadowed(u)
+		hasFn := false
+		for _, p := range parts {
+			if strings.Contains(p, ": fn (") {
+				hasFn = true
+			}
+		}
+		if hasFn {
+			// V emits `_t->f = {...}` (invalid C) for a fixed-array field
+			// in a literal that also holds a closure: assign it afterwards
+			for _, p := range parts {
+				if strings.HasSuffix(p, "]!") {
+					if shadow == nil {
+						shadow = map[string]bool{}
+					}
+					shadow[p[:strings.Index(p, ":")]] = true
+				}
+			}
+		}
+		if len(shadow) > 0 {
 			// V rejects a literal naming an outer field that shadows a
 			// field promoted from an embed: assign those afterwards
 			var keep, late []string
@@ -1988,7 +2017,13 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 					ks += ", "
 					vs += ", "
 				}
-				ks += t.vType(pm.Key()) + "(" + t.elemValue(kv.Key, pm.Key()) + ")"
+				if kvT := t.vType(pm.Key()); kvT == "string" && i > 0 {
+					// only the first element types the array (V mis-emits
+					// `volatilestring` for repeated string() casts)
+					ks += t.elemValue(kv.Key, pm.Key())
+				} else {
+					ks += kvT + "(" + t.elemValue(kv.Key, pm.Key()) + ")"
+				}
 				vs += t.elemValue(kv.Value, pm.Elem())
 				if i == 0 {
 					vs = t.typedFirst(vs, kv.Value, pm.Elem())

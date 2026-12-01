@@ -95,7 +95,7 @@ func (t *pkgT) analyzeMut() {
 							}
 						}
 					}
-					if t.callsFunc(v) || t.refsPkgVar(v) || arrOfSliced {
+					if t.callsFunc(v) || t.refsPkgVar(v) || arrOfSliced || t.nestedFixedArrLit(v) {
 						// V orders consts by direct references only; a
 						// function-call initializer may read other package
 						// vars (edwards25519's identity needs feOne), so it

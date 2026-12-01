@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"go/ast"
 	"go/types"
 	"regexp"
 	"strings"
@@ -174,3 +175,32 @@ func hasVStrMethod(n *types.Named) bool {
 	}
 	return false
 }
+
+// nestedFixedArrLit: a fixed-array literal nested in another composite
+// literal. V emits `.f = (Array_fixed_T_n){...}` in the const initializer,
+// which C rejects ("array initialized from non-constant array expression"):
+// such package vars are set in the module init instead (unicode.TurkishCase).
+func (t *pkgT) nestedFixedArrLit(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		cl, ok := n.(*ast.CompositeLit)
+		if !ok || found {
+			return !found
+		}
+		for _, el := range cl.Elts {
+			if kv, ok := el.(*ast.KeyValueExpr); ok {
+				el = kv.Value
+			}
+			if inner, ok := ast.Unparen(el).(*ast.CompositeLit); ok {
+				if at, ok := t.typeOf(inner).Underlying().(*types.Array); ok && !t.loweredArray(at) {
+					found = true
+					return false
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+var nilIfaceDefRe = regexp.MustCompile(`^[\w.]+\(((?:[\w]+\.)?Go2vNil\w*\{\})\)$`)

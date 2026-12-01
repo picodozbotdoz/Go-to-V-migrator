@@ -239,6 +239,16 @@ func (t *pkgT) reflectInits() []string {
 		if isErrorType(tt) {
 			return
 		}
+		if n, ok := tt.(*types.Named); ok {
+			if _, pm := t.isPMap(n); pm {
+				return // same for named maps lowered to &go2v.PMap aliases
+			}
+			if _, isPtr := n.Underlying().(*types.Pointer); isPtr {
+				// V alias of &T: boxing it into any makes V's any ==
+				// call T's struct eq on pointers (invalid C)
+				return
+			}
+		}
 		if t.shimLacks(tt) {
 			return // the shim does not define it (http.ResponseController)
 		}

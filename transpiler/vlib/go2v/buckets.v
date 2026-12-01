@@ -72,112 +72,112 @@ pub fn unref2_b0[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b1[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b2[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b3[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b4[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b5[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b6[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b7[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b8[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b9[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b10[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b11[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b12[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b13[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b14[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unref2_b15[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 pub fn unbox_str_b0[I, T](x I) T {
