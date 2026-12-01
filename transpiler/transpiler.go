@@ -818,6 +818,18 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 				plain = append(plain, line)
 			}
 		}
+		if u.NumExplicitMethods() == 0 && u.NumEmbeddeds() > 0 && !u.Empty() {
+			// V treats an interface without own methods as empty: every
+			// struct of the program implements it (huge C, OOM). Repeat
+			// one embedded method.
+			if l, mut, ok := t.repeatedEmbedMethod(u); ok {
+				if mut {
+					mutMs = append(mutMs, l)
+				} else {
+					plain = append(plain, l)
+				}
+			}
+		}
 		for _, l := range plain {
 			t.p("%s", l)
 		}

@@ -953,8 +953,12 @@ pub mut:
 	jar            CookieJar   = CookieJar(unsafe { nil }) // carried, not consulted
 }
 
-// CookieJar is http.CookieJar (cookies are not managed by this shim).
-pub interface CookieJar {}
+// CookieJar is http.CookieJar (cookies are not managed by this shim). It
+// must not be empty: V gives every empty interface cast functions for all
+// struct types of the program.
+pub interface CookieJar {
+	go2v_cookie_jar()
+}
 
 __global default_client = &Client{}
 

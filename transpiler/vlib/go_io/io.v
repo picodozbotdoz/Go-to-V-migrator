@@ -123,28 +123,48 @@ mut:
 pub interface ReadCloser {
 	Reader
 	Closer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadWriter {
 	Reader
 	Writer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadWriteCloser {
 	Reader
 	Writer
 	Closer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadSeeker {
 	Reader
 	Seeker
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadSeekCloser {
 	Reader
 	Seeker
 	Closer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 // copy is io.Copy: read src until EOF, writing everything to dst.

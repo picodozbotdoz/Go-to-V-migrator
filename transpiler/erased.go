@@ -119,3 +119,36 @@ func anyTixFn(fn []string) string {
 	}
 	return fn[0] + body
 }
+
+var shimIOMethods = map[string]string{
+	"Read":  "read(mut p []u8) !int",
+	"Write": "write(p []u8) !int",
+	"Close": "close() !",
+}
+
+// repeatedEmbedMethod renders one method of a pure-embedding interface as
+// an own method line (see the interface case of emitTypeDecl).
+func (t *pkgT) repeatedEmbedMethod(u *types.Interface) (string, bool, bool) {
+	for i := 0; i < u.NumMethods(); i++ {
+		m := u.Method(i)
+		if m.Pkg() == nil {
+			continue
+		}
+		if m.Pkg().Path() == "io" {
+			if l, ok := shimIOMethods[m.Name()]; ok {
+				return l, true, true
+			}
+			continue
+		}
+		if !t.isTranslated(m.Pkg().Path()) || t.stdPkg(m.Pkg()) && t.prog.pkgOf(m.Pkg()) == nil {
+			continue
+		}
+		t.sigMut0 = t.shimIfaceMutParam(m, 0)
+		t.ifaceSig = true
+		line := t.objName(m) + t.sigString(m.Type().(*types.Signature), false)
+		t.ifaceSig = false
+		t.sigMut0 = false
+		return line, t.ifaceMethodMut(m), true
+	}
+	return "", false, false
+}
