@@ -1,9 +1,11 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"strings"
 )
 
 // sendValue renders the value of a channel send (`ch <- v`). V's parser reads
@@ -132,18 +134,49 @@ func (t *pkgT) emitGo(s *ast.GoStmt) {
 		return
 	}
 	caps := t.capturesOf(call)
+	// interface-typed `mut` params are pointers to the caller's value in
+	// C: the goroutine gets copies (Go evaluates arguments at go time)
+	ren := map[string]string{}
+	seen := map[types.Object]bool{}
+	ast.Inspect(call, func(n ast.Node) bool {
+		id, ok := n.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		obj := t.info.Uses[id]
+		if obj == nil || seen[obj] || !t.mutParam[obj] || !types.IsInterface(obj.Type()) {
+			return true
+		}
+		seen[obj] = true
+		nm := t.objName(obj)
+		g := t.tmp("garg")
+		t.p("mut %s := %s", g, nm)
+		ren[nm] = g
+		return true
+	})
+	for i, c := range caps {
+		f := strings.Fields(c)
+		if g, ok := ren[f[len(f)-1]]; ok {
+			caps[i] = "mut " + g
+		}
+	}
 	t.p("spawn fn %s() {", capList(caps))
 	t.ind++
+	var line string
 	if t.isResultCall(call) {
 		sig := t.info.Types[ast.Unparen(call.Fun)].Type.Underlying().(*types.Signature)
 		if z := t.resultZeros(sig); z != "" {
-			t.p("_ := %s or { %s }", t.rawExpr(call), z)
+			line = fmt.Sprintf("_ := %s or { %s }", t.rawExpr(call), z)
 		} else {
-			t.p("%s or {}", t.rawExpr(call))
+			line = t.rawExpr(call) + " or {}"
 		}
 	} else {
-		t.p("%s", t.expr(call))
+		line = t.expr(call)
 	}
+	for o, g := range ren {
+		line = renameIdent(line, o, g)
+	}
+	t.p("%s", line)
 	t.ind--
 	t.p("}()")
 }

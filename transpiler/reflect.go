@@ -278,7 +278,7 @@ func (t *pkgT) reflectInits() []string {
 	}
 	sc := t.pkg.Scope()
 	for _, n := range sc.Names() {
-		if tn, ok := sc.Lookup(n).(*types.TypeName); ok && !tn.IsAlias() {
+		if tn, ok := sc.Lookup(n).(*types.TypeName); ok && !tn.IsAlias() && (t.prog.flowsToIface(tn.Type()) || t.prog.flowsToIface(types.NewPointer(tn.Type()))) {
 			add(tn.Type())
 			add(types.NewPointer(tn.Type()))
 		}
@@ -291,7 +291,9 @@ func (t *pkgT) reflectInits() []string {
 		if tv.IsType() {
 			continue // type expressions (closure over uses covers them)
 		}
-		exprTypes = append(exprTypes, tv.Type)
+		if t.prog.flowsToIface(tv.Type) {
+			exprTypes = append(exprTypes, tv.Type)
+		}
 	}
 	// types named only in type expressions: reflect.TypeFor[X]() and
 	// reflect.TypeOf((*X)(nil))

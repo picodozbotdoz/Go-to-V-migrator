@@ -1520,6 +1520,11 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		return "IError(" + a + ")"
 	}
 	if p, ok := to.(*types.Pointer); ok {
+		if at, ok := p.Elem().Underlying().(*types.Array); ok && t.loweredArray(at) && isUnsafePtr(fu) {
+			// raw memory viewed as a lowered (slice) array
+			t.imports["go2v"] = true
+			return "unsafe { " + t.vType(to) + "(go2v.arr_view[" + t.elemType(at.Elem()) + "](" + stripUnsafe(a) + ", " + fmt.Sprint(at.Len()) + ")) }"
+		}
 		if _, fromPtr := fu.(*types.Pointer); fromPtr {
 			// *A -> *B between types with the same layout
 			return "unsafe { " + t.vType(to) + "(voidptr(" + stripUnsafe(a) + ")) }"
@@ -1530,6 +1535,11 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		return a
 	}
 	if b, ok := tu.(*types.Basic); ok && b.Kind() == types.UnsafePointer {
+		if fp, ok := fu.(*types.Pointer); ok {
+			if at, ok := fp.Elem().Underlying().(*types.Array); ok && t.loweredArray(at) {
+				return "voidptr((" + a + ").data)" // the elements, not the V slice header
+			}
+		}
 		if fp, ok := fu.(*types.Pointer); ok {
 			if eb, ok := fp.Elem().Underlying().(*types.Basic); ok && eb.Info()&types.IsString != 0 {
 				// V: casting &string to voidptr needs unsafe
@@ -2165,7 +2175,9 @@ func (t *pkgT) keyedArray(cl *ast.CompositeLit, elem, ty types.Type, n int) stri
 	}
 	s := "[" + strings.Join(parts, ", ") + "]"
 	if n >= 0 {
-		s += "!"
+		if at, ok := ty.Underlying().(*types.Array); !ok || !t.loweredArray(at) {
+			s += "!"
+		}
 	}
 	return s
 }
@@ -2838,4 +2850,9 @@ func (t *pkgT) errBoxWrap(f *types.Var, v string) string {
 		return "go2v.ErrBox{e: " + v + "}"
 	}
 	return v
+}
+
+func isUnsafePtr(tt types.Type) bool {
+	b, ok := tt.Underlying().(*types.Basic)
+	return ok && b.Kind() == types.UnsafePointer
 }

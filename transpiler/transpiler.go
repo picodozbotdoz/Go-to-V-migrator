@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -464,6 +465,18 @@ func (t *pkgT) assemble() *Result {
 		for _, k := range t.fileImps[f] {
 			if importUsed(k, t.fileBody[f]) {
 				fmt.Fprintf(&hdr, "import %s\n", k)
+			}
+		}
+		for _, is := range f.Imports {
+			// side-effect imports (`import _ "pkg"`): keep the module so
+			// its init runs (database/sql drivers register there)
+			if is.Name == nil || is.Name.Name != "_" {
+				continue
+			}
+			ip, _ := strconv.Unquote(is.Path.Value)
+			if pk := t.prog.byPath[ip]; pk != nil && pk.VMod != "" && !imps[pk.VMod] {
+				imps[pk.VMod] = true
+				fmt.Fprintf(&hdr, "import %s as _\n", pk.VMod)
 			}
 		}
 		if len(t.fileImps[f]) > 0 {
@@ -1741,6 +1754,12 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	}
 	if name == "main" && sig.Recv() == nil {
 		pub = ""
+		if t.pkg.Name() == "main" {
+			// Go ends the process when main returns; V would wait in exit
+			// handlers while goroutine threads still run on freed state
+			t.imports["go2v"] = true
+			copies = append(copies, "defer { go2v.main_exit() }")
+		}
 	}
 	if sig.Recv() != nil {
 		if fname, ok := t.pmapMethodFunc(obj); ok {

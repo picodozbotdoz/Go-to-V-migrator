@@ -1566,6 +1566,15 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 			k_float32 { *(&f32(p)) = go2v.unbox[f32](a) }
 			k_float64 { *(&f64(p)) = go2v.unbox[f64](a) }
 			k_string { *(&string(p)) = go2v.unbox[string](a) }
+			// pointers boxed in Go2vPtrBox* (or stored raw): the pointer itself
+			k_ptr {
+				k := go2v.ikey(a)
+				if a.type_name().contains('Go2vPtrBox') {
+					*(&voidptr(p)) = *(&voidptr(k))
+				} else {
+					*(&voidptr(p)) = k
+				}
+			}
 			else { panic('reflect: cannot unbox ${d.str_}') }
 		}
 	}

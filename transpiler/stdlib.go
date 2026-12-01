@@ -133,6 +133,8 @@ var stdFuncs = map[string]string{
 	"runtime.FuncForPC":                "go2v.func_for_pc($0)",
 	"runtime.AddCleanup":               "go2v.add_cleanup()",
 	"runtime.LockOSThread":             "go2v.lock_os_thread()",
+	"runtime.Gosched":                  "go2v.gosched()",
+	"os.Getpagesize":                   "go2v.getpagesize()",
 	"runtime.UnlockOSThread":           "go2v.lock_os_thread()",
 	"math/rand.Intn":                   "go2v.rand_intn($0)",
 	//	"crypto/rand.Read":                     "go2v.crypto_rand_read($0)",

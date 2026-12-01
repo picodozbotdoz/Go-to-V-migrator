@@ -3555,3 +3555,40 @@ pub struct ErrBox {
 pub mut:
 	e IError = IError(none)
 }
+
+fn C.getpagesize() int
+fn C.sched_yield() int
+
+pub fn getpagesize() int {
+	return C.getpagesize()
+}
+
+pub fn gosched() {
+	C.sched_yield()
+}
+
+// arr_view returns a heap slice header viewing n elements at p: Go's
+// (*[N]T)(unsafe.Pointer(p)) when [N]T is lowered to a V slice.
+pub fn arr_view[T](p voidptr, n int) voidptr {
+	mut h := &[]T{}
+	unsafe {
+		*h = array{
+			data:         p
+			len:          n
+			cap:          n
+			element_size: int(sizeof(T))
+			flags:        .noslices | .noshrink | .nogrow | .nofree
+		}
+	}
+	return voidptr(h)
+}
+
+fn C._exit(int)
+fn C.fflush(voidptr) int
+
+// main_exit ends the process when Go's main returns: other threads
+// (goroutines) are abandoned, as in Go.
+pub fn main_exit() {
+	C.fflush(unsafe { nil })
+	C._exit(0)
+}
