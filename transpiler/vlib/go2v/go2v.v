@@ -25,6 +25,16 @@ pub fn ikey[T](x T) voidptr {
 	return unsafe { *p }
 }
 
+// iface_id is the Go identity of an interface value: the pointer a
+// go2v pointer box (Go2vPtrBox*) wraps, else the held object pointer.
+pub fn iface_id[T](x T) voidptr {
+	p := ikey(x)
+	if !isnil(p) && x.type_name().contains('Go2vPtrBox') {
+		return unsafe { *(&voidptr(p)) }
+	}
+	return p
+}
+
 // mkey is the PMap key of x: field values for structs, identity otherwise.
 pub fn mkey[T](x T) string {
 	$if T is $struct {
@@ -38,7 +48,7 @@ pub fn mkey[T](x T) string {
 			} $else $if f.typ is $interface {
 				// interface fields: dynamic type + identity (V's '${fv}'
 				// emits invalid C for interface fields here)
-				s += '${fv.type_idx()}\x1f'
+				s += '${fv.type_idx()}:' + u64(iface_id(fv)).hex() + '\x1f'
 			} $else {
 				s += '${fv}' + '\x1f'
 			}
@@ -56,6 +66,8 @@ pub fn mkey[T](x T) string {
 		return '${x}' // Go array keys compare by value
 	} $else $if T.unaliased_typ is $array_fixed {
 		return '${x}'
+	} $else $if T is $interface {
+		return u64(iface_id(x)).str()
 	} $else {
 		return u64(ikey(x)).str()
 	}
@@ -1821,7 +1833,7 @@ pub fn same[T](pa voidptr, pb voidptr) bool {
 	a := unsafe { (&Cell[T](pa)).v }
 	b := unsafe { (&Cell[T](pb)).v }
 	$if T is $interface {
-		return a.type_idx() == b.type_idx() && ikey(a) == ikey(b)
+		return a.type_idx() == b.type_idx() && iface_id(a) == iface_id(b)
 	} $else $if T is $pointer {
 		return voidptr(a) == voidptr(b)
 	} $else {
