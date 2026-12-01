@@ -70,6 +70,21 @@ func (f fmtFlags) spec() string {
 	}
 }
 
+// intSpec is spec() for integer verbs: V rejects a precision there, and
+// Go's %.Nd means at least N digits, i.e. zero-padding to N.
+func (f fmtFlags) intSpec() string {
+	if f.prec == "" {
+		return f.spec()
+	}
+	n := strings.TrimPrefix(f.prec, ".")
+	g := f
+	g.prec = ""
+	if f.width == "" && n != "" && n != "0" {
+		return "0" + n
+	}
+	return g.spec()
+}
+
 // fmtValue renders a V string expression equal to Go's fmt output of e.
 func (t *pkgT) fmtValue(e ast.Expr, verb rune, plus bool) string {
 	tt := t.typeOf(e)
@@ -233,7 +248,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 	if _, isTP := tt.(*types.TypeParam); isTP {
 		// a type parameter's value formats by its instantiated dynamic type
 		t.imports["go2v"] = true
-		x = "go2v.Any(" + x + ")"
+		x = "go2v.any_of(" + x + ")"
 		tt = types.Universe.Lookup("any").Type()
 	}
 	if t.foreignPrivate(tt) {
@@ -397,6 +412,16 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			}
 			return t.fmtFinish("go2v_fmt_f64(f64("+x+"))", false, f)
 		case u.Info()&types.IsInteger != 0:
+			if f.prec != "" && f.width == "" && verb != 'c' && verb != 'q' && verb != 'U' {
+				// %.Nd: at least N digits, which V spells as zero-padding
+				// (separate statements: V mis-compiles a parallel assignment
+				// whose right side calls a method on an assigned field)
+				f.width = strings.TrimPrefix(f.prec, ".")
+				f.prec, f.zero = "", true
+				if f.width == "" || f.width == "0" {
+					f.width, f.zero = "", false
+				}
+			}
 			// i64-cast when V cannot format the type directly
 			vt := t.vType(tt)
 			vx := x
@@ -413,7 +438,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				t.ensureQuoteHelper()
 				return t.fmtFinish("go2v_quote_rune(rune("+x+"))", false, f)
 			case 'x', 'X', 'o', 'b':
-				r := "'${" + vx + ":" + f.spec() + string(verb) + "}'"
+				r := "'${" + vx + ":" + f.intSpec() + string(verb) + "}'"
 				if f.hash && verb != 'b' {
 					t.addHelper("hashp", "fn go2v_hashp(s string, p string) string {\n\tif s.starts_with('-') {\n\t\treturn '-' + p + s[1..]\n\t}\n\treturn p + s\n}\n")
 					pfx := "0x"
@@ -431,7 +456,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				if f.plain() {
 					return vx + ".str()"
 				}
-				return "'${" + vx + ":" + f.spec() + "d}'"
+				return "'${" + vx + ":" + f.intSpec() + "d}'"
 			}
 			// 'v' (the + flag never signs %v, even for integers)
 			// precision on integers means minimum digits, zero-padded
@@ -480,7 +505,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			}
 			return "'&' + " + t.fmtOf("(*"+x+")", u.Elem(), verb, plus, f)
 		}
-		return "'0x' + u64(voidptr(" + x + ")).hex()"
+		return "'0x' + u64(unsafe { voidptr(" + stripUnsafe(x) + ") }).hex()"
 	case *types.Slice, *types.Array:
 		var elem types.Type
 		if s, ok := u.(*types.Slice); ok {
@@ -550,9 +575,9 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				if _, isPtr := fld.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(fld.Type(), "String") && !t.hasMethod(fld.Type(), "Error") {
 					// Go prints nested pointers as addresses
 					if fld.Embedded() {
-						p = "'0x' + u64(voidptr(&s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(&s." + t.objName(fld) + ") }).hex()"
 					} else {
-						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(s." + t.objName(fld) + ") }).hex()"
 					}
 				} else {
 					// Go's + flag adds field names, never signs: propagate it
@@ -579,6 +604,11 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				joined = "[" + strings.Join(parts, ", ") + "].join(' ')"
 			}
 			body := fmt.Sprintf("fn %s(s_ %s) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, t.vType(tt), joined)
+			if _, named := tt.(*types.Named); !named {
+				// anonymous structs: each module hoists its own Anon struct,
+				// so a foreign struct's field holds a different V type
+				body = fmt.Sprintf("fn %s[S](s_ S) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, joined)
+			}
 			t.helpers[name] = body
 		}
 		return name + "(" + x + ")"
@@ -767,9 +797,9 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 	}
 	var out []types.Type
 	seen := map[string]bool{}
-	for _, tv := range t.info.Types {
+	for e, tv := range t.info.Types {
 		tt := tv.Type
-		if tt == nil {
+		if tt == nil || t.inSkippedSpec(e) {
 			continue
 		}
 		switch tt.Underlying().(type) {
@@ -782,7 +812,7 @@ func (t *pkgT) anyCompositeTypes(iface *types.Interface) []types.Type {
 		if _, pm := t.isPMap(tt); pm {
 			continue
 		}
-		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) || hasTypeParam(tt) {
+		if mentionsAnon(tt) || mentionsArray(tt) || anyArmUnsafe(tt) || hasTypeParam(tt) || t.prog.mentionsPruned(tt) {
 			continue
 		}
 		if !types.AssignableTo(tt, iface) || !t.visibleType(tt) {
@@ -986,9 +1016,9 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 				var p string
 				if _, isPtr := fld.Type().Underlying().(*types.Pointer); isPtr && !t.hasMethod(fld.Type(), "String") && !t.hasMethod(fld.Type(), "Error") {
 					if fld.Embedded() {
-						p = "'0x' + u64(voidptr(&s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(&s." + t.objName(fld) + ") }).hex()"
 					} else {
-						p = "'0x' + u64(voidptr(s." + t.objName(fld) + ")).hex()"
+						p = "'0x' + u64(unsafe { voidptr(s." + t.objName(fld) + ") }).hex()"
 					}
 				} else {
 					p = t.fmtOf("s."+t.objName(fld), fld.Type(), 'v', false, f)
@@ -1311,7 +1341,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if f.plain() {
 				return vx + ".str()"
 			}
-			return "'${" + vx + ":" + f.spec() + "d}'"
+			return "'${" + vx + ":" + f.intSpec() + "d}'"
 		}
 		return t.fmtOf(x, tt, 'd', false, f)
 	case 'f', 'F':
@@ -1403,7 +1433,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
 			}
-			r := "'${" + vx + ":" + f.spec() + string(p.verb) + "}'"
+			r := "'${" + vx + ":" + f.intSpec() + string(p.verb) + "}'"
 			if f.hash {
 				pfx := "0x"
 				if p.verb == 'X' {
@@ -1430,7 +1460,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 				}
 				return r
 			}
-			r := "'${" + vx + ":" + f.spec() + "o}'"
+			r := "'${" + vx + ":" + f.intSpec() + "o}'"
 			if f.hash {
 				r = t.hashPrefix(r, "0")
 			}
@@ -1446,7 +1476,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if f.plain() {
 				return "'${" + x + ":b}'"
 			}
-			return "'${" + vx + ":" + f.spec() + "b}'"
+			return "'${" + vx + ":" + f.intSpec() + "b}'"
 		}
 		return t.fmtOf(x, tt, 'b', false, f)
 	case 'U':
@@ -1479,7 +1509,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 		if tt != nil {
 			if _, isPtr := tt.Underlying().(*types.Pointer); isPtr {
 				// nil prints 0x0 exactly like Go; live addresses differ
-				return t.fmtFinish("'0x' + u64(voidptr("+x+")).hex()", false, f)
+				return t.fmtFinish("'0x' + u64(unsafe { voidptr("+stripUnsafe(x)+") }).hex()", false, f)
 			}
 			switch tt.Underlying().(type) {
 			case *types.Slice, *types.Map, *types.Signature:
@@ -1565,11 +1595,11 @@ func (t *pkgT) ensureQuoteHelper() {
 		c0 := s[i]
 		if c0 >= 0x80 {
 			n := utf8_char_len(c0)
-			mut ok := n > 1 && i + n <= s.len
-			for j := 1; ok && j < n; j++ {
-				ok = s[i + j] & 0xc0 == 0x80
+			mut valid_ := n > 1 && i + n <= s.len
+			for j := 1; valid_ && j < n; j++ {
+				valid_ = s[i + j] & 0xc0 == 0x80
 			}
-			if !ok {
+			if !valid_ {
 				b << '\\x${c0:02x}'.bytes()
 				i++
 				continue

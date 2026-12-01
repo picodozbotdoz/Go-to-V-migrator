@@ -2,6 +2,7 @@
 module go_io
 
 import go2v
+import time
 
 pub const eof = error('EOF')
 
@@ -19,6 +20,11 @@ mut:
 pub interface StringWriter {
 mut:
 	write_string(s string) !int
+}
+
+pub interface ByteWriter {
+mut:
+	write_byte(c u8) !
 }
 
 pub interface WriterTo {
@@ -117,28 +123,48 @@ mut:
 pub interface ReadCloser {
 	Reader
 	Closer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadWriter {
 	Reader
 	Writer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadWriteCloser {
 	Reader
 	Writer
 	Closer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadSeeker {
 	Reader
 	Seeker
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 pub interface ReadSeekCloser {
 	Reader
 	Seeker
 	Closer
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
 }
 
 // copy is io.Copy: read src until EOF, writing everything to dst.
@@ -179,6 +205,11 @@ fn copy_ret(total i64, err IError) !i64 {
 		return err
 	}
 	return go2v.partial([go2v.Any(total)], err)
+}
+
+// copy_buffer is io.CopyBuffer (the buffer is only a hint here).
+pub fn copy_buffer(dst Writer, src Reader, buf []u8) !i64 {
+	return copy_(dst, src)
 }
 
 pub fn copy_n(dst Writer, src Reader, n i64) !i64 {
@@ -445,4 +476,157 @@ pub fn (mut w PipeWriter) close_with_error(err IError) ! {
 		p.rerr = err
 		p.ch.close()
 	}
+}
+
+// SectionReader mirrors io.SectionReader.
+pub struct SectionReader {
+mut:
+	r     ReaderAt
+	base  i64
+	off   i64
+	limit i64
+	n     i64
+}
+
+pub fn new_section_reader(r ReaderAt, off i64, n i64) &SectionReader {
+	mut remaining := i64(0)
+	max_int64 := i64(0x7fffffffffffffff)
+	if off <= max_int64 - n {
+		remaining = n + off
+	} else {
+		remaining = max_int64
+	}
+	return &SectionReader{
+		r:     r
+		base:  off
+		off:   off
+		limit: remaining
+		n:     n
+	}
+}
+
+pub fn (mut s SectionReader) read(mut p []u8) !int {
+	if s.off >= s.limit {
+		return eof
+	}
+	max := s.limit - s.off
+	if i64(p.len) > max {
+		mut q := unsafe { p[..int(max)] }
+		n := s.r.read_at(mut q, s.off)!
+		s.off += i64(n)
+		return n
+	}
+	n := s.r.read_at(mut p, s.off)!
+	s.off += i64(n)
+	return n
+}
+
+pub fn (mut s SectionReader) seek(offset i64, whence int) !i64 {
+	mut off := offset
+	match whence {
+		seek_start { off += s.base }
+		seek_current { off += s.off }
+		seek_end { off += s.limit }
+		else { return error('Seek: invalid whence') }
+	}
+	if off < s.base {
+		return error('Seek: invalid offset')
+	}
+	s.off = off
+	return off - s.base
+}
+
+pub fn (mut s SectionReader) read_at(mut p []u8, off_ i64) !int {
+	if off_ < 0 || off_ >= s.size() {
+		return eof
+	}
+	off := off_ + s.base
+	max := s.limit - off
+	if i64(p.len) > max {
+		mut q := unsafe { p[..int(max)] }
+		return s.r.read_at(mut q, off)
+	}
+	return s.r.read_at(mut p, off)
+}
+
+pub fn (s &SectionReader) size() i64 {
+	return s.limit - s.base
+}
+
+pub fn (s &SectionReader) outer() (ReaderAt, i64, i64) {
+	return s.r, s.base, s.n
+}
+
+// GoLogger mirrors log.Logger (log.New): prefix and the date/time flags.
+@[heap]
+pub struct GoLogger {
+pub mut:
+	w      Writer
+	prefix string
+	flag   int
+}
+
+pub fn log_new(w Writer, prefix string, flag int) &GoLogger {
+	return &GoLogger{
+		w:      w
+		prefix: prefix
+		flag:   flag
+	}
+}
+
+pub fn (l &GoLogger) output(calldepth int, s string) ! {
+	mut w := l.w
+	mut line := ''
+	if l.flag & 64 == 0 {
+		line += l.prefix
+	}
+	if l.flag & 7 != 0 {
+		t := if l.flag & 32 != 0 { time.utc() } else { time.now() }
+		if l.flag & 1 != 0 {
+			line += '${t.year:04d}/${t.month:02d}/${t.day:02d} '
+		}
+		if l.flag & 6 != 0 {
+			line += '${t.hour:02d}:${t.minute:02d}:${t.second:02d}'
+			if l.flag & 4 != 0 {
+				line += '.${t.nanosecond / 1000:06d}'
+			}
+			line += ' '
+		}
+	}
+	if l.flag & 64 != 0 {
+		line += l.prefix
+	}
+	line += s
+	if !line.ends_with('\n') {
+		line += '\n'
+	}
+	w.write(line.bytes())!
+}
+
+pub fn (mut l GoLogger) print(s string) {
+	l.output(2, s) or {}
+}
+
+pub fn (mut l GoLogger) set_output(w Writer) {
+	l.w = w
+}
+
+pub fn (mut l GoLogger) set_prefix(p string) {
+	l.prefix = p
+}
+
+pub fn (mut l GoLogger) set_flags(f int) {
+	l.flag = f
+}
+
+pub fn (l &GoLogger) writer() Writer {
+	return l.w
+}
+
+pub fn (l &GoLogger) prefix() string {
+	return l.prefix
+}
+
+pub fn (l &GoLogger) flags() int {
+	return l.flag
 }

@@ -7,6 +7,7 @@ import strings
 import os
 import rand
 import crypto.rand as crand
+import encoding.base64 as vbase64
 
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
@@ -24,6 +25,35 @@ pub fn ikey[T](x T) voidptr {
 	return unsafe { *p }
 }
 
+// iface_id is the Go identity of an interface value: the pointer a
+// go2v pointer box (Go2vPtrBox*) wraps, else the held object pointer.
+pub fn iface_id[T](x T) voidptr {
+	p := ikey(x)
+	if !isnil(p) && x.type_name().contains('Go2vPtrBox') {
+		return unsafe { *(&voidptr(p)) }
+	}
+	return p
+}
+
+// box_of reports whether interface value x holds a go2v pointer box
+// (Go2vPtrBoxX) of the pointer type T = &X: a type parameter instantiated
+// with a pointer sees the box, not &X, as the dynamic type. The box's first
+// field is the pointer, so unbox2[I, T] reads it like a held &X.
+pub fn box_of[T, I](x I) bool {
+	tn := x.type_name()
+	if !tn.contains('Go2vPtrBox') {
+		return false
+	}
+	mut en := typeof[T]().name
+	if !en.starts_with('&') || en.contains('[') {
+		return false
+	}
+	en = en[1..]
+	tm := if tn.contains('.') { tn.all_before_last('.') } else { '' }
+	em := if en.contains('.') { en.all_before_last('.') } else { '' }
+	return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
+}
+
 // mkey is the PMap key of x: field values for structs, identity otherwise.
 pub fn mkey[T](x T) string {
 	$if T is $struct {
@@ -34,6 +64,10 @@ pub fn mkey[T](x T) string {
 				// pointer fields compare by identity (formatting would
 				// walk, and depend on, the pointee)
 				s += u64(voidptr(fv)).hex() + '\x1f'
+			} $else $if f.typ is $interface {
+				// interface fields: dynamic type + identity (V's '${fv}'
+				// emits invalid C for interface fields here)
+				s += '${fv.type_idx()}:' + u64(iface_id(fv)).hex() + '\x1f'
 			} $else {
 				s += '${fv}' + '\x1f'
 			}
@@ -51,6 +85,8 @@ pub fn mkey[T](x T) string {
 		return '${x}' // Go array keys compare by value
 	} $else $if T.unaliased_typ is $array_fixed {
 		return '${x}'
+	} $else $if T is $interface {
+		return u64(iface_id(x)).str()
 	} $else {
 		return u64(ikey(x)).str()
 	}
@@ -111,6 +147,14 @@ pub fn (m &PMap[K, V]) len() int {
 		return 0
 	}
 	return m.vals.len
+}
+
+// key_list returns the keys (empty for a nil map).
+pub fn (m &PMap[K, V]) key_list() []K {
+	if isnil(m) {
+		return []K{}
+	}
+	return m.keys.values()
 }
 
 // rvals returns the values map for ranging (empty for a nil map).
@@ -183,7 +227,7 @@ pub fn unref2[I, T](x I) &T {
 	// through a struct: V's &T(p) is a value cast when T aliases a slice
 	// or string
 	p := ikey(x)
-	return unsafe { (&PtrCell[T](voidptr(&p))).p }
+	return unsafe { &(&Cell[T](p)).v }
 }
 
 struct PtrCell[T] {
@@ -1804,10 +1848,11 @@ pub fn unbox_str[I, T](x I) T {
 // same is Go == on a comparable type parameter: identity for pointers and
 // interfaces (V would compare pointees), value equality otherwise.
 pub fn same[T](pa voidptr, pb voidptr) bool {
-	a := unsafe { *(&T(pa)) }
-	b := unsafe { *(&T(pb)) }
+	// through Cell: V's &T(p) is a value cast when T aliases a string
+	a := unsafe { (&Cell[T](pa)).v }
+	b := unsafe { (&Cell[T](pb)).v }
 	$if T is $interface {
-		return a.type_idx() == b.type_idx() && ikey(a) == ikey(b)
+		return a.type_idx() == b.type_idx() && iface_id(a) == iface_id(b)
 	} $else $if T is $pointer {
 		return voidptr(a) == voidptr(b)
 	} $else {
@@ -1819,6 +1864,7 @@ pub fn same[T](pa voidptr, pb voidptr) bool {
 // NewReplacer was called with. replace applies the pairs sequentially, which
 // matches Go's single pass as long as an earlier replacement does not
 // contain a later pattern (true for go2v's own uses).
+@[heap]
 pub struct GoReplacer {
 pub mut:
 	pairs []string
@@ -2264,6 +2310,7 @@ fn C.write(int, voidptr, usize) isize
 fn C.fsync(int) int
 fn C.fchmod(int, u32) int
 fn C.lseek(int, i64, int) i64
+fn C.pread(int, voidptr, usize, i64) isize
 fn C.getpid() int
 fn C.rename(&char, &char) int
 
@@ -2277,6 +2324,14 @@ pub const o_append = 0o2000
 pub const o_sync = 0o4010000
 
 @[heap]
+// FsFile is io/fs.File (os.File implements it).
+pub interface FsFile {
+	stat() !FileInfo
+mut:
+	read(mut p []u8) !int
+	close() !
+}
+
 pub struct File {
 pub mut:
 	fd     int
@@ -2393,6 +2448,27 @@ pub fn (mut f File) read(mut p []u8) !int {
 	return int(n)
 }
 
+// read_at mirrors os.File.ReadAt (a short read at end of file returns
+// the bytes read; EOF only when none were).
+pub fn (mut f File) read_at(mut p []u8, off i64) !int {
+	f.check('read')!
+	mut got := 0
+	for got < p.len {
+		n := C.pread(f.fd, unsafe { &u8(p.data) + got }, usize(p.len - got), off + got)
+		if n < 0 {
+			return path_err('read', f.name)
+		}
+		if n == 0 {
+			break
+		}
+		got += int(n)
+	}
+	if got == 0 && p.len > 0 {
+		return error('EOF')
+	}
+	return got
+}
+
 pub fn (mut f File) write(p []u8) !int {
 	f.check('write')!
 	mut off := 0
@@ -2476,6 +2552,34 @@ pub fn user_home_dir() !string {
 		return error('\$HOME is not defined')
 	}
 	return h
+}
+
+// user_cache_dir is os.UserCacheDir (Unix rules).
+pub fn user_cache_dir() !string {
+	if d := os.getenv_opt('XDG_CACHE_HOME') {
+		if d != '' {
+			return d
+		}
+	}
+	h := user_home_dir()!
+	$if macos {
+		return h + '/Library/Caches'
+	}
+	return h + '/.cache'
+}
+
+// user_config_dir is os.UserConfigDir (Unix rules).
+pub fn user_config_dir() !string {
+	if d := os.getenv_opt('XDG_CONFIG_HOME') {
+		if d != '' {
+			return d
+		}
+	}
+	h := user_home_dir()!
+	$if macos {
+		return h + '/Library/Application Support'
+	}
+	return h + '/.config'
 }
 
 // ---- io/fs.FileInfo, io/fs.DirEntry and FileMode ----
@@ -2929,21 +3033,22 @@ pub mut:
 	vp  &os.Process = unsafe { nil }
 }
 
-pub fn (mut p OsProcess) kill() ! {
+pub fn (p &OsProcess) kill() ! {
 	if isnil(p.vp) {
 		C.kill(p.pid, 9)
 		return
 	}
-	p.vp.signal_kill()
+	mut vp := p.vp
+	vp.signal_kill()
 }
 
-pub fn (mut p OsProcess) signal(sig OsSignal) ! {
+pub fn (p &OsProcess) signal(sig OsSignal) ! {
 	if C.kill(p.pid, sig.go2v_signal_num()) != 0 {
 		return error('os: process already finished')
 	}
 }
 
-pub fn (mut p OsProcess) release() ! {}
+pub fn (p &OsProcess) release() ! {}
 
 pub fn (mut p OsProcess) wait() !&OsProcessState {
 	if isnil(p.vp) {
@@ -3093,6 +3198,14 @@ fn os_expand_shell_name(s string) (string, int) {
 // err_not_exist is os.ErrNotExist / fs.ErrNotExist.
 pub const err_not_exist = error('file does not exist')
 
+pub const err_closed = error('file already closed')
+
+pub const err_exist = error('file already exists')
+
+pub const err_invalid = error('invalid argument')
+
+pub const err_permission = error('permission denied')
+
 struct SeqAcc[T] {
 mut:
 	items []T
@@ -3109,9 +3222,330 @@ pub fn seq_collect[T](f fn (fn (T) bool)) []T {
 	return acc.items
 }
 
+pub struct SeqPair[K, V] {
+pub:
+	k K
+	v V
+}
+
+struct Seq2Acc[K, V] {
+mut:
+	items []SeqPair[K, V]
+}
+
+// seq2_collect runs an iter.Seq2-shaped push iterator eagerly.
+pub fn seq2_collect[K, V](f fn (fn (K, V) bool)) []SeqPair[K, V] {
+	mut acc := &Seq2Acc[K, V]{}
+	f(fn [mut acc] [K, V](k K, v V) bool {
+		acc.items << SeqPair[K, V]{k, v}
+		return true
+	})
+	return acc.items
+}
+
+struct Seq0Acc {
+mut:
+	n int
+}
+
+// seq0_collect runs a func(yield func() bool) iterator eagerly.
+pub fn seq0_collect(f fn (fn () bool)) []int {
+	mut acc := &Seq0Acc{}
+	f(fn [mut acc] () bool {
+		acc.n++
+		return true
+	})
+	return []int{len: acc.n}
+}
+
 // ErrV boxes an error slot of a multi-value result (V rejects IError
 // inside a multi-return).
 pub struct ErrV {
 pub:
+	e IError = IError(none)
+}
+
+// slice_from_raw builds a slice over existing memory (Go's
+// *(*[]T)(unsafe.Pointer(&sliceHeader{...})) idiom).
+pub fn slice_from_raw[T](data voidptr, len int, cap int) []T {
+	mut a := []T{}
+	unsafe {
+		a.data = data
+		a.len = len
+		a.cap = cap
+	}
+	return a
+}
+
+// callers mirrors runtime.Callers: no stack introspection in V.
+pub fn callers(skip int, pc []usize) int {
+	return 0
+}
+
+// keep_alive mirrors runtime.KeepAlive (V's GC is conservative).
+pub fn keep_alive[T](x T) {}
+
+// seq_call calls a lowered iter.Seq (a slice) with yield.
+pub fn seq_call[T](s []T, yield fn (T) bool) {
+	for x in s {
+		if !yield(x) {
+			return
+		}
+	}
+}
+
+// json_type_param_unsupported stands in for json decoding into a type
+// parameter (the helpers are generated per concrete type).
+pub fn json_type_param_unsupported() ! {
+	return error('json: go2v cannot decode into a type parameter')
+}
+
+// runtime_stack mirrors runtime.Stack: no traceback is available.
+pub fn runtime_stack(buf []u8, all bool) int {
+	return 0
+}
+
+// pmap_copy is maps.Copy for PMaps.
+pub fn pmap_copy[K, V](mut dst PMap[K, V], src &PMap[K, V]) {
+	if isnil(src) {
+		return
+	}
+	for p, k in src.keys {
+		dst.set(k, src.vals[p])
+	}
+}
+
+// pmap_clone is maps.Clone for PMaps (nil stays nil).
+pub fn pmap_clone[K, V](m &PMap[K, V]) &PMap[K, V] {
+	if isnil(m) {
+		return m
+	}
+	mut out := new_pmap[K, V]()
+	for p, k in m.keys {
+		out.set(k, m.vals[p])
+	}
+	return out
+}
+
+// pmap_plain copies m into a plain V map (a PMap passed to a generic map[K]V param).
+pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
+	mut out := map[K]V{}
+	if isnil(m) {
+		return out
+	}
+	for p, k in m.keys {
+		out[k] = m.vals[p]
+	}
+	return out
+}
+
+// Cell reinterprets memory as a T (see transpiler/cells.go).
+pub struct Cell[T] {
+pub mut:
+	v T
+}
+
+// any_of is Any(x) for a type-parameter value (see transpiler anyFrom).
+pub fn any_of[T](x T) Any {
+	return Any(x)
+}
+
+// any_tix is x.type_idx() as a plain function (see transpiler/erased.go).
+pub fn any_tix(x Any) int {
+	return x.type_idx()
+}
+
+// ptr_from casts a type-erased (voidptr) field back to its pointer type.
+pub fn ptr_from[T](p voidptr) T {
+	mut r := unsafe { T(nil) }
+	unsafe { vmemcpy(&r, &p, int(sizeof(voidptr))) }
+	return r
+}
+
+// zero returns the Go zero value of a type parameter (V's T{} cannot
+// build interfaces or nil pointers; a nil any is Nil).
+pub fn zero[T]() T {
+	$if T is $interface {
+		mut z := unsafe { [1]T{} }
+		if typeof[T]().idx == typeof[Any]().idx {
+			n := Any(Nil{})
+			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
+		}
+		return z[0]
+	} $else $if T is $pointer {
+		return unsafe { nil }
+	} $else $if T is string {
+		return ''
+	} $else {
+		return T{}
+	}
+}
+
+// tp_str converts a []byte|string type-parameter value to a string.
+pub fn tp_str[T](x T) string {
+	$if T is $array {
+		return x.bytestr()
+	} $else {
+		return string(x)
+	}
+}
+
+// str_bytes views a []byte|string type-parameter value as bytes.
+pub fn str_bytes[T](x T) []u8 {
+	$if T is $array {
+		return x
+	} $else {
+		return string(x).bytes()
+	}
+}
+
+// scan_unsupported stands in for fmt.Sscan* (pointer targets cannot be written generically).
+pub fn scan_unsupported() !int {
+	return error('go2v: fmt.Sscan* is not supported')
+}
+
+// http_dump_unsupported stands in for net/http/httputil's Dump* helpers.
+pub fn http_dump_unsupported() ![]u8 {
+	return error('httputil: request/response dumps are not supported by go2v')
+}
+
+// unbox_from is unbox2 with the interface type inferred (V misparses some
+// type arguments in second position).
+pub fn unbox_from[T](x Any) T {
+	return unsafe { *(&T(ikey(x))) }
+}
+
+// append_str appends s's bytes to b (fmt.Append*).
+pub fn append_str(b []u8, s string) []u8 {
+	mut r := unsafe { b }
+	r << s.bytes()
+	return r
+}
+
+// Root is os.Root: file operations confined to a directory. Names are
+// checked lexically (absolute paths and `..` escapes are rejected); symlinks
+// are not resolved.
+pub struct Root {
+pub mut:
+	dir    string
+	closed bool
+}
+
+pub fn open_root(dir string) !&Root {
+	st := os_stat(dir)!
+	if !st.is_dir() {
+		return error('openat ${dir}: not a directory')
+	}
+	return &Root{
+		dir: dir
+	}
+}
+
+fn (r &Root) path(op string, name string) !string {
+	if r.closed {
+		return error('${op} ${name}: file already closed')
+	}
+	clean := os.norm_path(name)
+	if name.starts_with('/') || clean == '..' || clean.starts_with('../') {
+		return error('${op} ${name}: path escapes from parent')
+	}
+	return os.join_path(r.dir, name)
+}
+
+pub fn (r &Root) name() string {
+	return r.dir
+}
+
+pub fn (mut r Root) close() ! {
+	r.closed = true
+}
+
+pub fn (r &Root) open(name string) !&File {
+	return os_open(r.path('openat', name)!)
+}
+
+pub fn (r &Root) create(name string) !&File {
+	return os_create(r.path('openat', name)!)
+}
+
+pub fn (r &Root) open_file(name string, flag int, perm u32) !&File {
+	return os_open_file(r.path('openat', name)!, flag, perm)
+}
+
+pub fn (r &Root) mkdir(name string, perm u32) ! {
+	mkdir(r.path('mkdirat', name)!, perm)!
+}
+
+pub fn (r &Root) mkdir_all(name string, perm u32) ! {
+	mkdir_all(r.path('mkdirat', name)!, perm)!
+}
+
+pub fn (r &Root) remove(name string) ! {
+	p := r.path('unlinkat', name)!
+	if os.is_dir(p) && !os.is_link(p) {
+		os.rmdir(p) or { return error('unlinkat ${name}: directory not empty') }
+		return
+	}
+	os.rm(p) or { return error('unlinkat ${name}: no such file or directory') }
+}
+
+pub fn (r &Root) rename(oldname string, newname string) ! {
+	os_rename(r.path('renameat', oldname)!, r.path('renameat', newname)!)!
+}
+
+pub fn (r &Root) read_file(name string) ![]u8 {
+	p := r.path('openat', name)!
+	return os.read_bytes(p) or { return error('open ${name}: no such file or directory') }
+}
+
+pub fn (r &Root) write_file(name string, data []u8, perm u32) ! {
+	write_file(r.path('openat', name)!, data, perm)!
+}
+
+pub fn (r &Root) stat(name string) !FileInfo {
+	return os_stat(r.path('statat', name)!)
+}
+
+pub fn (r &Root) lstat(name string) !FileInfo {
+	return os_lstat(r.path('lstatat', name)!)
+}
+
+// read_dir serves fs.ReadDir(root.FS(), name).
+pub fn (r &Root) read_dir(name string) ![]DirEntry {
+	return os_read_dir(r.path('openat', name)!)
+}
+
+pub fn is_permission(e IError) bool {
+	if e is none {
+		return false
+	}
+	m := e.msg()
+	return m.contains('permission denied') || m.contains('Permission denied')
+}
+
+// opaque_encode / opaque_decode stand in for gob-encoded opaque tokens.
+pub fn opaque_encode(s string) string {
+	return vbase64.url_encode_str(s)
+}
+
+pub fn opaque_decode(s string) !string {
+	if s == '' {
+		return error('empty token')
+	}
+	return vbase64.url_decode_str(s)
+}
+
+// xml_unsupported stands in for encoding/xml (reflect-driven, not translated).
+pub fn xml_unsupported() ! {
+	return error('go2v: encoding/xml is not supported')
+}
+
+pub fn xml_marshal_unsupported() ![]u8 {
+	return error('go2v: encoding/xml is not supported')
+}
+
+// ErrBox holds an `error` field of a generic struct (see errBoxField).
+pub struct ErrBox {
+pub mut:
 	e IError = IError(none)
 }

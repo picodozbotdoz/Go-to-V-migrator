@@ -89,21 +89,42 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		return v
 	}
 	if fromNil == "" {
+		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && t.vType(from) == "go2v.FsFile" {
+			// go2v cannot embed go_io interfaces: enumerate implementers
+			return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+		}
 		if toV := t.vType(to); t.nilIface(to) == "" && toV != t.vType(from) && toV != "go2v.Any" && !isErrorType(to) && !strings.HasPrefix(v, toV+"(") {
 			// shim to shim interface (hash.Hash -> io.Writer): V casts
 			// to an embedded interface
 			return toV + "(" + v + ")"
+		}
+		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
+			// explicit: V's implicit cast inside a generic instance (PMap
+			// value param) records a second, generic-flagged conversion
+			// and emits I_X_as_I_Any twice
+			return "go2v.Any(" + v + ")"
 		}
 		return v
 	}
 	toV := t.vType(to)
 	toNil := t.nilIface(to)
 	if toNil == "" {
+		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && types.IsInterface(from) && !isEmptyIface(from) && !isErrorType(to) {
+			// V cannot convert between unrelated interfaces
+			return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+		}
 		return toV + "(" + v + ")"
 	}
 	if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() {
 		// V cannot convert between distinct interfaces: enumerate implementers
 		return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+	}
+	if _, tp := from.(*types.TypeParam); tp {
+		// a non-generic helper cannot take T; box directly
+		if toV == "go2v.Any" {
+			return "go2v.any_of(" + v + ")" // see anyFrom
+		}
+		return toV + "(" + v + ")"
 	}
 	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
 	fn := "go2v_" + strings.ToLower(key)
@@ -134,6 +155,12 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 			if named, ok := tn.Type().(*types.Named); ok && named.TypeParams().Len() > 0 {
 				continue
 			}
+			if _, pm := t.isPMap(tn.Type()); pm && !it.Empty() {
+				continue // boxed as <Name>IBox in interfaces
+			}
+			if skipFuncs[pk.Path+"."+tn.Name()] {
+				continue // left out of translation
+			}
 			if it.Empty() {
 				for _, ptr := range []bool{false, true} {
 					var name string
@@ -153,10 +180,10 @@ func (t *pkgT) implementerNames(iface types.Type) []string {
 				}
 				continue
 			}
-			if !types.Implements(tn.Type(), it) && !types.Implements(types.NewPointer(tn.Type()), it) {
+			if !implementsV(tn.Type(), it) && !implementsV(types.NewPointer(tn.Type()), it) {
 				continue
 			}
-			if !types.Implements(tn.Type(), it) {
+			if !implementsV(tn.Type(), it) {
 				// pointer-only implementer: the wrapper carries the index
 				if box := t.ptrBoxName(types.NewPointer(tn.Type())); box != "" {
 					if !seen[box] {

@@ -47,6 +47,7 @@ var translateStd = map[string]bool{
 	"math/big":              true,
 	"go/types":              true,
 	"go/version":            true,
+	"html":                  true,
 	"internal/gover":        true,
 	"internal/types/errors": true,
 	"internal/goversion":    true,
@@ -62,6 +63,9 @@ var translateStd = map[string]bool{
 	"net/url":               true,
 	"internal/saferio":      true,
 	"archive/zip":           true,
+	"go/doc":                true,
+	"internal/lazyregexp":   true,
+	"go/doc/comment":        true,
 	"mime":                  true,
 	"mime/multipart":        true,
 	"mime/quotedprintable":  true,
@@ -126,6 +130,18 @@ var skipFuncs = map[string]bool{
 	"math/big.byteReader":            true,
 	"math/big.byteReader.ReadByte":   true,
 	"math/big.byteReader.UnreadByte": true,
+	// archive/zip's fs.FS view (fs.File is not mapped)
+	"archive/zip.Reader.Open":           true,
+	"archive/zip.openDir":               true,
+	"archive/zip.openDir.Close":         true,
+	"archive/zip.openDir.Stat":          true,
+	"archive/zip.openDir.Read":          true,
+	"archive/zip.openDir.ReadDir":       true,
+	"archive/zip.fileInfoDirEntry":      true,
+	"archive/zip.fileListEntry.stat":    true,
+	"archive/zip.Writer.AddFS":          true,
+	"archive/zip.fileListEntry.String":  true,
+	"archive/zip.headerFileInfo.String": true,
 }
 
 // Package is one Go package of a program.
@@ -154,6 +170,10 @@ type Program struct {
 	jsonDynDone bool
 	// partialFuncs: translated (T, error) funcs with a partial return.
 	partialFuncs map[*types.Func]bool
+	// erasedFields: generic struct fields stored as voidptr (see erased.go)
+	erasedFields map[*types.Var]bool
+	errBoxFields map[*types.Var]bool
+	mono         *monoIndex
 	ctxt         build.Context
 	vmods        map[string]string // V module name -> import path
 	errs         []error
@@ -165,6 +185,9 @@ type Program struct {
 	mutParam       map[types.Object]bool
 	copyParm       map[types.Object]bool
 	heapTypes      map[types.Object]bool
+	pruned         map[types.Object]bool // third-party declarations dropped by prune
+	prunedSpecs    map[ast.Node]bool
+	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
 	refMaps        map[string]bool         // map types stored as elements of other maps (pmap.go)
 	ifaceMethods   map[string]bool         // interface method names in the program (pmap.go)
@@ -185,7 +208,7 @@ func Load(dir string) (*Program, error) {
 	}
 	p := &Program{Fset: token.NewFileSet(), byPath: map[string]*Package{}, vmods: map[string]string{},
 		names: map[types.Object]string{}, tOf: map[*types.Package]*pkgT{}, mutRecv: map[*types.Func]bool{}, mutParam: map[types.Object]bool{}, copyParm: map[types.Object]bool{},
-		heapTypes: map[types.Object]bool{}, globalFns: map[types.Object]bool{},
+		heapTypes: map[types.Object]bool{}, pruned: map[types.Object]bool{}, prunedSpecs: map[ast.Node]bool{}, globalFns: map[types.Object]bool{},
 		refMaps: map[string]bool{}, ifaceMethods: map[string]bool{},
 		anyKeyStructs: map[string]*types.Named{}, anyKeyIfaces: map[string]types.Type{}}
 	p.ctxt = build.Default
@@ -204,6 +227,7 @@ func Load(dir string) (*Program, error) {
 	if len(p.errs) > 0 {
 		return nil, p.errs[0]
 	}
+	p.prune()
 	return p, nil
 }
 
@@ -251,6 +275,33 @@ func shimHasFn(vmod, name string) bool {
 	return false
 }
 
+var shimTypeCache = map[string]bool{}
+
+// shimHasType reports whether the shim module declares type name.
+func shimHasType(vmod, name string) bool {
+	key := vmod + "." + name
+	if v, ok := shimTypeCache[key]; ok {
+		return v
+	}
+	found := false
+	ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
+	for _, e := range ents {
+		b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+		if err != nil {
+			continue
+		}
+		for _, kw := range []string{"struct ", "interface ", "type ", "enum "} {
+			for _, suf := range []string{" ", "[", "\n"} {
+				if strings.Contains(string(b), kw+name+suf) {
+					found = true
+				}
+			}
+		}
+	}
+	shimTypeCache[key] = found
+	return found
+}
+
 func hasShim(vmod string) bool {
 	_, err := fs.Stat(vlib, "vlib/"+vmod)
 	return err == nil
@@ -288,6 +339,10 @@ func (p *Program) vmodFor(bp *build.Package, isRoot bool) string {
 		base = safeIdent(snake(strings.NewReplacer("-", "_", ".", "_").Replace(name))) // gopkg.in/yaml.v3
 		if base == "main" || strings.HasPrefix(base, "go_") || base == "go2v" {
 			base = "pkg_" + base
+		}
+		if vlibModules[base] {
+			// a local module would shadow V's own (vlib/log imports term)
+			base += "_"
 		}
 	}
 	name := base
@@ -346,6 +401,15 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 	if pk.Mode != modeTranslate {
 		mode = parser.SkipObjectResolution
 	}
+	if src, ok := srcOverlays[bp.ImportPath]; ok {
+		// replaced by a small Go source (see srcOverlays)
+		names = nil
+		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, "go2v_overlay.go"), src, mode)
+		if err != nil {
+			return nil, err
+		}
+		pk.Files = append(pk.Files, f)
+	}
 	for _, n := range names {
 		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), nil, mode)
 		if err != nil {
@@ -391,4 +455,46 @@ func (p *Program) pkgOf(tp *types.Package) *Package {
 		return nil
 	}
 	return p.byPath[tp.Path()]
+}
+
+// vlibModules are V standard modules that a translated module must not
+// shadow (V resolves local modules first, also inside vlib).
+var vlibModules = map[string]bool{}
+
+func init() {
+	for _, m := range strings.Fields("archive arrays benchmark bitfield build builtin cli clipboard compress context coroutines crypto datatypes db dl dlmalloc encoding eventbus fasthttp flag fontstash gg goroutines gx hash i18n image io ios js json log macos maps math mcp ncurses net orm os pico_http_parser picoev picohttpparser pool rand readline regex runtime semver sokol stbi strconv strings sync term time toml v v2 v3 veb wasm x yaml") {
+		vlibModules[m] = true
+	}
+}
+
+// srcOverlays replaces third-party packages by Go source written against
+// the standard library: drop-in reimplementations whose real code is
+// beyond V (unsafe/reflect-driven codecs).
+var srcOverlays = map[string]string{
+	// segmentio/encoding/json is an API-compatible fast encoding/json
+	"github.com/segmentio/encoding/json": `package json
+
+import (
+	std "encoding/json"
+	"io"
+)
+
+type Decoder struct{ d *std.Decoder }
+
+func NewDecoder(r io.Reader) *Decoder { return &Decoder{d: std.NewDecoder(r)} }
+
+func (dec *Decoder) Decode(v any) error { return dec.d.Decode(v) }
+
+func (dec *Decoder) UseNumber() { dec.d.UseNumber() }
+
+func (dec *Decoder) DisallowUnknownFields() { dec.d.DisallowUnknownFields() }
+
+// DontMatchCaseInsensitiveStructFields: encoding/json always matches
+// case-insensitively.
+func (dec *Decoder) DontMatchCaseInsensitiveStructFields() {}
+
+func Marshal(v any) ([]byte, error) { return std.Marshal(v) }
+
+func Unmarshal(data []byte, v any) error { return std.Unmarshal(data, v) }
+`,
 }

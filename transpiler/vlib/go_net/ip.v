@@ -154,6 +154,18 @@ pub fn (ip IP) is_multicast() bool {
 	return ip.len == ipv6len && ip[0] == 0xff
 }
 
+pub fn (ip IP) is_link_local_multicast() bool {
+	ip4 := ip.to4()
+	if ip4.len > 0 {
+		return ip4[0] == 224 && ip4[1] == 0 && ip4[2] == 0
+	}
+	return ip.len == ipv6len && ip[0] == 0xff && ip[1] & 0x0f == 0x02
+}
+
+pub fn (ip IP) is_interface_local_multicast() bool {
+	return ip.len == ipv6len && ip[0] == 0xff && ip[1] & 0x0f == 0x01
+}
+
 pub fn (ip IP) default_mask() IPMask {
 	ip4 := ip.to4()
 	if ip4.len == 0 {

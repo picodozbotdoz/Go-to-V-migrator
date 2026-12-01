@@ -434,11 +434,11 @@ pub mut:
 	time_   go_time.Time_
 	message string
 	level   Level
-	pc      u64
+	pc      usize
 	attrs_  []Attr
 }
 
-pub fn new_record(t go_time.Time_, level Level, msg string, pc u64) Record {
+pub fn new_record(t go_time.Time_, level Level, msg string, pc usize) Record {
 	return Record{
 		time_:   t
 		message: msg
@@ -639,40 +639,40 @@ pub fn (l &Logger) error_context(ctx go_context.Context, msg string, args ...go2
 	l.emit(ctx, level_error, msg, args)
 }
 
-__global default_logger = &Logger{
+__global slog_default_logger = &Logger{
 	h: &TextHandler{}
 }
 
 pub fn default_() &Logger {
-	return default_logger
+	return slog_default_logger
 }
 
 pub fn set_default(l &Logger) {
-	default_logger = l
+	slog_default_logger = l
 }
 
 pub fn debug(msg string, args ...go2v.Any) {
-	default_logger.emit(go_context.background(), level_debug, msg, args)
+	slog_default_logger.emit(go_context.background(), level_debug, msg, args)
 }
 
 pub fn info(msg string, args ...go2v.Any) {
-	default_logger.emit(go_context.background(), level_info, msg, args)
+	slog_default_logger.emit(go_context.background(), level_info, msg, args)
 }
 
 pub fn warn(msg string, args ...go2v.Any) {
-	default_logger.emit(go_context.background(), level_warn, msg, args)
+	slog_default_logger.emit(go_context.background(), level_warn, msg, args)
 }
 
 pub fn error_(msg string, args ...go2v.Any) {
-	default_logger.emit(go_context.background(), level_error, msg, args)
+	slog_default_logger.emit(go_context.background(), level_error, msg, args)
 }
 
 pub fn log_(ctx go_context.Context, level Level, msg string, args ...go2v.Any) {
-	default_logger.emit(ctx, level, msg, args)
+	slog_default_logger.emit(ctx, level, msg, args)
 }
 
 pub fn with(args ...go2v.Any) &Logger {
-	return default_logger.with(...args)
+	return slog_default_logger.with(...args)
 }
 
 // go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).

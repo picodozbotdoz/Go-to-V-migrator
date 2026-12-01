@@ -10,10 +10,22 @@ import (
 // `ch <- a + b` as the send `ch <- a` followed by a leftover `+ b`, so any
 // value that is not a plain identifier, dotted identifier or literal must be
 // parenthesised.
-func (t *pkgT) sendValue(e ast.Expr) string {
+func (t *pkgT) sendValue(e ast.Expr, ch ast.Expr) string {
+	if ct, ok := t.typeOf(ch).Underlying().(*types.Chan); ok && types.IsInterface(ct.Elem()) && !types.Identical(ct.Elem(), t.typeOf(e)) {
+		return t.valueExpr(e, ct.Elem(), false) // boxed into the element interface
+	}
+	if t.derefdIdent(e) {
+		// a *T param rendered `mut p T`: send its address
+		return "unsafe { &" + t.expr(e) + " }"
+	}
 	s := t.expr(e)
 	if !isIdentLike(s) {
 		return "(" + s + ")"
+	}
+	if _, isPtr := t.typeOf(e).Underlying().(*types.Pointer); isPtr {
+		if _, id := ast.Unparen(e).(*ast.Ident); id {
+			return "unsafe { " + s + " }" // V: a pointer param "might refer to the stack"
+		}
 	}
 	return s
 }
@@ -99,8 +111,8 @@ func isPlainIdent(s string) bool {
 // garbage when the arm value is anything but a bare identifier, so other
 // values are hoisted into a temporary declared just before the select; the
 // caller emits the returned prologue first.
-func (t *pkgT) selectSendValue(e ast.Expr) (prologue string, value string) {
-	s := t.sendValue(e)
+func (t *pkgT) selectSendValue(e ast.Expr, ch ast.Expr) (prologue string, value string) {
+	s := t.sendValue(e, ch)
 	if isPlainIdent(s) {
 		return "", s
 	}
@@ -201,7 +213,7 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 			a.ch = t.tmp("sc")
 			t.p("%s := %s", a.ch, t.expr(comm.Chan))
 			a.sv = t.tmp("sv")
-			t.p("%s := %s", a.sv, t.expr(comm.Value))
+			t.p("%s := %s", a.sv, t.sendValue(comm.Value, comm.Chan))
 		default:
 			ch, lhs, tok := selRecv(comm)
 			a.ch, a.lhs, a.tok = t.tmp("sc"), lhs, tok

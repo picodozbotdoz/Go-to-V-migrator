@@ -42,7 +42,10 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 				continue
 			}
 			named, ok := tn.Type().(*types.Named)
-			if !ok || named.TypeParams().Len() > 0 {
+			if !ok || named.TypeParams().Len() > 0 || skipFuncs[pk.Path+"."+tn.Name()] {
+				continue
+			}
+			if _, pm := t.isPMap(named); pm && !iface.Empty() {
 				continue
 			}
 			if _, isFn := named.Underlying().(*types.Signature); isFn {
@@ -53,10 +56,10 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 				ts, ptr = append(ts, named), append(ptr, true)
 				continue
 			}
-			if types.Implements(named, iface) {
+			if implementsV(named, iface) {
 				ts, ptr = append(ts, named), append(ptr, false)
 			}
-			if types.Implements(types.NewPointer(named), iface) {
+			if implementsV(types.NewPointer(named), iface) {
 				ts, ptr = append(ts, named), append(ptr, true)
 			}
 		}
@@ -78,6 +81,22 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 		}
 		if iface.Empty() || types.Implements(named, iface) {
 			ts, ptr = append(ts, named), append(ptr, false)
+		}
+	}
+	// *os.File (go2v.File) behind mapped interfaces such as io/fs.File
+	if pk := t.prog.byPath["os"]; pk != nil && pk.Types != nil && !iface.Empty() {
+		if tn, ok := pk.Types.Scope().Lookup("File").(*types.TypeName); ok {
+			vHas := true // only methods go2v.File defines
+			for i := 0; i < iface.NumMethods(); i++ {
+				switch iface.Method(i).Name() {
+				case "Read", "ReadAt", "Write", "WriteString", "Seek", "Close", "Stat", "Sync", "Name", "Fd", "Chmod":
+				default:
+					vHas = false
+				}
+			}
+			if named, ok := tn.Type().(*types.Named); ok && vHas && types.Implements(types.NewPointer(named), iface) {
+				ts, ptr = append(ts, named), append(ptr, true)
+			}
 		}
 	}
 	return
@@ -185,7 +204,16 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 	if t.vType(ct) == "rune" {
 		return "rune(go2v.unbox2[" + sv + ", i32](" + subj + "))"
 	}
-	return "go2v.unbox2[" + sv + ", " + t.vType(ct) + "](" + subj + ")"
+	cv := t.vType(ct)
+	i := strings.Index(cv, "][")
+	bad := (i >= 0 && i+2 < len(cv) && cv[i+2] >= '0' && cv[i+2] <= '9') || (strings.HasPrefix(cv, "map[") && strings.Count(cv, "[") > 1)
+	if bad && sv == "go2v.Any" {
+		// V misparses a second generic argument like [][2]T or
+		// map[K]G[A]: a one-argument wrapper parses
+		t.imports["go2v"] = true
+		return "go2v.unbox_from[" + cv + "](" + subj + ")"
+	}
+	return "go2v.unbox2[" + sv + ", " + cv + "](" + subj + ")"
 }
 
 // ifaceHelper generates helpers testing/converting a value of interface st
@@ -235,9 +263,10 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 		// converters from their own module init
 		// (__global names are program-wide: qualify by module)
 		g := name + "_hooks_" + t.vpkg.VMod
-		hooks = fmt.Sprintf("__global %s []fn (%s) ?%s\n\npub fn %s_register(f fn (%s) ?%s) {\n\t%s << f\n}\n\n", g, sv, iv, name, sv, iv, g)
-		isBody.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif r := f(x) {\n\t\t\t_ = r\n\t\t\treturn true\n\t\t}\n\t}\n", g))
-		conv.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif r := f(x) {\n\t\t\treturn r\n\t\t}\n\t}\n", g))
+		// hooks return a 0/1-element array: ?IError would read as a Result
+		hooks = fmt.Sprintf("__global %s []fn (%s) []%s\n\npub fn %s_register(f fn (%s) []%s) {\n\t%s << f\n}\n\n", g, sv, iv, name, sv, iv, g)
+		isBody.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tif f(x).len > 0 {\n\t\t\treturn true\n\t\t}\n\t}\n", g))
+		conv.WriteString(fmt.Sprintf("\tfor f in %s {\n\t\tr := f(x)\n\t\tif r.len > 0 {\n\t\t\treturn r[0]\n\t\t}\n\t}\n", g))
 	}
 	t.helpers[name] = hooks + fmt.Sprintf("fn %s_is(x %s) bool {\n%s\treturn false\n}\n\nfn %s_to(x %s) %s {\n%s\treturn %s\n}\n", name, sv, isBody.String(), name, sv, iv, conv.String(), zero)
 	return name
@@ -289,16 +318,16 @@ func (t *pkgT) implementersIn(pk *Package, it *types.Interface) []types.Type {
 			continue
 		}
 		named, ok := tn.Type().(*types.Named)
-		if !ok || named.TypeParams().Len() > 0 {
+		if !ok || named.TypeParams().Len() > 0 || skipFuncs[pk.Path+"."+tn.Name()] {
 			continue
 		}
 		if _, isFn := named.Underlying().(*types.Signature); isFn {
 			continue
 		}
-		if types.Implements(named, it) {
+		if implementsV(named, it) {
 			out = append(out, named)
 		}
-		if types.Implements(types.NewPointer(named), it) {
+		if implementsV(types.NewPointer(named), it) {
 			out = append(out, types.NewPointer(named))
 		}
 	}
@@ -320,9 +349,9 @@ func (t *pkgT) ifaceHookInits() []string {
 					extract = "unsafe { " + bn + "{p: " + extract + "} }"
 				}
 			}
-			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
+			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn [%s(%s)]\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
 		}
-		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) ?%s {\n%s\treturn none\n}\n", fn, sv, iv, body.String()))
+		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) []%s {\n%s\treturn []%s{}\n}\n", fn, sv, iv, body.String(), iv))
 		lines = append(lines, h.owner.vpkg.VMod+"."+h.helper+"_register("+fn+")")
 	}
 	return lines
@@ -563,4 +592,26 @@ func goComparableType(tt types.Type, depth int) bool {
 		return goComparableStruct(u, depth+1)
 	}
 	return false
+}
+
+// implementsV is types.Implements minus methods V boxes cannot forward:
+// those promoted from template-mapped std types (bytes.Buffer embeds).
+func implementsV(t types.Type, it *types.Interface) bool {
+	if !types.Implements(t, it) {
+		return false
+	}
+	ms := types.NewMethodSet(t)
+	for i := 0; i < it.NumMethods(); i++ {
+		sel := ms.Lookup(it.Method(i).Pkg(), it.Method(i).Name())
+		if sel == nil || len(sel.Index()) < 2 {
+			continue
+		}
+		recv := sel.Obj().(*types.Func).Type().(*types.Signature).Recv()
+		if rn, ok := derefType(recv.Type()).(*types.Named); ok && rn.Obj().Pkg() != nil {
+			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
+				return false
+			}
+		}
+	}
+	return true
 }

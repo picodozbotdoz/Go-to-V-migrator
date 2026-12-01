@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -33,7 +34,7 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	case *types.Pointer, *types.Interface, *types.Struct, *types.Array:
 		return m, true
 	}
-	if t.prog.refMaps[types.TypeString(m, nil)] {
+	if t.prog.refMaps[refMapKey(m)] {
 		return m, true
 	}
 	return nil, false
@@ -58,7 +59,7 @@ func (p *Program) markRefMaps() {
 		switch x := tt.(type) {
 		case *types.Map:
 			if inner, ok := x.Elem().Underlying().(*types.Map); ok {
-				p.refMaps[types.TypeString(inner, nil)] = true
+				p.refMaps[refMapKey(inner)] = true
 			}
 			walk(x.Key())
 			walk(x.Elem())
@@ -289,7 +290,7 @@ func (t *pkgT) pmapSpecial(m *types.Map) string {
 	code = strings.ReplaceAll(code, "mut:", "\x00M")
 	code = strings.ReplaceAll(code, "\x00M", "pub mut:")
 	code = strings.ReplaceAll(code, "mkey(", mkeyCall+"(")
-	r := strings.NewReplacer(" K\n", " "+kt+"\n", " K)", " "+kt+")", "k K", "k "+kt, "]K\n", "]"+kt+"\n",
+	r := strings.NewReplacer(" K\n", " "+kt+"\n", " K)", " "+kt+")", "k K", "k "+kt, "]K\n", "]"+kt+"\n", "]K {", "]"+kt+" {", "]K{", "]"+kt+"{",
 		" V\n", " "+vt+"\n", " V {", " "+vt+" {", "zero V", "zero "+vt, "v V", "v "+vt, "(V, bool)", "("+vt+", bool)",
 		"]V\n", "]"+vt+"\n", "]V {", "]"+vt+" {", "]V{", "]"+vt+"{")
 	code = r.Replace(code)
@@ -701,10 +702,18 @@ func (p *Program) markLazyMaps(pk *Package) {
 					continue
 				}
 				if r, ok := as.Rhs[0].(*ast.Ident); ok && pk.Info.Uses[r] == obj {
-					p.refMaps[types.TypeString(m, nil)] = true
+					p.refMaps[refMapKey(m)] = true
 				}
 			}
 			return true
 		})
 	}
+}
+
+var anyWord = regexp.MustCompile(`(^|[^.\w])any\b`)
+
+// refMapKey keys a map type for refMaps; `any` and interface{} are one
+// type but print differently (types.Alias).
+func refMapKey(m types.Type) string {
+	return anyWord.ReplaceAllString(types.TypeString(m, nil), "${1}interface{}")
 }

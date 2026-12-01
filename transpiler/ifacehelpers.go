@@ -56,6 +56,14 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	if !ok || isErrorType(el) || types.IsInterface(el) {
 		return ""
 	}
+	if _, pm := t.isPMap(nt); pm {
+		// methods of PMap-lowered named maps are free functions: the
+		// legacy representation is kept
+		return ""
+	}
+	if nt.Obj().Pkg() != nil && skipFuncs[nt.Obj().Pkg().Path()+"."+nt.Obj().Name()] {
+		return "" // left out of translation
+	}
 	if t.vType(el) == "strings.Builder" {
 		// *bytes.Buffer / *strings.Builder: V cannot hold its array alias
 		// in interfaces that get compared (alias == on arrays)
@@ -117,12 +125,42 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 	}
 	local = local2
+	// a box of a generic instance over type parameters (ServerRequest[T]
+	// inside a generic function) is itself generic
+	gen := ""
+	if hasTypeParam(nt) {
+		var tps []string
+		seen := map[string]bool{}
+		var walk func(types.Type)
+		walk = func(x types.Type) {
+			switch y := x.(type) {
+			case *types.TypeParam:
+				if n := tpName(y); !seen[n] {
+					seen[n] = true
+					tps = append(tps, n)
+				}
+			case *types.Pointer:
+				walk(y.Elem())
+			case *types.Slice:
+				walk(y.Elem())
+			case *types.Map:
+				walk(y.Key())
+				walk(y.Elem())
+			case *types.Named:
+				for i := 0; i < y.TypeArgs().Len(); i++ {
+					walk(y.TypeArgs().At(i))
+				}
+			}
+		}
+		walk(nt)
+		gen = "[" + strings.Join(tps, ", ") + "]"
+	}
 	if _, done := owner.helpers[key]; done {
-		return name
+		return name + gen
 	}
 	owner.addHelper(key, "")
 	var b strings.Builder
-	b.WriteString("pub struct " + stripMod(name) + " {\npub mut:\n\tp &" + local + " = unsafe { nil }\n}\n")
+	b.WriteString("pub struct " + stripMod(name) + gen + " {\npub mut:\n\tp &" + local + " = unsafe { nil }\n}\n")
 	// forward the full method set of *W, including methods promoted
 	// through embedded fields, so the wrapper satisfies every interface
 	// *W satisfies
@@ -136,11 +174,22 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if inRequester && !m.Exported() {
 			continue
 		}
-		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
-			continue // unexported foreign methods cannot be named (promoted interface methods get pub forwarders)
+		if mpk := m.Pkg(); mpk != nil && !m.Exported() && mpk != opk && !t.translatedPkg(mpk) {
+			continue // unexported methods of shim/mapped interfaces (reflect.Type.uncommon)
+		}
+		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) && !t.translatedPkg(mpk) {
+			continue // unexported foreign methods cannot be named (translated ones are pub in V)
 		}
 		if owner.skippedStdMethod(m) {
 			continue // excluded by skipFuncs: absent from the V type too
+		}
+		if owner.shimIfaceLacks(m) {
+			continue // not declared by the shim interface
+		}
+		if rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named); ok && rn.Obj().Pkg() != nil && rn.Obj().Pkg() != opk {
+			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
+				continue // promoted from a template-mapped type (bytes.Buffer)
+			}
 		}
 		sig := m.Type().(*types.Signature)
 		params, args, pre, fok := owner.forwardParams(sig, "b", m)
@@ -148,9 +197,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			continue // method signatures referencing unmapped types
 		}
 		mut := owner.forwardMut(m)
-		recv := "(b " + stripMod(name) + ")"
+		recv := "(b " + stripMod(name) + gen + ")"
 		if mut {
-			recv = "(mut b " + stripMod(name) + ")"
+			recv = "(mut b " + stripMod(name) + gen + ")"
 		}
 		// embedding path from W to the method's receiver
 		path := []string{"b.p"}
@@ -180,18 +229,18 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		for _, s := range pre {
 			body += s + "\n"
 		}
-		body += "\t" + ret + strings.Join(path, ".") + "." + owner.objName(m) + "(" + args + ")\n"
+		body += "\t" + ret + owner.fwdCall(path, m, args) + "\n"
 		b.WriteString("fn " + recv + " " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n" + body + "}\n")
 		if isStringMethod(m) {
-			b.WriteString("fn (b " + stripMod(name) + ") go2v_stringer() {}\n")
+			b.WriteString("fn (b " + stripMod(name) + gen + ") go2v_stringer() {}\n")
 		}
 	}
 	if types.Implements(types.NewPointer(nt), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
 		// the wrapper stands in for the pointer in IError too
-		b.WriteString("fn (b " + stripMod(name) + ") code() int {\n\treturn 0\n}\n")
+		b.WriteString("fn (b " + stripMod(name) + gen + ") code() int {\n\treturn 0\n}\n")
 	}
 	owner.hoisted = append(owner.hoisted, b.String())
-	return name
+	return name + gen
 }
 
 // stripMod drops a module qualifier from a generated box name for use
@@ -270,13 +319,9 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 		if variadic {
 			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
 		}
-		nm := ""
-		if v.Name() != "" && v.Name() != "_" {
-			nm = safeIdent(snake(v.Name()))
-		}
-		if nm == "" || nm == recvName || taken[nm] {
-			nm = fmt.Sprintf("p%d_", i) // (a and A both snake to a)
-		}
+		// positional names: Go's may shadow modules the helpers file
+		// imports (html, session, tools), and a and A both snake to a
+		nm := fmt.Sprintf("p%d_", i)
 		mut := ""
 		switch {
 		case m != nil && t.shimIfaceMutParam(m, i):
@@ -607,11 +652,13 @@ func embedForwardersNeeded(st *types.Struct) bool {
 // emitting nt's declaration; the methods are appended to the hoisted
 // declarations so they land in the helpers file.
 func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
+	t.emitShimMarkerForwarders(nt)
 	st, ok := nt.Underlying().(*types.Struct)
 	if !ok || nt.TypeParams().Len() > 0 || !embedForwardersNeeded(st) {
 		return
 	}
-	ms := types.NewMethodSet(nt)
+	vms := types.NewMethodSet(nt)
+	ms := types.NewMethodSet(types.NewPointer(nt))
 	for i := 0; i < ms.Len(); i++ {
 		sel := ms.At(i)
 		idx := sel.Index()
@@ -622,11 +669,24 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		if !ok {
 			continue
 		}
-		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) {
-			continue // foreign unexported methods cannot be named (interface methods can)
+		if vms.Lookup(m.Pkg(), m.Name()) == nil {
+			// pointer-only: forwarded for embedded named maps (PMap
+			// methods are free functions), e.g. (*Meta).SetMeta
+			if _, isPM := t.pmapMethodFunc(m); !isPM {
+				continue
+			}
+		}
+		if m.Pkg() != nil && m.Pkg() != t.pkg && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) && !t.translatedPkg(m.Pkg()) {
+			continue // foreign unexported methods cannot be named (translated ones are pub in V)
+		}
+		if m.Pkg() != nil && !m.Exported() && !t.translatedPkg(m.Pkg()) {
+			continue // unexported methods of shim/mapped interfaces (reflect.Type.uncommon)
 		}
 		if t.skippedStdMethod(m) {
 			continue // the base was skipped; do not forward to a missing fn
+		}
+		if t.shimIfaceLacks(m) {
+			continue // not declared by the shim interface
 		}
 		// walk the embedding path; forward only when it crosses an
 		// embedded pointer field (plain and interface embeds keep V's
@@ -660,6 +720,15 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 			}
 		}
 		if !crossed {
+			continue
+		}
+		clash := false
+		for j := 0; j < nt.NumMethods(); j++ {
+			if own := nt.Method(j); own.Name() != m.Name() && t.objName(own) == t.objName(m) {
+				clash = true // Text vs text: one V name; the own method wins
+			}
+		}
+		if clash {
 			continue
 		}
 		t.emitOneForwarder(nt, m, idx)
@@ -699,7 +768,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 			cur = p.Elem()
 		}
 	}
-	call := strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
+	call := t.fwdCall(path, m, args)
 	ret := ""
 	if sig.Results().Len() > 0 {
 		ret = "return "
@@ -714,6 +783,10 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 		pub = "pub "
 	}
 	t.helpers[key] = fmt.Sprintf("%sfn %s %s %s {\n%s}\n", pub, recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
+	if isStringMethod(m) {
+		// promoted String: mark like a declared one (see stringerOnly)
+		t.helpers[key] += "pub fn (_ " + t.vType(nt) + ") go2v_stringer() {}\n"
+	}
 }
 
 // forwardMut reports whether a forwarder for m needs a mut receiver: m has
@@ -725,6 +798,10 @@ func (t *pkgT) forwardMut(m *types.Func) bool {
 	sig := m.Type().(*types.Signature)
 	if sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
 		return t.stdMethodMut(m) || t.ifaceMethodMut(m)
+	}
+	if _, isPM := t.pmapMethodFunc(m); isPM {
+		_, isPtr := sig.Recv().Type().(*types.Pointer)
+		return isPtr // writes the embedded map field
 	}
 	return false
 }
@@ -763,4 +840,63 @@ func (t *pkgT) typeArgsFrom(nt *types.Named, opk *types.Package) bool {
 		walk(nt.TypeArgs().At(i), 0)
 	}
 	return found
+}
+
+// emitShimMarkerForwarders forwards the V-only marker methods (go2v_*) of
+// shim interfaces embedded directly in nt (reflect.Type's go2v_rtype), so
+// nt still implements the interface in V.
+func (t *pkgT) emitShimMarkerForwarders(nt *types.Named) {
+	st, ok := nt.Underlying().(*types.Struct)
+	if !ok {
+		return
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		in, ok := f.Type().(*types.Named)
+		if !f.Embedded() || !ok || !types.IsInterface(in) || in.Obj().Pkg() == nil {
+			continue
+		}
+		pk := t.prog.pkgOf(in.Obj().Pkg())
+		if pk == nil || pk.Mode != modeShim {
+			continue
+		}
+		key := pk.VMod + "." + in.Obj().Name()
+		shimIfaceMethodMut(pk.VMod, in.Obj().Name(), "")
+		for name, line := range shimIfaceLines[key] {
+			if !strings.HasPrefix(name, "go2v_") || !strings.HasPrefix(line, name+"() ") {
+				continue
+			}
+			res := strings.TrimSpace(strings.TrimPrefix(line, name+"()"))
+			base := strings.TrimLeft(res, "&")
+			if base != "" && base[0] >= 'A' && base[0] <= 'Z' && !strings.Contains(base, ".") {
+				res = res[:len(res)-len(base)] + pk.VMod + "." + base
+			}
+			hk := "fwd_" + t.vType(nt) + "_" + name
+			if _, done := t.helpers[hk]; done {
+				continue
+			}
+			t.imports[pk.VMod] = true
+			t.addHelper(hk, fmt.Sprintf("pub fn (%s %s) %s() %s {\n\treturn %s.%s.%s()\n}\n", fwdRecv, t.vType(nt), name, res, fwdRecv, t.objName(f), name))
+		}
+	}
+}
+
+// fwdCall renders the forwarded call of promoted method m through the
+// embedding path: methods of named PMap types are free functions.
+func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
+	fname, isPM := t.pmapMethodFunc(m)
+	if !isPM {
+		return strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
+	}
+	if m.Pkg() != t.pkg {
+		fname = t.modRef(m.Pkg()) + "." + fname
+	}
+	r := strings.Join(path, ".")
+	if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
+		r = "&" + r
+	}
+	if args != "" {
+		r += ", " + args
+	}
+	return fname + "(" + r + ")"
 }

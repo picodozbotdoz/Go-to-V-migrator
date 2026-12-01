@@ -23,8 +23,11 @@ var stdTypes = map[string]string{
 	"io/fs.FS":        "Go2vEmbedFS",
 	"io/fs.DirEntry":  "go2v.DirEntry",
 	"io/fs.FileInfo":  "go2v.FileInfo",
+	"io/fs.File":      "go2v.FsFile",
 	"io/fs.FileMode":  "u32",
 	"os.File":         "go2v.File",
+	"os.Root":         "go2v.Root",
+	"log.Logger":      "go_io.GoLogger",
 	"os.Process":      "go2v.OsProcess",
 	"os.Signal":       "go2v.OsSignal",
 	"fmt.Stringer":    "go2v.Stringer",
@@ -137,7 +140,14 @@ func (t *pkgT) elemType(tt types.Type) string {
 		t.addHelper("fnalias_"+name, "pub type "+name+" = "+s+"\n")
 		return name
 	}
-	return t.vType(tt)
+	v := t.vType(tt)
+	if strings.HasPrefix(v, "fn ") {
+		// a named fn type spelled inline: `[]fn () !T{}` misparses
+		name := "Go2vFn" + mangleUpper(v)
+		t.addHelper("fnalias_"+name, "pub type "+name+" = "+v+"\n")
+		return name
+	}
+	return v
 }
 
 func mangleUpper(s string) string {
@@ -171,7 +181,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.imports["go2v"] = true
 		return "go2v.Empty"
 	}
-	key := tt.String()
+	key := tt.String() + localTypesKey(tt)
 	if n, ok := t.anon[key]; ok {
 		return n
 	}
@@ -189,6 +199,9 @@ func (t *pkgT) anonType(tt types.Type) string {
 	}
 	t.anon[key] = name + tps
 	saved, savedInd := t.out, t.ind
+	savedPre := t.pre // pending statements belong to the enclosing body
+	t.pre = nil
+	defer func() { t.pre = savedPre }()
 	t.out = &bytes.Buffer{}
 	t.ind = 0
 	switch u := tt.(type) {
@@ -202,7 +215,9 @@ func (t *pkgT) anonType(tt types.Type) string {
 		for i := 0; i < u.NumMethods(); i++ {
 			m := u.Method(i)
 			t.sigMut0 = t.shimIfaceMutParam(m, 0)
+			t.ifaceSig = true
 			line := t.objName(m) + t.sigString(m.Type().(*types.Signature), false)
+			t.ifaceSig = false
 			t.sigMut0 = false
 			if t.ifaceMethodMut(m) {
 				mutMs = append(mutMs, line) // must match the Go2vNil sentinel
@@ -326,6 +341,9 @@ func basicV(b *types.Basic) string {
 		return "voidptr"
 	case types.UntypedNil:
 		return "voidptr"
+	case types.Complex64, types.Complex128, types.UntypedComplex:
+		// V has no complex numbers: the real part (see constLit, real())
+		return "f64"
 	}
 	return "UNSUPPORTED_" + b.Name()
 }
@@ -341,7 +359,8 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		// generic zero: V has no cast form for a type parameter; the
 		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
 		// type params). Covers map reads with comma-ok inside generics.
-		return t.vType(tp) + "{}"
+		t.imports["go2v"] = true
+		return "go2v.zero[" + t.vType(tp) + "]()"
 	}
 	if named, ok := types.Unalias(tt).(*types.Named); ok && named.Obj().Pkg() != nil {
 		if z, ok := stdZero[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; ok {
@@ -368,6 +387,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return vt + "(" + z + ")"
 	case *types.Pointer:
+		if _, tp := types.Unalias(tt.Underlying().(*types.Pointer).Elem()).(*types.TypeParam); tp {
+			return "go2v.zero[" + t.vType(tt) + "]()" // V refuses &T(nil) when T is a string alias
+		}
 		return t.vType(tt) + "(unsafe { nil })"
 	case *types.Slice, *types.Map:
 		if pm, ok := t.isPMap(tt); ok {
@@ -412,7 +434,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Signature:
 		return t.elemType(tt) + "(unsafe { nil })"
 	case *types.Chan:
-		return t.vType(tt) + "{}"
+		return "(" + t.vType(tt) + "{})" // `or { chan T{} }` does not parse
 	case *types.Interface:
 		if z := t.nilIfaceValue(tt); z != "" {
 			return z
@@ -439,6 +461,10 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 	vt := t.vType(tt)
 	switch v.Kind() {
+	case constant.Complex:
+		// V has no complex numbers; go2v models them by their real part
+		re, _ := constant.Float64Val(constant.Real(v))
+		return "f64(" + strconv.FormatFloat(re, 'g', -1, 64) + ")"
 	case constant.Bool:
 		return strconv.FormatBool(constant.BoolVal(v))
 	case constant.String:
@@ -584,4 +610,39 @@ func isNamedAny(tt types.Type) bool {
 func isIterSeq(tt types.Type) bool {
 	n, ok := types.Unalias(tt).(*types.Named)
 	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "iter" && n.Obj().Name() == "Seq"
+}
+
+// localTypesKey distinguishes anonymous types that mention same-named local
+// types of different functions (each func's `type msg struct`).
+func localTypesKey(tt types.Type) string {
+	var b strings.Builder
+	seen := map[types.Type]bool{}
+	var walk func(types.Type)
+	walk = func(x types.Type) {
+		if seen[x] {
+			return
+		}
+		seen[x] = true
+		switch y := x.(type) {
+		case *types.Named:
+			if o := y.Obj(); o.Pkg() != nil && o.Parent() != o.Pkg().Scope() {
+				fmt.Fprintf(&b, "@%d", o.Pos())
+			}
+		case *types.Pointer:
+			walk(y.Elem())
+		case *types.Slice:
+			walk(y.Elem())
+		case *types.Array:
+			walk(y.Elem())
+		case *types.Map:
+			walk(y.Key())
+			walk(y.Elem())
+		case *types.Struct:
+			for i := 0; i < y.NumFields(); i++ {
+				walk(y.Field(i).Type())
+			}
+		}
+	}
+	walk(tt)
+	return b.String()
 }

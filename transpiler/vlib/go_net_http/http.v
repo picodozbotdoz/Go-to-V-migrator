@@ -90,6 +90,12 @@ pub fn (h Header) values(key string) []string {
 }
 
 pub fn (h Header) clone() Header {
+	return header_clone(h)
+}
+
+// header_clone: V binds r.header.clone() through a pointer to the builtin
+// map clone (invalid C), so internal callers use this.
+pub fn header_clone(h Header) Header {
 	mut out := Header(map[string][]string{})
 	for k, v in h {
 		out[k] = v.clone()
@@ -180,6 +186,7 @@ pub mut:
 	ctx            go_context.Context = go_context.background()
 	path_values    map[string]string
 	pattern        string
+	get_body       fn () !go_io.ReadCloser = unsafe { nil }
 }
 
 pub fn no_body() go_io.ReadCloser {
@@ -226,7 +233,7 @@ pub fn (r &Request) with_context(ctx go_context.Context) &Request {
 
 pub fn (r &Request) clone(ctx go_context.Context) &Request {
 	mut r2 := r.with_context(ctx)
-	r2.header = r.header.clone()
+	r2.header = header_clone(r.header)
 	return r2
 }
 
@@ -878,18 +885,29 @@ pub mut:
 	disable_keep_alives     bool
 	disable_compression     bool
 	force_attempt_http2     bool
-	proxy                   ?fn (&Request) !&go_net_url.URL
+	proxy                   fn (&Request) !&go_net_url.URL = unsafe { nil }
+	dial_context            fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
 }
 
 pub fn (mut t Transport) round_trip(r &Request) !&Response {
-	if pf := t.proxy {
-		if u := pf(r) {
-			if !isnil(u) {
-				return do_fetch_proxy(r, 0, u.str())
-			}
+	mut proxy := ''
+	if !isnil(t.proxy) {
+		u := t.proxy(r)!
+		if !isnil(u) {
+			proxy = u.str()
 		}
 	}
-	return do_fetch(r, 0)
+	if proxy == '' && !isnil(t.dial_context) {
+		// V's client dials by itself: run the custom dialer first so its
+		// checks (address filtering) still apply, then drop the probe
+		mut host := r.url.host
+		if !host.contains(':') || host.ends_with(']') {
+			host += if r.url.scheme == 'https' { ':443' } else { ':80' }
+		}
+		mut c := t.dial_context(r.ctx, 'tcp', host)!
+		c.close() or {}
+	}
+	return do_fetch_opts(r, 0, proxy, false)
 }
 
 // proxy_url is http.ProxyURL: a Proxy func that always returns u.
@@ -935,8 +953,17 @@ pub fn go2v_g_default_transport() RoundTripper {
 @[heap]
 pub struct Client {
 pub mut:
-	transport ?RoundTripper
-	timeout   go_time.Duration_
+	transport      RoundTripper = RoundTripper(unsafe { nil })
+	timeout        go_time.Duration_
+	check_redirect fn (&Request, []&Request) ! = unsafe { nil }
+	jar            CookieJar   = CookieJar(unsafe { nil }) // carried, not consulted
+}
+
+// CookieJar is http.CookieJar (cookies are not managed by this shim). It
+// must not be empty: V gives every empty interface cast functions for all
+// struct types of the program.
+pub interface CookieJar {
+	go2v_cookie_jar()
 }
 
 __global default_client = &Client{}
@@ -953,14 +980,18 @@ fn method_title(m string) string {
 }
 
 fn do_fetch(r &Request, timeout go_time.Duration_) !&Response {
-	return do_fetch_proxy(r, timeout, '')
+	return do_fetch_opts(r, timeout, '', true)
 }
 
 fn do_fetch_proxy(r &Request, timeout go_time.Duration_, proxy string) !&Response {
+	return do_fetch_opts(r, timeout, proxy, true)
+}
+
+fn do_fetch_opts(r &Request, timeout go_time.Duration_, proxy string, follow bool) !&Response {
 	mut cfg := vhttp.FetchConfig{
 		url:            r.url.str()
 		method:         vhttp.method_from_str(r.method)
-		allow_redirect: true
+		allow_redirect: follow
 		user_agent:     'Go-http-client/1.1'
 	}
 	if proxy != '' {
@@ -1001,38 +1032,84 @@ fn do_fetch_proxy(r &Request, timeout go_time.Duration_, proxy string) !&Respons
 	}
 }
 
-pub fn (mut c Client) do(r &Request) !&Response {
-	if mut t := c.transport {
-		return t.round_trip(r) or {
-			return error('${method_title(r.method)} "${r.url.str()}": ${err.msg()}')
-		}
+fn (c &Client) send(r &Request) !&Response {
+	if go2v.ikey(c.transport) != unsafe { nil } {
+		mut t := c.transport
+		return t.round_trip(r)
 	}
-	return do_fetch(r, c.timeout) or {
-		return error('${method_title(r.method)} "${r.url.str()}": ${err.msg()}')
-	}
+	return do_fetch_opts(r, c.timeout, '', false)
 }
 
-pub fn (mut c Client) get(url string) !&Response {
+// do follows Go's redirect policy: the transport performs single
+// exchanges, check_redirect (or the 10-hop default) vets each hop.
+pub fn (c &Client) do(r &Request) !&Response {
+	mut req := unsafe { r }
+	mut via := []&Request{}
+	for {
+		resp := c.send(req) or {
+			return error('${method_title(req.method)} "${req.url.str()}": ${err.msg()}')
+		}
+		if resp.status_code !in [301, 302, 303, 307, 308] {
+			return resp
+		}
+		loc := resp.header.get('Location')
+		if loc == '' {
+			return resp
+		}
+		u := req.url.parse(loc) or { return resp }
+		mut method := req.method
+		mut body := go_io.Reader(go2v.new_str_reader(''))
+		if resp.status_code in [301, 302, 303] {
+			if method != 'GET' && method != 'HEAD' {
+				method = 'GET'
+			}
+		} else if !isnil(req.get_body) {
+			body = req.get_body()!
+		}
+		mut nreq := new_request_with_context(req.ctx, method, u.str(), body)!
+		for k, vs in req.header {
+			if k.to_lower() in ['authorization', 'cookie'] && u.host != req.url.host {
+				continue
+			}
+			nreq.header[k] = vs.clone()
+		}
+		via << req
+		if !isnil(c.check_redirect) {
+			c.check_redirect(nreq, via) or {
+				if err.msg() == err_use_last_response.msg() {
+					return resp
+				}
+				return error('${method_title(req.method)} "${u.str()}": ${err.msg()}')
+			}
+		} else if via.len >= 10 {
+			return error('${method_title(req.method)} "${u.str()}": stopped after 10 redirects')
+		}
+		req = nreq
+	}
+	return error('unreachable')
+}
+
+pub fn (c &Client) get(url string) !&Response {
 	req := new_request('GET', url, unsafe { nil })!
 	return c.do(req)
 }
 
-pub fn (mut c Client) head(url string) !&Response {
+pub fn (c &Client) head(url string) !&Response {
 	req := new_request('HEAD', url, unsafe { nil })!
 	return c.do(req)
 }
 
-pub fn (mut c Client) post(url string, content_type string, body go_io.Reader) !&Response {
+pub fn (c &Client) post(url string, content_type string, body go_io.Reader) !&Response {
 	req := new_request('POST', url, body)!
 	req.header.set('Content-Type', content_type)
 	return c.do(req)
 }
 
-pub fn (mut c Client) post_form(url string, data go_net_url.Values) !&Response {
+pub fn (c &Client) post_form(url string, data go_net_url.Values) !&Response {
 	return c.post(url, 'application/x-www-form-urlencoded', go_io.Reader(go2v.new_str_reader(data.encode())))
 }
 
-pub fn (mut c Client) close_idle_connections() {
+pub fn (c &Client) close_idle_connections() {
 }
 
 pub fn get(url string) !&Response {
@@ -1051,8 +1128,71 @@ pub fn post_form(url string, data go_net_url.Values) !&Response {
 	return default_client.post_form(url, data)
 }
 
+// MaxBytesError is returned by a MaxBytesReader past its limit.
+pub struct MaxBytesError {
+pub mut:
+	limit i64
+}
+
+pub fn (e &MaxBytesError) msg() string {
+	return 'http: request body too large'
+}
+
+pub fn (e &MaxBytesError) code() int {
+	return 0
+}
+
+struct MaxBytesReader {
+mut:
+	r   go_io.ReadCloser
+	i   i64 // bytes remaining
+	n   i64 // the limit
+	err IError = none
+}
+
+pub fn (mut l MaxBytesReader) read(mut p []u8) !int {
+	if l.err !is none {
+		return l.err
+	}
+	if p.len == 0 {
+		return 0
+	}
+	// read one extra byte to tell EOF at the limit from overflow
+	mut lim := i64(p.len)
+	if lim > l.i + 1 {
+		lim = l.i + 1
+	}
+	mut q := unsafe { p[..int(lim)] }
+	n := l.r.read(mut q) or {
+		l.err = err
+		return err
+	}
+	if i64(n) <= l.i {
+		l.i -= i64(n)
+		return n
+	}
+	got := int(l.i)
+	l.i = 0
+	l.err = &MaxBytesError{
+		limit: l.n
+	}
+	return go2v.partial([go2v.pany(got)], l.err)
+}
+
+pub fn (mut l MaxBytesReader) close() ! {
+	l.r.close()!
+}
+
 pub fn max_bytes_reader(w ResponseWriter, r go_io.ReadCloser, n i64) go_io.ReadCloser {
-	return r
+	mut nn := n
+	if nn < 0 {
+		nn = 0
+	}
+	return &MaxBytesReader{
+		r: r
+		i: nn
+		n: nn
+	}
 }
 
 // ---- small helpers ----
@@ -1111,4 +1251,14 @@ fn go2v_b64_decode(s string) !string {
 		}
 	}
 	return out.bytestr()
+}
+
+// parse_time is http.ParseTime: TimeFormat, RFC 850 or ANSI C dates.
+pub fn parse_time(text string) !go_time.Time_ {
+	for layout in [time_format, 'Monday, 02-Jan-06 15:04:05 MST', 'Mon Jan _2 15:04:05 2006'] {
+		if t := go_time.parse(layout, text) {
+			return t
+		}
+	}
+	return go_time.parse(time_format, text)
 }

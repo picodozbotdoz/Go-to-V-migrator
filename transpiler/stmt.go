@@ -280,7 +280,7 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		if zeros == "" {
 			t.p("%s or {}", t.rawExpr(e))
 		} else {
-			t.p("_ := %s or { %s }", t.rawExpr(e), zeros)
+			t.p("_ := %s or { %s }", t.stripTemplateOr(t.rawExpr(e)), zeros)
 		}
 		return
 	}
@@ -348,6 +348,19 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		return
 	}
 	define := s.Tok == token.DEFINE
+	if len(s.Rhs) == 1 && t.allBlankIdents(s.Lhs) {
+		if c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
+			if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
+				// _, _ = f(): a call statement (mapped methods such as
+				// strings.Builder.write_rune return nothing in V)
+				t.emitExprStmt(c)
+				return
+			}
+		}
+	}
+	if t.emitBufWriteAssign(s, define) {
+		return
+	}
 	// result call with error
 	if len(s.Rhs) == 1 && len(s.Lhs) >= 1 && t.isResultCall(s.Rhs[0]) {
 		t.emitResultAssign(s.Lhs, s.Rhs[0], define)
@@ -403,6 +416,18 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					return
 				}
 				val := t.castIfNeeded(t.valueExpr(s.Rhs[0], obj.Type(), t.mut[obj]), obj.Type())
+				if _, isSt := obj.Type().Underlying().(*types.Struct); isSt && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") {
+					if _, isID := ast.Unparen(s.Rhs[0]).(*ast.Ident); isID {
+						val = "unsafe { " + val + " }" // a mutable copy of a struct whose pointers alias (Go shallow copy)
+					}
+				}
+				if _, isMap := obj.Type().Underlying().(*types.Map); isMap && !strings.HasPrefix(val, "unsafe {") {
+					if _, isSel := ast.Unparen(s.Rhs[0]).(*ast.SelectorExpr); isSel {
+						if _, pm := t.isPMap(obj.Type()); !pm {
+							val = "unsafe { " + val + " }" // Go map values alias; V refuses to copy a mut field's map
+						}
+					}
+				}
 				_, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr)
 				_, ptrIdent := ast.Unparen(s.Rhs[0]).(*ast.Ident)
 				ptrIdent = ptrIdent && t.isPtrExpr(s.Rhs[0])
@@ -424,6 +449,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			if id, ok := s.Lhs[0].(*ast.Ident); ok && id.Name == "_" {
 				t.p("_ = %s", t.expr(s.Rhs[0]))
+				return
+			}
+			if _, isPtr := lt.Underlying().(*types.Pointer); isPtr && t.derefdIdent(s.Rhs[0]) && t.fn != nil && t.fn.sig != nil && sigGeneric(t.fn.sig) {
+				// a *T param rendered `mut e T`: V generics need the address
+				t.emitStore(s.Lhs[0], "&"+t.expr(s.Rhs[0]))
 				return
 			}
 			t.emitStore(s.Lhs[0], t.valueExpr(s.Rhs[0], lt, true))
@@ -520,6 +550,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 		t.p("%s %s %s", strings.Join(lhs, ", "), op, strings.Join(rhs, ", "))
 	case token.AND_NOT_ASSIGN:
+		if _, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
+			l := t.expr(s.Lhs[0])
+			t.p("unsafe { %s = %s & ~(%s) }", l, l, t.expr(s.Rhs[0]))
+			return
+		}
 		t.p("%s &= ~(%s)", t.expr(s.Lhs[0]), t.expr(s.Rhs[0]))
 	default:
 		if ix, ok := ast.Unparen(s.Lhs[0]).(*ast.IndexExpr); ok {
@@ -542,6 +577,10 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					op := strings.TrimSuffix(s.Tok.String(), "=")
 					l := t.expr(s.Lhs[0])
 					r := t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)
+					if _, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
+						t.p("unsafe { %s = %s %s %s }", l, l, op, r) // V writes through pointers only in unsafe
+						return
+					}
 					t.p("%s = %s %s %s", l, l, op, r)
 					return
 				}
@@ -714,12 +753,23 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 				t.p(format, target, t.expr(arg)+".bytes()")
 				return true
 			}
+			if tp, ok := tv.Type.(*types.TypeParam); ok && typeSetHasString(tp) {
+				t.imports["go2v"] = true
+				t.p(format, target, "go2v.str_bytes("+t.expr(arg)+")")
+				return true
+			}
 		}
 		t.p(format, target, t.expr(arg))
 		return true
 	}
 	for _, a := range c.Args[1:] {
 		v := t.valueExpr(a, st.Elem(), false)
+		if strings.HasPrefix(format, "unsafe") && strings.Contains(v, "unsafe {") {
+			// V rejects nested unsafe blocks
+			tmp := t.tmp("av")
+			t.p("%s := %s", tmp, v)
+			v = tmp
+		}
 		if _, isSlice := st.Elem().Underlying().(*types.Slice); isSlice {
 			v = "[" + v + "]"
 			t.p(format, target, v)
@@ -772,7 +822,11 @@ func (t *pkgT) emitCommaOkMap(s *ast.AssignStmt, r *ast.IndexExpr, define bool) 
 		if define && !t.isNewDef(vl) {
 			o = "="
 		}
-		t.p("%s %s %s[%s] or { %s }", vName, o, m, k, t.zeroValue(mt.Elem()))
+		z := t.zeroValue(mt.Elem())
+		if _, isPtr := mt.Elem().(*types.Pointer); isPtr && hasTypeParam(mt.Elem()) {
+			z = "unsafe { nil }" // V mis-instantiates &G[T](nil) in generic or-blocks
+		}
+		t.p("%s %s %s[%s] or { %s }", vName, o, m, k, z)
 	}
 }
 
@@ -888,6 +942,9 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		}
 	}
 	c := t.rawExpr(call)
+	if strings.HasSuffix(c, " or { 0 }") {
+		c = t.stripTemplateOr(c) // the template's own error swallowing
+	}
 	if len(vals) == 0 {
 		t.p("%s%s", c, orBlock)
 		return
@@ -937,7 +994,11 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 		define = false
 	}
 	if len(vals) == 1 {
-		if _, isStar := ast.Unparen(vals[0]).(*ast.StarExpr); isStar {
+		pmIdx := false
+		if ix, ok := ast.Unparen(vals[0]).(*ast.IndexExpr); ok {
+			_, pmIdx = t.isPMap(t.typeOf(ix.X))
+		}
+		if _, isStar := ast.Unparen(vals[0]).(*ast.StarExpr); isStar || pmIdx {
 			// *p = f() or {...}: V needs the deref store in unsafe
 			tmp := t.tmp("sv")
 			t.p("%s := %s", tmp, rhs)
@@ -1494,6 +1555,28 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	case *types.Chan:
 		t.p("%sfor {", lbl)
 		prologue = append([]string{k + " := <-" + x + " or { break }"}, prologue...)
+	case *types.Signature:
+		// range over a push iterator: collected eagerly (the yield body
+		// cannot carry break/continue/return out of a V closure)
+		t.imports["go2v"] = true
+		ys, _ := u.Params().At(0).Type().Underlying().(*types.Signature)
+		switch {
+		case ys == nil || ys.Params().Len() == 0:
+			t.p("%sfor _ in go2v.seq0_collect(%s) {", lbl, x)
+		case ys.Params().Len() == 1:
+			t.p("%sfor %s in go2v.seq_collect[%s](%s) {", lbl, k, t.vType(ys.Params().At(0).Type()), x)
+		default:
+			pr := t.tmp("kv")
+			t.p("%sfor %s in go2v.seq2_collect[%s, %s](%s) {", lbl, pr, t.vType(ys.Params().At(0).Type()), t.vType(ys.Params().At(1).Type()), x)
+			var bind []string
+			if k != "_" {
+				bind = append(bind, k+" := "+pr+".k")
+			}
+			if v != "_" {
+				bind = append(bind, v+" := "+pr+".v")
+			}
+			prologue = append(bind, prologue...)
+		}
 	default:
 		t.warn(s, "unsupported range over %s", xt)
 		t.p("%sfor %s, %s in %s {", lbl, k, v, x)
@@ -1735,6 +1818,26 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 		t.ind--
 		t.p("}")
 	}
+	// Go: a switch with a default whose clauses all terminate (or fall
+	// through) is a terminating statement; the if chain is not for V
+	hasDefault, allTerm := false, true
+	for _, c := range s.Body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			hasDefault = true
+		}
+		if n := len(cc.Body); n > 0 {
+			if b, ok := cc.Body[n-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+				continue
+			}
+		}
+		if !terminates(cc.Body) {
+			allTerm = false
+		}
+	}
+	if hasDefault && allTerm && !switchHasBreak(s.Body) {
+		t.p("panic('unreachable')")
+	}
 }
 
 func switchHasBreak(b *ast.BlockStmt) bool {
@@ -1766,7 +1869,41 @@ func (t *pkgT) emitTypeSwitch(s *ast.TypeSwitchStmt) {
 	case *ast.ExprStmt:
 		x = a.X.(*ast.TypeAssertExpr).X
 	}
+	t.dropComplexCases(s.Body)
 	t.emitIfaceSwitch(s, x, bind)
+}
+
+// dropComplexCases removes complex64/complex128 cases from a type switch:
+// V has no complex types, so no value can hold one.
+func (t *pkgT) dropComplexCases(body *ast.BlockStmt) {
+	isCx := func(e ast.Expr) bool {
+		tt := t.typeOf(e)
+		if tt == nil {
+			return false
+		}
+		b, ok := tt.Underlying().(*types.Basic)
+		return ok && b.Info()&types.IsComplex != 0
+	}
+	var keep []ast.Stmt
+	for _, c := range body.List {
+		cc := c.(*ast.CaseClause)
+		if cc.List == nil {
+			keep = append(keep, c)
+			continue
+		}
+		var l []ast.Expr
+		for _, e := range cc.List {
+			if !isCx(e) {
+				l = append(l, e)
+			}
+		}
+		if len(l) == 0 {
+			continue
+		}
+		cc.List = l
+		keep = append(keep, c)
+	}
+	body.List = keep
 }
 
 // emitMatchTypeSwitch is the former match-based translation, kept for
@@ -2114,7 +2251,8 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 			// immutable V parameter (e.g. *T written through unsafe deref)
 		} else if _, isSl := obj.Type().Underlying().(*types.Slice); isSl && isParam && t.copyParm[obj] && !t.writesIn(n, obj) {
 			// read-only capture (V mis-derefs mut slice captures in nested closures)
-		} else if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] {
+		} else if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] || (isParam && isDuckParam(v)) {
+			// (duck params are `mut` copies: their methods may need it)
 			name = "mut " + name
 		}
 		caps = append(caps, name)
@@ -2159,7 +2297,7 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 		case *ast.SendStmt:
 			// hoist non-identifier send values; Go evaluates every select
 			// operand up front, so doing it before the select matches Go
-			pre, val := t.selectSendValue(comm.Value)
+			pre, val := t.selectSendValue(comm.Value, comm.Chan)
 			if pre != "" {
 				prologue = append(prologue, pre)
 			}
@@ -2474,4 +2612,136 @@ func (t *pkgT) emitTupleAssignErrV(vals []ast.Expr, rhs string, define bool, pos
 		}
 		t.emitTupleAssign([]ast.Expr{v}, val, define && t.isNewDef(v))
 	}
+}
+
+func (t *pkgT) allBlankIdents(es []ast.Expr) bool {
+	for _, e := range es {
+		if id, ok := e.(*ast.Ident); !ok || id.Name != "_" {
+			return false
+		}
+	}
+	return true
+}
+
+// emitBufWriteAssign lowers `n, err = buf.WriteX(v)` on bytes.Buffer and
+// strings.Builder (V builders: no error, some return nothing): the call
+// becomes a statement, n the written length and err nil.
+func (t *pkgT) emitBufWriteAssign(s *ast.AssignStmt, define bool) bool {
+	if len(s.Lhs) != 2 || len(s.Rhs) != 1 {
+		return false
+	}
+	c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	if fn := t.calleeFunc(c); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "fmt" && strings.HasPrefix(fn.Name(), "Fprint") {
+		// n, err := fmt.Fprintf(w, ...): the generic-writer template
+		// swallows the error; keep it
+		call := t.expr(s.Rhs[0])
+		if !strings.HasSuffix(call, " or { 0 }") {
+			return false
+		}
+		ev, nv := t.tmp("we"), t.tmp("wn")
+		t.p("mut %s := IError(none)", ev)
+		t.p("%s := %s or { %s = err; 0 }", nv, strings.TrimSuffix(call, " or { 0 }"), ev)
+		if id, ok := s.Lhs[0].(*ast.Ident); !ok || id.Name != "_" {
+			t.assignOrDefine(s.Lhs[0], nv, define && t.isNewDef(s.Lhs[0]))
+		} else {
+			t.p("_ = %s", nv)
+		}
+		if id, ok := s.Lhs[1].(*ast.Ident); !ok || id.Name != "_" {
+			t.assignOrDefine(s.Lhs[1], ev, define && t.isNewDef(s.Lhs[1]))
+		}
+		return true
+	}
+	if len(c.Args) != 1 {
+		return false
+	}
+	sel, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	m, ok := t.info.Uses[sel.Sel].(*types.Func)
+	if !ok || m.Type().(*types.Signature).Recv() == nil {
+		return false
+	}
+	rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named)
+	if !ok || rn.Obj().Pkg() == nil {
+		return false
+	}
+	key := rn.Obj().Pkg().Path() + "." + rn.Obj().Name()
+	if key != "bytes.Buffer" && key != "strings.Builder" {
+		return false
+	}
+	var n string
+	switch m.Name() {
+	case "Write", "WriteString":
+		tmp := t.tmp("wv")
+		t.p("%s := %s", tmp, t.expr(c.Args[0]))
+		n = tmp + ".len"
+	case "WriteRune":
+		tmp := t.tmp("wr")
+		t.p("%s := %s", tmp, t.expr(c.Args[0]))
+		n = "rune(" + tmp + ").str().len"
+	default:
+		return false
+	}
+	if call := t.expr(s.Rhs[0]); strings.HasSuffix(call, " or { 0 }") {
+		t.p("_ := %s", call)
+	} else {
+		t.p("%s", call)
+	}
+	if id, ok := s.Lhs[0].(*ast.Ident); !ok || id.Name != "_" {
+		t.assignOrDefine(s.Lhs[0], n, define && t.isNewDef(s.Lhs[0]))
+	}
+	if id, ok := s.Lhs[1].(*ast.Ident); !ok || id.Name != "_" {
+		t.assignOrDefine(s.Lhs[1], "IError(none)", define && t.isNewDef(s.Lhs[1]))
+	}
+	return true
+}
+
+// typeSetHasString reports whether tp's constraint admits a string type
+// ([]byte | string): such values need a byte view to be appended.
+func typeSetHasString(tp *types.TypeParam) bool {
+	it, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return false
+	}
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		u, ok := it.EmbeddedType(i).(*types.Union)
+		if !ok {
+			if b, ok := it.EmbeddedType(i).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+				return true
+			}
+			continue
+		}
+		for j := 0; j < u.Len(); j++ {
+			if b, ok := u.Term(j).Type().Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sigGeneric reports whether sig belongs to a generic function or a method
+// of a generic type.
+func sigGeneric(sig *types.Signature) bool {
+	if sig.TypeParams().Len() > 0 || sig.RecvTypeParams().Len() > 0 {
+		return true
+	}
+	return false
+}
+
+// calleeFunc returns the function or method a call invokes statically.
+func (t *pkgT) calleeFunc(c *ast.CallExpr) *types.Func {
+	switch f := ast.Unparen(c.Fun).(type) {
+	case *ast.Ident:
+		fn, _ := t.info.Uses[f].(*types.Func)
+		return fn
+	case *ast.SelectorExpr:
+		fn, _ := t.info.Uses[f.Sel].(*types.Func)
+		return fn
+	}
+	return nil
 }

@@ -14,6 +14,8 @@
 // slice form.)
 module go_errors
 
+import go2v
+
 // Go2vUnwrapper matches go2v's translation of `Unwrap() []error`.
 pub interface Go2vUnwrapper {
 	unwrap() []IError
@@ -171,6 +173,25 @@ pub fn as_[T](e IError) ?T {
 	return none
 }
 
+// tree lists e's error tree in errors.As walk order (pre-order).
+pub fn tree(e IError) []IError {
+	mut out := []IError{}
+	if e is none {
+		return out
+	}
+	mut stack := [e]
+	for stack.len > 0 {
+		cur := stack[stack.len - 1]
+		stack.delete(stack.len - 1)
+		out << cur
+		kids := next_of(cur)
+		for i := kids.len - 1; i >= 0; i-- {
+			stack << kids[i]
+		}
+	}
+	return out
+}
+
 // unwrap mirrors errors.Unwrap: the single wrapped error of e, or nil.
 // Only single-unwrap nodes qualify (fmt.Errorf with exactly one %w);
 // slice-form wrappers and joined errors yield nil, matching Go (which
@@ -188,3 +209,7 @@ pub fn unwrap(e IError) IError {
 
 // err_unsupported is errors.ErrUnsupported.
 pub const err_unsupported = new('unsupported operation')
+// as_dyn stands in for errors.As with an interface-typed target.
+pub fn as_dyn(e IError, target go2v.Any) bool {
+	return false
+}

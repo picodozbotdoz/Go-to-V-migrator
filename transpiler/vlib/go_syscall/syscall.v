@@ -7,6 +7,7 @@ module go_syscall
 #include <string.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#include <sys/file.h>
 
 fn C.kill(pid int, sig int) int
 fn C.open(path &char, flags int, mode u32) int
@@ -14,6 +15,7 @@ fn C.close(fd int) int
 fn C.read(fd int, buf voidptr, n usize) isize
 fn C.write(fd int, buf voidptr, n usize) isize
 fn C.dup(fd int) int
+fn C.flock(fd int, how int) int
 fn C.strerror(e int) &char
 
 // Errno is syscall.Errno.
@@ -191,13 +193,23 @@ pub fn write(fd int, p []u8) !int {
 	return int(n)
 }
 
-// syscall_ is syscall.Syscall: (r1, r2, errno); errno is 0 on success.
-pub fn syscall_(trap u64, a1 u64, a2 u64, a3 u64) (u64, u64, Errno) {
+// syscall is syscall.Syscall: (r1, r2, errno); errno is 0 on success.
+pub fn syscall(trap usize, a1 usize, a2 usize, a3 usize) (usize, usize, Errno) {
 	r := i64(C.syscall(i32(trap), voidptr(a1), voidptr(a2), voidptr(a3)))
 	if r < 0 {
-		return u64(r), 0, errno()
+		return usize(r), 0, errno()
 	}
-	return u64(r), 0, Errno(0)
+	return usize(r), 0, Errno(0)
+}
+
+// syscall6 is syscall.Syscall6.
+pub fn syscall6(trap usize, a1 usize, a2 usize, a3 usize, a4 usize, a5 usize, a6 usize) (usize, usize, Errno) {
+	r := i64(C.syscall(i32(trap), voidptr(a1), voidptr(a2), voidptr(a3), voidptr(a4), voidptr(a5),
+		voidptr(a6)))
+	if r < 0 {
+		return usize(r), 0, errno()
+	}
+	return usize(r), 0, Errno(0)
 }
 
 pub fn getpid() int {
@@ -215,5 +227,12 @@ pub fn process_signal(pid int, sig_num int) ! {
 			return error('os: process already finished')
 		}
 		return ErrnoErrBox{e}
+	}
+}
+
+// flock mirrors syscall.Flock.
+pub fn flock(fd int, how int) ! {
+	if C.flock(fd, how) != 0 {
+		return ErrnoErrBox{errno()}
 	}
 }

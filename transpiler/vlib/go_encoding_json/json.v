@@ -10,6 +10,7 @@ import strings
 import encoding.base64
 import go2v
 import go_io
+import go_reflect
 
 // ---- values ----
 
@@ -37,6 +38,16 @@ pub:
 // values inside `any` encode through their static encoder.
 pub interface Go2vJson {
 	go2v_jenc(mut b strings.Builder, mut st EncState) !
+}
+
+// Marshaler and Unmarshaler mirror encoding/json's interfaces.
+pub interface Marshaler {
+	marshal_json() ![]u8
+}
+
+pub interface Unmarshaler {
+mut:
+	unmarshal_json(data []u8) !
 }
 
 pub struct EncState {
@@ -99,14 +110,20 @@ pub fn (e &UnsupportedTypeError) msg() string {
 pub struct MarshalerError {
 	Error
 pub:
-	type_  string
-	err    IError
-	source string
+	type_name string // set by go2v's generated encoders
+	type_     go_reflect.Type = go_reflect.Type(unsafe { nil }) // set by translated code
+	err_      IError
+	source    string
 }
 
 pub fn (e &MarshalerError) msg() string {
 	src := if e.source == '' { 'MarshalJSON' } else { e.source }
-	return 'json: error calling ' + src + ' for type ' + e.type_ + ': ' + e.err.msg()
+	tn := if e.type_name != '' || go2v.ikey(e.type_) == unsafe { nil } { e.type_name } else { e.type_.str() }
+	return 'json: error calling ' + src + ' for type ' + tn + ': ' + e.err_.msg()
+}
+
+pub fn (e &MarshalerError) unwrap1() IError {
+	return e.err_
 }
 
 pub struct InvalidUnmarshalError {
@@ -1297,4 +1314,38 @@ pub fn (_ Number) go2v_stringer() {}
 // types (needed when an interface holding them converts to go2v.Any).
 pub fn go2v_any_anchor() []go2v.Any {
 	return [go2v.Any(Number(''))]
+}
+
+// Delim is json.Delim: one of [ ] { }.
+pub type Delim = rune
+
+pub fn (d Delim) str() string {
+	return rune(d).str()
+}
+
+// token is Decoder.Token: delimiters come back as Delim, scalars as
+// their decoded value; commas and colons are skipped.
+pub fn (mut d Decoder) token() !go2v.Any {
+	for {
+		for d.pos < d.buf.len && (is_space(d.buf[d.pos]) || d.buf[d.pos] == `,`
+			|| d.buf[d.pos] == `:`) {
+			d.pos++
+		}
+		if d.pos < d.buf.len {
+			break
+		}
+		if !d.fill() {
+			return error('EOF')
+		}
+	}
+	c := d.buf[d.pos]
+	if c == `[` || c == `]` || c == `{` || c == `}` {
+		d.pos++
+		return go2v.Any(Delim(rune(c)))
+	}
+	v := d.next_value()!
+	if d.use_num && v.kind == .number {
+		return go2v.Any(Number(v.raw))
+	}
+	return to_any(v)
 }

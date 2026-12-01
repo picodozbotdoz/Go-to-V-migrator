@@ -54,10 +54,10 @@ func (w *jw) tmp(base string) string {
 func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
 	switch name {
 	case "Marshal":
-		at := t.typeOf(c.Args[0])
+		at := t.jsonArgType(c.Args[0])
 		return t.jsonMarshalHelper(at) + "(" + t.jsonArg(c.Args[0], at) + ", true)", true
 	case "MarshalIndent":
-		at := t.typeOf(c.Args[0])
+		at := t.jsonArgType(c.Args[0])
 		h := t.jsonMarshalHelper(at)
 		name := "go2v_jmi_" + strings.TrimPrefix(h, "go2v_jm_")
 		t.addHelper(name, fmt.Sprintf("fn %s(v %s, prefix string, indent string) ![]u8 {\n\treturn %s.indent_bytes(%s(v, true)!, prefix, indent)\n}\n", name, t.vType(at), jmod, h))
@@ -65,6 +65,11 @@ func (t *pkgT) jsonCall(name string, c *ast.CallExpr) (string, bool) {
 	case "Unmarshal":
 		if types.IsInterface(t.typeOf(c.Args[1])) {
 			return t.jsonDynCall(t.expr(c.Args[0]), c.Args[1], ""), true
+		}
+		if pt, ok := t.typeOf(c.Args[1]).Underlying().(*types.Pointer); ok && hasTypeParam(pt.Elem()) {
+			t.warn(c, "json: decoding into a type parameter is not supported")
+			t.imports["go2v"] = true
+			return "go2v.json_type_param_unsupported()", true
 		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[1])
 		if !ok {
@@ -96,6 +101,11 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 		if types.IsInterface(t.typeOf(c.Args[0])) {
 			return t.jsonDynCall("", c.Args[0], recv), true
 		}
+		if pt, ok := t.typeOf(c.Args[0]).Underlying().(*types.Pointer); ok && hasTypeParam(pt.Elem()) {
+			t.warn(c, "json: decoding into a type parameter is not supported")
+			t.imports["go2v"] = true
+			return "go2v.json_type_param_unsupported()", true
+		}
 		h, arg, ok := t.jsonDecodeTarget(c.Args[0])
 		if !ok {
 			return "", false
@@ -106,6 +116,16 @@ func (t *pkgT) jsonMethodCall(named *types.Named, m *types.Func, sel *ast.Select
 }
 
 // jsonArg renders a Marshal argument at its own static type.
+// jsonArgType is the static type a Marshal argument is encoded as: a
+// type-parameter value goes through any (dynamic encoding).
+func (t *pkgT) jsonArgType(e ast.Expr) types.Type {
+	at := t.typeOf(e)
+	if hasTypeParam(at) {
+		return types.NewInterfaceType(nil, nil)
+	}
+	return at
+}
+
 func (t *pkgT) jsonArg(e ast.Expr, at types.Type) string {
 	return t.valueExpr(e, at, false)
 }
@@ -132,7 +152,9 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 	} else {
 		// a pointer value: the helper takes the pointee by reference
 		if _, isNamed := elem.(*types.Named); !isNamed {
-			if _, isSt := elem.Underlying().(*types.Struct); !isSt {
+			_, isSt := elem.Underlying().(*types.Struct)
+			_, isPtr := elem.Underlying().(*types.Pointer)
+			if !isSt && !isPtr {
 				t.warn(e, "json: decoding through a pointer to a non-named type is not supported")
 				return "", "", false
 			}
@@ -155,7 +177,12 @@ func (t *pkgT) jsonMarshalHelper(tt types.Type) string {
 	t.addHelper(name, "")
 	w := &jw{t: t, ind: 1}
 	t.jEnc(w, "v", tt)
-	t.helpers[name] = fmt.Sprintf("fn %s(v %s, html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: html\n\t}\n%s\treturn b\n}\n", name, t.vType(tt), jmod, w.b.String())
+	body := w.b.String()
+	tail := "\treturn b\n"
+	if ls := strings.Split(strings.TrimRight(body, "\n"), "\n"); len(ls) > 0 && strings.HasPrefix(ls[len(ls)-1], "\treturn ") {
+		tail = "" // the encoding always fails (V rejects unreachable code)
+	}
+	t.helpers[name] = fmt.Sprintf("fn %s(v %s, esc_html bool) ![]u8 {\n\tmut b := strings.new_builder(64)\n\tmut st := %s.EncState{\n\t\thtml: esc_html\n\t}\n%s%s}\n", name, t.vType(tt), jmod, body, tail)
 	return name
 }
 
@@ -235,6 +262,9 @@ func (t *pkgT) jsonOwnMethods(tt types.Type) (*types.Named, bool) {
 	if _, isIface := n.Underlying().(*types.Interface); isIface {
 		return nil, false
 	}
+	if vt := owner.vType(n); strings.ContainsAny(vt, ".&[") {
+		return nil, false // rendered as an alias of a non-local type (PMap): no methods
+	}
 	return n, true
 }
 
@@ -242,6 +272,9 @@ func (t *pkgT) jsonOwnMethods(tt types.Type) (*types.Named, bool) {
 // package (once).
 func (t *pkgT) ensureJSONMethods(n *types.Named) {
 	owner := t.prog.pkgTOf(n.Obj().Pkg())
+	if t.prog.pruned[n.Origin().Obj()] {
+		return
+	}
 	key := "jsonm_" + n.Obj().Name()
 	if _, ok := owner.helpers[key]; ok {
 		return
@@ -561,11 +594,29 @@ func (t *pkgT) jEnc(w *jw, x string, tt types.Type) {
 		w.p("%s.go2v_jenc(mut b, mut st)!", x)
 		return
 	}
+	if t.jsonOpaque(tt) {
+		w.p("return error(%s)", vQuote("json: unsupported type: "+tt.String()))
+		return
+	}
 	if fn, ok := t.jsonHelper("jenc", tt); ok {
 		w.p("%s(%s, mut b, mut st)!", fn, x)
 		return
 	}
 	t.jEncUnder(w, x, tt)
+}
+
+// jsonOpaque reports a struct type of a hand-written (shim or mapped)
+// package whose Go fields go2v cannot see (http.Request): Go's encoder
+// rejects most of them anyway (func and chan fields).
+func (t *pkgT) jsonOpaque(tt types.Type) bool {
+	n, ok := tt.(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || t.isTranslated(n.Obj().Pkg().Path()) {
+		return false
+	}
+	if _, isSt := n.Underlying().(*types.Struct); !isSt {
+		return false
+	}
+	return !isNamedFrom(tt, "time", "Time") && n.Obj().Pkg().Path() != jsonPkg
 }
 
 // jsonHelper memoizes the encoder (kind "jenc") or decoder ("jdec") of a
@@ -628,13 +679,13 @@ func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
 		if m, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("raw")
-			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_: %s, err: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
-			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_: %s, err: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
 			return
 		}
 		if m, ok := jsonMethod(tt, "MarshalText", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("txt")
-			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_: %s, err: err, source: 'MarshalText' }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
+			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_name: %s, err_: err, source: 'MarshalText' }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
 			w.p("%s.write_str(mut b, %s.bytestr(), st.html)", jmod, tmp)
 			return
 		}
@@ -757,7 +808,19 @@ func (t *pkgT) jEncMap(w *jw, x string, m *types.Map) {
 	}
 	keys, k, i := w.tmp("keys"), w.tmp("k"), w.tmp("i")
 	w.p("b.write_u8(`{`)")
-	if kb.Info()&types.IsString != 0 {
+	if _, pm := t.isPMap(m); pm && kb.Info()&types.IsString != 0 {
+		// a map stored inside another map: synthesized PMap
+		w.p("mut %s := %s.key_list()", keys, x)
+		w.p("%s.sort(a < b)", keys)
+		w.p("for %s, %s in %s {", i, k, keys)
+		w.ind++
+		w.p("if %s > 0 { b.write_u8(`,`) }", i)
+		w.p("%s.write_str(mut b, string(%s), st.html)", jmod, k)
+		w.p("b.write_u8(`:`)")
+		ev := w.tmp("v")
+		w.p("%s := %s.get(%s, %s)", ev, x, k, t.zeroValue(m.Elem()))
+		t.jEnc(w, ev, m.Elem())
+	} else if kb.Info()&types.IsString != 0 {
 		w.p("mut %s := %s.keys()", keys, x)
 		w.p("%s.sort(a < b)", keys)
 		w.p("for %s, %s in %s {", i, k, keys)
@@ -804,6 +867,9 @@ func (t *pkgT) jEmptyCond(x string, tt types.Type) string {
 			return x + " == 0"
 		}
 	case *types.Slice, *types.Map:
+		if _, pm := t.isPMap(tt); pm {
+			return x + ".len() == 0"
+		}
 		return x + ".len == 0"
 	case *types.Array:
 		if u.Len() == 0 {
@@ -934,6 +1000,10 @@ func (t *pkgT) jDec(w *jw, lv string, tt types.Type, j string) {
 		w.p("%s.go2v_jdec(%s, mut st)", lv, j)
 		return
 	}
+	if t.jsonOpaque(tt) {
+		w.p("st.type_err(%s, %s)", j, vQuote(tt.String()))
+		return
+	}
 	if fn, ok := t.jsonHelper("jdec", tt); ok {
 		w.p("%s(mut %s, %s, mut st)", fn, lv, j)
 		return
@@ -1046,10 +1116,18 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 			w.p("st.type_err(%s, %s)", j, tn)
 			return
 		}
+		_, isPM := t.isPMap(u)
 		w.p("if %s.kind == .null {", j)
-		w.p("\t%s = %s{}", lv, vt)
+		if isPM {
+			w.p("\t%s = %s", lv, t.zeroValue(tt))
+		} else {
+			w.p("\t%s = %s{}", lv, vt)
+		}
 		w.p("} else if %s.kind == .object {", j)
 		w.ind++
+		if isPM {
+			w.p("if isnil(%s) { %s = go2v.new_pmap[%s, %s]() }", lv, lv, t.vType(u.Key()), t.elemType(u.Elem()))
+		}
 		ki, kk := w.tmp("i"), w.tmp("k")
 		w.p("for %s, %s in %s.keys {", ki, kk, j)
 		w.ind++
@@ -1057,7 +1135,13 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.p("mut %s := %s", e, t.zeroValue(u.Elem()))
 		t.jDec(w, e, u.Elem(), j+".vals["+ki+"]")
 		kv := t.vType(u.Key())
-		if kb.Info()&types.IsString != 0 {
+		if isPM {
+			if kb.Info()&types.IsString == 0 {
+				w.p("st.type_err(%s, %s)", j, tn)
+			} else {
+				w.p("%s.set(%s(%s), %s)", lv, kv, kk, e)
+			}
+		} else if kb.Info()&types.IsString != 0 {
 			w.p("%s[%s(%s)] = %s", lv, kv, kk, e)
 		} else {
 			n, okv := w.tmp("n"), w.tmp("ok")

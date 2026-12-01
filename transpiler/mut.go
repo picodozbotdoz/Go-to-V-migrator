@@ -10,6 +10,7 @@ import (
 
 // stdMutCalls lists stdlib functions that mutate their first argument.
 var stdMutCalls = map[string]bool{
+	"encoding/json.Indent": true, "encoding/json.Compact": true, "encoding/json.HTMLEscape": true,
 	"sort.Ints": true, "sort.Strings": true, "maps.Copy": true, "sort.Float64s": true, "sort.Slice": true,
 	"sort.SliceStable": true, "sort.Sort": true, "sort.Stable": true, "slices.Sort": true,
 	"slices.SortFunc": true, "slices.Reverse": true, "slices.SortStableFunc": true,
@@ -18,6 +19,7 @@ var stdMutCalls = map[string]bool{
 	"io.Reader.Read":             true, // shim interface: read(mut p []u8)
 	"io.ReaderAt.ReadAt":         true, // shim interface: read_at(mut p []u8, off i64)
 	"os.File.Read":               true,
+	"io/fs.File.Read":            true,
 	"net.Conn.Read":              true,
 	"net/http.Handler.ServeHTTP": true, // shim interface: serve_http(mut w ResponseWriter, r &Request)
 	"net.TCPConn.Read":           true,
@@ -41,6 +43,7 @@ var stdMutMethods = map[string]bool{
 	"bytes.Buffer.Write": true, "bytes.Buffer.Reset": true, "bytes.Buffer.String": true,
 	"os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true, "os.File.Write": true,
 	"os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
+	"io/fs.File.Read": true, "io/fs.File.Close": true, "os.Root.Close": true,
 }
 
 type paramInfo struct {
@@ -92,7 +95,7 @@ func (t *pkgT) analyzeMut() {
 							}
 						}
 					}
-					if t.callsFunc(v) || t.refsPkgVar(v) || arrOfSliced {
+					if t.callsFunc(v) || t.refsPkgVar(v) || arrOfSliced || t.nestedFixedArrLit(v) {
 						// V orders consts by direct references only; a
 						// function-call initializer may read other package
 						// vars (edwards25519's identity needs feOne), so it
@@ -275,6 +278,12 @@ func (t *pkgT) analyzeMut() {
 				return
 			}
 			if captured[obj] {
+				t.copyParm[obj] = true
+				return
+			}
+			if _, isTP := obj.Type().(*types.TypeParam); isTP && !pi.recv {
+				// `mut p T` with T = &X makes V expect &&X: copy instead
+				// (Go passes the value anyway)
 				t.copyParm[obj] = true
 				return
 			}
@@ -595,6 +604,12 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 		}
 		if t.mutParam[p] {
 			markContent(a)
+			if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if ix, ok := ast.Unparen(u.X).(*ast.IndexExpr); ok {
+					// f(&s[i]) with f's param mut: rendered `mut s[i]`
+					markContent(ix.X)
+				}
+			}
 		}
 	}
 }
@@ -613,7 +628,7 @@ func (t *pkgT) stdMethodMut(m *types.Func) bool {
 		// shim interfaces: as declared in the shim's V source
 		pk := t.prog.pkgOf(named.Obj().Pkg())
 		if pk == nil || pk.Mode != modeShim {
-			return false
+			return stdMutMethods[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()] // mapped (io/fs.File)
 		}
 		return shimIfaceMethodMut(pk.VMod, named.Obj().Name(), t.objName(m))
 	}
@@ -739,6 +754,9 @@ func (t *pkgT) isPkgQualified(sel *ast.SelectorExpr) bool {
 
 var shimIfaceMut = map[string]map[string]bool{}
 
+// shimIfaceLines: the declaration line of each shim interface method.
+var shimIfaceLines = map[string]map[string]string{}
+
 // shimIfaceMethodMut reports whether shim interface iface in module vmod
 // declares method under its `mut:` section. Unknown methods count as mut.
 func shimIfaceMethodMut(vmod, iface, method string) bool {
@@ -769,6 +787,10 @@ func shimIfaceMethodMut(vmod, iface, method string) bool {
 					}
 					if j := strings.Index(tl, "("); j > 0 {
 						ms[tl[:j]] = inMut
+						if shimIfaceLines[key] == nil {
+							shimIfaceLines[key] = map[string]string{}
+						}
+						shimIfaceLines[key][tl[:j]] = tl
 					}
 				}
 			}
@@ -777,6 +799,31 @@ func shimIfaceMethodMut(vmod, iface, method string) bool {
 	}
 	isMut, found := ms[method]
 	return isMut || !found
+}
+
+// shimIfaceLacks reports whether m is a method of a shim interface whose
+// hand-written V declaration omits it (reflect.Type.NumIn etc.), so a
+// forwarder to it cannot be emitted.
+func (t *pkgT) shimIfaceLacks(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig.Recv() == nil {
+		return false
+	}
+	named, ok := derefType(sig.Recv().Type()).(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || !types.IsInterface(named) {
+		return false
+	}
+	pk := t.prog.pkgOf(named.Obj().Pkg())
+	if pk == nil || pk.Mode != modeShim {
+		return false
+	}
+	shimIfaceMethodMut(pk.VMod, named.Obj().Name(), "")
+	ms := shimIfaceMut[pk.VMod+"."+named.Obj().Name()]
+	if len(ms) == 0 {
+		return false // interface not found in the shim: keep old behavior
+	}
+	_, found := ms[t.objName(m)]
+	return !found
 }
 
 // callsFunc reports whether e calls a declared function or method (not a
@@ -812,8 +859,8 @@ func (t *pkgT) callsFunc(e ast.Expr) bool {
 			if _, isB := t.info.Uses[id].(*types.Builtin); isB {
 				return true
 			}
-			if fn, isF := t.info.Uses[id].(*types.Func); isF && fn.Pkg() != nil && fn.Pkg() != t.pkg && !t.isTranslated(fn.Pkg().Path()) {
-				return true // mapped/shim std calls read no Go package vars
+			if fn, isF := t.info.Uses[id].(*types.Func); isF && fn.Pkg() != nil && fn.Pkg() != t.pkg && !t.isTranslated(fn.Pkg().Path()) && fn.Pkg().Path() != "reflect" {
+				return true // mapped/shim std calls read no Go package vars (reflect reads the registry filled by module inits)
 			}
 		}
 		found = true
