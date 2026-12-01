@@ -45,8 +45,8 @@ type pkgT struct {
 	imports      map[string]bool // V imports of the current file
 	helpers      map[string]string
 	helperNm     []string
-	hoisted      []string       // hoisted local type declarations
-	skippedSpans [][2]token.Pos // dropped top-level specs and funcs: their expressions need no helpers
+	hoisted      []string  // hoisted local type declarations
+	skippedSpans []posSpan // dropped top-level specs and funcs: their expressions need no helpers
 	spansSorted  bool
 	duckLetters  map[types.Object]string   // duck params -> their type parameter (isDuckParam)
 	genTypes     []string                  // generic type declarations (emitted in a file V parses first)
@@ -611,7 +611,7 @@ func (t *pkgT) emitFile(f *ast.File) {
 			t.emitGenDecl(d, true)
 		case *ast.FuncDecl:
 			if t.skippedFunc(d) || d.Name.Name == "_" {
-				t.skippedSpans = append(t.skippedSpans, [2]token.Pos{d.Pos(), d.End()})
+				t.skippedSpans = append(t.skippedSpans, posSpan{d.Pos(), d.End()})
 				t.spansSorted = false
 				continue
 			}
@@ -730,7 +730,7 @@ func (t *pkgT) emitGenDecl(d *ast.GenDecl, top bool) {
 		for _, s := range d.Specs {
 			vs := s.(*ast.ValueSpec)
 			if top && (t.prog.prunedSpecs[vs] || t.blankTypeCheck(vs)) {
-				t.skippedSpans = append(t.skippedSpans, [2]token.Pos{vs.Pos(), vs.End()})
+				t.skippedSpans = append(t.skippedSpans, posSpan{vs.Pos(), vs.End()})
 				t.spansSorted = false
 				continue
 			}
@@ -2468,16 +2468,16 @@ func (t *pkgT) blankTypeCheck(vs *ast.ValueSpec) bool {
 // inSkippedSpec reports whether e lies in a dropped top-level spec.
 func (t *pkgT) inSkippedSpec(e ast.Node) bool {
 	if !t.spansSorted {
-		sort.Slice(t.skippedSpans, func(i, j int) bool { return t.skippedSpans[i][0] < t.skippedSpans[j][0] })
+		sort.Slice(t.skippedSpans, func(i, j int) bool { return t.skippedSpans[i].lo < t.skippedSpans[j].lo })
 		t.spansSorted = true
 	}
 	// spans do not nest: the last one starting at or before e decides
-	i := sort.Search(len(t.skippedSpans), func(i int) bool { return t.skippedSpans[i][0] > e.Pos() })
+	i := sort.Search(len(t.skippedSpans), func(i int) bool { return t.skippedSpans[i].lo > e.Pos() })
 	if i == 0 {
 		return false
 	}
 	sp := t.skippedSpans[i-1]
-	return e.End() <= sp[1]
+	return e.End() <= sp.hi
 }
 
 // isDuckParam reports a parameter of a generic function typed by an
@@ -2508,3 +2508,7 @@ func duckTP(sig *types.Signature, i int) string {
 	}
 	return string(letters[k%len(letters)])
 }
+
+// posSpan is a source range (a struct, not [2]token.Pos: the self-hosted V
+// build mis-compiles swaps of fixed-array elements in sort helpers).
+type posSpan struct{ lo, hi token.Pos }

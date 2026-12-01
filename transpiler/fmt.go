@@ -414,7 +414,10 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		case u.Info()&types.IsInteger != 0:
 			if f.prec != "" && f.width == "" && verb != 'c' && verb != 'q' && verb != 'U' {
 				// %.Nd: at least N digits, which V spells as zero-padding
-				f.width, f.prec, f.zero = strings.TrimPrefix(f.prec, "."), "", true
+				// (separate statements: V mis-compiles a parallel assignment
+				// whose right side calls a method on an assigned field)
+				f.width = strings.TrimPrefix(f.prec, ".")
+				f.prec, f.zero = "", true
 				if f.width == "" || f.width == "0" {
 					f.width, f.zero = "", false
 				}

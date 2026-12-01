@@ -226,6 +226,31 @@ func bucketHot(src string) string {
 	var out strings.Builder
 	i := 0
 	for i < len(src) {
+		if strings.HasPrefix(src[i:], "//") {
+			j := strings.IndexByte(src[i:], '\n')
+			if j < 0 {
+				j = len(src) - i
+			}
+			out.WriteString(src[i : i+j])
+			i += j
+			continue
+		}
+		if ch := src[i]; ch == '\'' || ch == '"' || ch == '`' {
+			// string and rune literals stay as written (the self-hosted
+			// transpiler's own hotNames table lives in string literals)
+			j := i + 1
+			for ; j < len(src) && src[j] != ch; j++ {
+				if src[j] == '\\' {
+					j++
+				}
+			}
+			if j >= len(src) {
+				j = len(src) - 1
+			}
+			out.WriteString(src[i : j+1])
+			i = j + 1
+			continue
+		}
 		n := hotCallAt(src, i)
 		if n == "" {
 			out.WriteByte(src[i])
