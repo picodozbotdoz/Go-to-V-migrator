@@ -1407,6 +1407,13 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 		}
 		s := t.valueExpr(a, pt, false)
+		if id, ok := ast.Unparen(a).(*ast.Ident); ok && pt != nil && types.IsInterface(pt) && calleeFunc(t.info, c) == nil {
+			if o := t.info.Uses[id]; o != nil && t.mutParam[o] && s == t.objName(o) {
+				// V passes a mut interface param to a fn value by address
+				t.imports["go2v"] = true
+				s = "go2v.cp(" + s + ")"
+			}
+		}
 		if pv != nil && pt != nil && hasTypeParam(pv.Type()) {
 			if _, isMap := pv.Type().Underlying().(*types.Map); isMap {
 				if _, pm := t.isPMap(pt); pm {

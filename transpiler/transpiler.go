@@ -657,6 +657,12 @@ func (t *pkgT) packageInit() string {
 	for _, l := range t.ifaceHookInits() {
 		b.WriteString("\t" + l + "\n")
 	}
+	for _, l := range t.genericMethodKeepAlive() {
+		b.WriteString("\t" + l + "\n")
+	}
+	for _, l := range t.anyCastKeepAlive() {
+		b.WriteString("\t" + l + "\n")
+	}
 	done := map[types.Object]bool{}
 	emit := func(o types.Object) {
 		if lines, ok := t.globalInit[o]; ok && !done[o] {
@@ -2561,3 +2567,130 @@ func duckTP(sig *types.Signature, i int) string {
 // posSpan is a source range (a struct, not [2]token.Pos: the self-hosted V
 // build mis-compiles swaps of fixed-array elements in sort helpers).
 type posSpan struct{ lo, hi token.Pos }
+
+// anyCastKeepAlive boxes a zero value of each non-struct named type with
+// methods into go2v.Any: V's interface-to-Any cast (I_X_as_I_Any) calls
+// every implementer's Any cast, but only emits those some code uses
+// (missing for e.g. uuid.UUID as a driver.Valuer).
+func (t *pkgT) anyCastKeepAlive() []string {
+	var out []string
+	sc := t.pkg.Scope()
+	for _, n := range sc.Names() {
+		tn, ok := sc.Lookup(n).(*types.TypeName)
+		if !ok || tn.IsAlias() || skipFuncs[t.pkg.Path()+"."+n] {
+			continue
+		}
+		nt, ok := tn.Type().(*types.Named)
+		if !ok || nt.TypeParams().Len() > 0 || nt.NumMethods() == 0 {
+			continue
+		}
+		switch u := nt.Underlying().(type) {
+		case *types.Basic:
+		case *types.Slice:
+		case *types.Array:
+			if !t.loweredArray(u) {
+				continue
+			}
+		default:
+			continue
+		}
+		if _, pm := t.isPMap(nt); pm {
+			continue
+		}
+		t.imports["go2v"] = true
+		z := t.zeroValue(nt)
+		if vt := t.vType(nt); !strings.HasPrefix(z, vt+"(") {
+			z = vt + "(" + z + ")"
+		}
+		out = append(out, "{", "\tka := "+z, "\t_ = go2v.Any(ka)", "}")
+	}
+	return out
+}
+
+// genericMethodKeepAlive takes a method value of every method of each
+// concrete instance of this package's generic structs: V emits interface
+// adapters for every instance that implements an interface but
+// instantiates only the methods some code calls on that instance
+// (mcp.ClientRequest[*CreateMessageParams].GetSession was missing).
+func (t *pkgT) genericMethodKeepAlive() []string {
+	vis := t.visiblePkgs()
+	nameable := func(tt types.Type) bool {
+		ok := true
+		var walk func(tt types.Type, d int)
+		walk = func(tt types.Type, d int) {
+			if !ok || d > 6 {
+				ok = false
+				return
+			}
+			switch x := tt.(type) {
+			case *types.Basic:
+			case *types.Pointer:
+				walk(x.Elem(), d+1)
+			case *types.Slice:
+				walk(x.Elem(), d+1)
+			case *types.Map:
+				walk(x.Key(), d+1)
+				walk(x.Elem(), d+1)
+			case *types.Named:
+				o := x.Obj()
+				if o.Pkg() == nil || hasTypeParam(x) || o.Parent() != o.Pkg().Scope() {
+					ok = false
+					return
+				}
+				if o.Pkg() != t.pkg && (!vis[o.Pkg()] || !o.Exported()) {
+					ok = false
+					return
+				}
+				for i := 0; i < x.TypeArgs().Len(); i++ {
+					walk(x.TypeArgs().At(i), d+1)
+				}
+			default:
+				ok = false
+			}
+		}
+		walk(tt, 0)
+		return ok
+	}
+	seen := map[string]bool{}
+	var keys []string
+	lines := map[string][]string{}
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeTranslate || pk.Info == nil {
+			continue
+		}
+		for _, in := range pk.Info.Instances {
+			nt, ok := in.Type.(*types.Named)
+			if !ok || nt.Obj().Pkg() != t.pkg || nt.Obj().Parent() != t.pkg.Scope() || nt.Origin().NumMethods() == 0 {
+				continue
+			}
+			if _, st := nt.Underlying().(*types.Struct); !st || !nameable(nt) {
+				continue
+			}
+			if _, pm := t.isPMap(nt); pm {
+				continue
+			}
+			vt := t.vType(nt)
+			if seen[vt] {
+				continue
+			}
+			seen[vt] = true
+			keys = append(keys, vt)
+			ls := []string{"{", "\tmut ka := &" + vt + "{}"}
+			for i := 0; i < nt.Origin().NumMethods(); i++ {
+				m := nt.Origin().Method(i)
+				if skipFuncs[t.pkg.Path()+"."+nt.Obj().Name()+"."+m.Name()] {
+					continue
+				}
+				ls = append(ls, "\t_ = unsafe { ka."+t.objName(m)+" }")
+			}
+			ls = append(ls, "}")
+			lines[vt] = ls
+		}
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, k := range keys {
+		out = append(out, lines[k]...)
+	}
+	return out
+}
