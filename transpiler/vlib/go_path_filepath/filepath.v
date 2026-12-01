@@ -2,6 +2,7 @@
 module go_path_filepath
 
 import os
+import go2v
 
 
 pub fn is_abs(path string) bool {
@@ -404,4 +405,63 @@ pub fn is_local(path string) bool {
 		}
 	}
 	return true
+}
+
+fn is_skip(e IError, which IError) bool {
+	return e !is none && e.msg() == which.msg()
+}
+
+// walk_dir is filepath.WalkDir: lexical order, fn called on the root
+// first, SkipDir/SkipAll honored, symlinks not followed.
+pub fn walk_dir(root string, f fn (string, go2v.DirEntry, IError) !) ! {
+	info := go2v.os_lstat(root) or {
+		f(root, go2v.DirEntry{}, err) or {
+			if is_skip(err, go2v.err_skip_dir) || is_skip(err, go2v.err_skip_all) {
+				return
+			}
+			return err
+		}
+		return
+	}
+	d := go2v.DirEntry{
+		name: base(root)
+		mode: info.mode & go2v.mode_type
+		path: root
+	}
+	walk_dir_rec(root, d, f) or {
+		if is_skip(err, go2v.err_skip_dir) || is_skip(err, go2v.err_skip_all) {
+			return
+		}
+		return err
+	}
+}
+
+fn walk_dir_rec(path string, d go2v.DirEntry, f fn (string, go2v.DirEntry, IError) !) ! {
+	f(path, d, IError(none)) or {
+		if is_skip(err, go2v.err_skip_dir) && d.is_dir() {
+			return
+		}
+		return err
+	}
+	if !d.is_dir() {
+		return
+	}
+	ents := go2v.os_read_dir(path) or {
+		// second call reports the ReadDir error
+		f(path, d, err) or {
+			if is_skip(err, go2v.err_skip_dir) && d.is_dir() {
+				return
+			}
+			return err
+		}
+		return
+	}
+	for e in ents {
+		walk_dir_rec(join(path, e.name), e, f) or {
+			if is_skip(err, go2v.err_skip_dir) {
+				break
+			}
+			return err
+		}
+	}
 }

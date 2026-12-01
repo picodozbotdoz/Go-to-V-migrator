@@ -281,6 +281,11 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
+		if selectTerminates(s) {
+			// Go: a select whose every arm terminates ends the block; V
+			// would report a missing return
+			t.p("panic('unreachable')")
+		}
 	default:
 		t.warn(s, "unsupported statement %T", s)
 		t.p("// UNSUPPORTED %T", s)
@@ -2760,4 +2765,16 @@ func (t *pkgT) calleeFunc(c *ast.CallExpr) *types.Func {
 		return fn
 	}
 	return nil
+}
+
+func selectTerminates(s *ast.SelectStmt) bool {
+	if len(s.Body.List) == 0 || hasBreak(s.Body) {
+		return false
+	}
+	for _, c := range s.Body.List {
+		if !terminates(c.(*ast.CommClause).Body) {
+			return false
+		}
+	}
+	return true
 }

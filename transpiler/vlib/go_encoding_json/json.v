@@ -1349,3 +1349,25 @@ pub fn (mut d Decoder) token() !go2v.Any {
 	}
 	return to_any(v)
 }
+
+// BufferedReader serves Decoder.Buffered: the bytes read ahead.
+pub struct BufferedReader {
+mut:
+	b   []u8
+	pos int
+}
+
+pub fn (mut r BufferedReader) read(mut p []u8) !int {
+	if r.pos >= r.b.len {
+		return go_io.eof
+	}
+	n := copy(mut p, r.b[r.pos..])
+	r.pos += n
+	return n
+}
+
+pub fn (d &Decoder) buffered() go_io.Reader {
+	return &BufferedReader{
+		b: d.buf[d.pos..].clone()
+	}
+}

@@ -12,21 +12,25 @@ import (
 
 // stdValues maps stdlib package-level variables.
 var stdValues = map[string]string{
-	"os.Args":             "os.args",
-	"strconv.IntSize":     "32", // V int is 32-bit
-	"os.Stdin":            "go2v.stdin_file()",
-	"os.Stdout":           "go2v.stdout_file()",
-	"os.Stderr":           "go2v.stderr_file()",
-	"os.ErrNotExist":      "go2v.err_not_exist",
-	"io/fs.ErrNotExist":   "go2v.err_not_exist",
-	"os.ErrClosed":        "go2v.err_closed",
-	"io/fs.ErrClosed":     "go2v.err_closed",
-	"os.ErrExist":         "go2v.err_exist",
-	"io/fs.ErrExist":      "go2v.err_exist",
-	"os.ErrInvalid":       "go2v.err_invalid",
-	"io/fs.ErrInvalid":    "go2v.err_invalid",
-	"os.ErrPermission":    "go2v.err_permission",
-	"io/fs.ErrPermission": "go2v.err_permission",
+	"os.Args":               "os.args",
+	"strconv.IntSize":       "32", // V int is 32-bit
+	"os.Stdin":              "go2v.stdin_file()",
+	"os.Stdout":             "go2v.stdout_file()",
+	"os.Stderr":             "go2v.stderr_file()",
+	"os.ErrNotExist":        "go2v.err_not_exist",
+	"io/fs.ErrNotExist":     "go2v.err_not_exist",
+	"os.ErrClosed":          "go2v.err_closed",
+	"io/fs.ErrClosed":       "go2v.err_closed",
+	"os.ErrExist":           "go2v.err_exist",
+	"io/fs.ErrExist":        "go2v.err_exist",
+	"os.ErrInvalid":         "go2v.err_invalid",
+	"io/fs.ErrInvalid":      "go2v.err_invalid",
+	"os.ErrPermission":      "go2v.err_permission",
+	"io/fs.ErrPermission":   "go2v.err_permission",
+	"io/fs.SkipDir":         "go2v.err_skip_dir",
+	"io/fs.SkipAll":         "go2v.err_skip_all",
+	"path/filepath.SkipDir": "go2v.err_skip_dir",
+	"path/filepath.SkipAll": "go2v.err_skip_all",
 	// "crypto/rand.Reader": "go2v.crypto_rand_reader()",
 }
 

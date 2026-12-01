@@ -3204,6 +3204,10 @@ fn os_expand_shell_name(s string) (string, int) {
 // err_not_exist is os.ErrNotExist / fs.ErrNotExist.
 pub const err_not_exist = error('file does not exist')
 
+pub const err_skip_dir = error('skip this directory')
+
+pub const err_skip_all = error('skip everything and stop the walk')
+
 pub const err_closed = error('file already closed')
 
 pub const err_exist = error('file already exists')

@@ -643,6 +643,9 @@ func (t *pkgT) reflectCall0(tt types.Type, vt string, f func(string, ...any)) {
 		if !t.translatedPkg(m.Pkg()) {
 			continue
 		}
+		if len(mset.At(i).Index()) > 1 && !t.promotedViaStructs(base, mset.At(i).Index()) {
+			continue // promoted through a non-struct embed (no V forwarder)
+		}
 		call := "r." + t.objName(m) + "()"
 		var names, outs []string
 		for j := 0; j < sig.Results().Len(); j++ {
@@ -712,4 +715,23 @@ func (t *pkgT) shimLacks(tt types.Type) bool {
 		vt = vt[i+1:]
 	}
 	return !shimHasType(pk.VMod, vt)
+}
+
+// promotedViaStructs reports whether every embedded hop of a promoted
+// method's index path is a struct (or pointer to struct) field, which V
+// embeds natively.
+func (t *pkgT) promotedViaStructs(base types.Type, idx []int) bool {
+	cur := base
+	for _, d := range idx[:len(idx)-1] {
+		st, ok := derefType(cur).Underlying().(*types.Struct)
+		if !ok || d >= st.NumFields() {
+			return false
+		}
+		ft := st.Field(d).Type()
+		if _, ok := derefType(ft).Underlying().(*types.Struct); !ok {
+			return false
+		}
+		cur = ft
+	}
+	return true
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/constant"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -81,6 +82,15 @@ func (t *pkgT) vType(tt types.Type) string {
 			}
 			mod := t.modRef(obj.Pkg())
 			return mod + "." + t.objName(obj) + t.typeArgs(x)
+		}
+		if x.TypeArgs().Len() == 0 {
+			if tps := localTParams(obj); len(tps) > 0 {
+				var ns []string
+				for _, tp := range tps {
+					ns = append(ns, t.vType(tp))
+				}
+				return t.objName(obj) + "[" + strings.Join(ns, ", ") + "]"
+			}
 		}
 		return t.objName(obj) + t.typeArgs(x)
 	case *types.Pointer:
@@ -481,7 +491,7 @@ func (t *pkgT) constLit(v constant.Value, tt types.Type) string {
 		return strconv.FormatBool(constant.BoolVal(v))
 	case constant.String:
 		s := vQuote(constant.StringVal(v))
-		if _, named := tt.(*types.Named); named {
+		if _, named := types.Unalias(tt).(*types.Named); named {
 			return vt + "(" + s + ")"
 		}
 		return s
@@ -657,4 +667,69 @@ func localTypesKey(tt types.Type) string {
 	}
 	walk(tt)
 	return b.String()
+}
+
+// localTParams lists the enclosing generic function's type parameters that
+// a function-local type mentions (Go forbids generic local types, so they
+// can only come from the enclosing function); such types are hoisted as
+// generic V structs.
+func localTParams(obj *types.TypeName) []*types.TypeParam {
+	if obj.Pkg() == nil || obj.Parent() == nil || obj.Parent() == obj.Pkg().Scope() {
+		return nil
+	}
+	seen := map[*types.TypeParam]bool{}
+	visited := map[types.Type]bool{}
+	var out []*types.TypeParam
+	var walk func(tt types.Type)
+	walk = func(tt types.Type) {
+		if tt == nil || visited[tt] {
+			return
+		}
+		visited[tt] = true
+		switch x := tt.(type) {
+		case *types.TypeParam:
+			if !seen[x] {
+				seen[x] = true
+				out = append(out, x)
+			}
+		case *types.Named:
+			for i := 0; i < x.TypeArgs().Len(); i++ {
+				walk(x.TypeArgs().At(i))
+			}
+			if o := x.Obj(); o.Pkg() != nil && o.Parent() != nil && o.Parent() != o.Pkg().Scope() {
+				walk(x.Underlying())
+			}
+		case *types.Alias:
+			walk(types.Unalias(x))
+		case *types.Pointer:
+			walk(x.Elem())
+		case *types.Slice:
+			walk(x.Elem())
+		case *types.Array:
+			walk(x.Elem())
+		case *types.Chan:
+			walk(x.Elem())
+		case *types.Map:
+			walk(x.Key())
+			walk(x.Elem())
+		case *types.Struct:
+			for i := 0; i < x.NumFields(); i++ {
+				walk(x.Field(i).Type())
+			}
+		case *types.Tuple:
+			for i := 0; i < x.Len(); i++ {
+				walk(x.At(i).Type())
+			}
+		case *types.Signature:
+			walk(x.Params())
+			walk(x.Results())
+		case *types.Interface:
+			for i := 0; i < x.NumMethods(); i++ {
+				walk(x.Method(i).Type())
+			}
+		}
+	}
+	walk(obj.Type().Underlying())
+	sort.Slice(out, func(i, j int) bool { return out[i].Index() < out[j].Index() })
+	return out
 }

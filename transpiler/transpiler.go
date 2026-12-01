@@ -785,6 +785,12 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			}
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
+	} else if tps := localTParams(obj); len(tps) > 0 {
+		var ps []string
+		for _, tp := range tps {
+			ps = append(ps, tpName(tp))
+		}
+		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
 	if ts.Assign != 0 {
 		at := types.Unalias(obj.Type())
@@ -1924,8 +1930,12 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 			// &[]u8 in V, breaking by-value uses
 			cp := t.copyName(name)
 			parts = append(parts, "mut "+cp+" "+typ)
-			copies = append(copies, fmt.Sprintf("mut %s := %s{}", name, typ))
-			copies = append(copies, fmt.Sprintf("%s = unsafe { %s }", name, cp))
+			if types.IsInterface(ty) {
+				copies = append(copies, fmt.Sprintf("mut %s := %s", name, cp)) // interfaces cannot be instantiated empty
+			} else {
+				copies = append(copies, fmt.Sprintf("mut %s := %s{}", name, typ))
+				copies = append(copies, fmt.Sprintf("%s = unsafe { %s }", name, cp))
+			}
 		case forced:
 			parts = append(parts, "mut "+name+" "+typ)
 		case t.copyParm[v]:

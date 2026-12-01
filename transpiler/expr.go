@@ -333,6 +333,11 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if tv := t.info.Types[x.X]; tv.Type != nil {
 			if _, isSig := tv.Type.(*types.Signature); isSig {
 				// generic instantiation f[T]
+				if t.callFun != x {
+					if sig, ok := t.typeOf(x).(*types.Signature); ok {
+						return t.fnValueClosure(t.explicitInst(x.X), sig, "")
+					}
+				}
 				return t.explicitInst(x.X)
 			}
 		}
@@ -386,6 +391,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return base + "[" + idx + "]"
 	case *ast.IndexListExpr:
+		if t.callFun != x {
+			if sig, ok := t.typeOf(x).(*types.Signature); ok {
+				// V cannot use an explicitly instantiated generic fn as a value
+				return t.fnValueClosure(t.explicitInst(x.X), sig, "")
+			}
+		}
 		return t.explicitInst(x.X)
 	case *ast.SliceExpr:
 		if se, ok := ast.Unparen(x.X).(*ast.StarExpr); ok && isArrayPtr(t.typeOf(se.X)) {
@@ -715,6 +726,32 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		}
 		if strings.HasPrefix(recv, "&") {
 			recv = "(" + recv + ")" // &T{}.m() would take the address of the call
+		}
+		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal && !isCallee && !types.IsInterface(sel.Recv()) {
+			if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode != modeTranslate {
+				if sig, ok := t.typeOf(x).(*types.Signature); ok {
+					// shim method value: V rejects `x.m` when the receiver
+					// might live on the stack; bind it in a closure
+					tmp := t.tmp("mrecv")
+					t.pre = append(t.pre, "mut "+tmp+" := "+recv)
+					var ps, as []string
+					for i := 0; i < sig.Params().Len(); i++ {
+						ps = append(ps, fmt.Sprintf("a%d_ %s", i, t.paramVType(sig.Params().At(i).Type())))
+						as = append(as, fmt.Sprintf("a%d_", i))
+					}
+					call := tmp + "." + t.objName(sel.Obj()) + "(" + strings.Join(as, ", ") + ")"
+					res := t.resultString(sig)
+					body := "return " + call
+					if res == "" {
+						body = call
+					} else if strings.TrimSpace(res) == "!" {
+						body = call + "!"
+					} else if strings.HasPrefix(strings.TrimSpace(res), "!") {
+						body = "return " + call + "!"
+					}
+					return "fn [mut " + tmp + "] (" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+				}
+			}
 		}
 		return recv + "." + t.objName(sel.Obj())
 	}
@@ -2855,4 +2892,35 @@ func (t *pkgT) errBoxWrap(f *types.Var, v string) string {
 func isUnsafePtr(tt types.Type) bool {
 	b, ok := tt.Underlying().(*types.Basic)
 	return ok && b.Kind() == types.UnsafePointer
+}
+
+// fnValueClosure wraps callee (a V expression naming a function) in a
+// closure of signature sig, capturing caps (V capture list, may be empty).
+func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) string {
+	var ps, as []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		pt := sig.Params().At(i).Type()
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			ps = append(ps, fmt.Sprintf("a%d_ ...%s", i, t.vType(pt.(*types.Slice).Elem())))
+			as = append(as, fmt.Sprintf("...a%d_", i))
+			continue
+		}
+		ps = append(ps, fmt.Sprintf("a%d_ %s", i, t.paramVType(pt)))
+		as = append(as, fmt.Sprintf("a%d_", i))
+	}
+	call := callee + "(" + strings.Join(as, ", ") + ")"
+	res := t.resultString(sig)
+	body := "return " + call
+	switch r := strings.TrimSpace(res); {
+	case r == "":
+		body = call
+	case r == "!":
+		body = call + "!"
+	case strings.HasPrefix(r, "!"):
+		body = "return " + call + "!"
+	}
+	if caps != "" {
+		caps += " "
+	}
+	return "fn " + caps + "(" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
 }

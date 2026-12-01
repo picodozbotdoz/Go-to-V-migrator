@@ -105,6 +105,11 @@ func tparamsIn(tt types.Type, out map[*types.TypeParam]bool) {
 		for i := 0; i < x.TypeArgs().Len(); i++ {
 			tparamsIn(x.TypeArgs().At(i), out)
 		}
+		if x.TypeArgs().Len() == 0 {
+			for _, tp := range localTParams(x.Obj()) {
+				out[tp] = true
+			}
+		}
 	case *types.Signature:
 		for i := 0; i < x.Params().Len(); i++ {
 			tparamsIn(x.Params().At(i).Type(), out)
