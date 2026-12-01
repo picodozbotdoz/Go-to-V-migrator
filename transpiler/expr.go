@@ -216,7 +216,7 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 				if strings.HasPrefix(s, "unsafe {") && strings.HasSuffix(s, "}") {
 					return s
 				}
-				return "unsafe { " + s + " }"
+				return "unsafe { " + stripUnsafe(s) + " }"
 			}
 		}
 	}
@@ -260,6 +260,9 @@ func (t *pkgT) nilFor(target types.Type) string {
 			if vt := t.vType(target); !strings.HasPrefix(vt, "fn ") {
 				return vt + "(unsafe { nil })"
 			}
+		} else {
+			// typed, so it also fits multi-returns and fn-typed results
+			return t.elemType(target) + "(unsafe { nil })"
 		}
 	}
 	return "unsafe { nil }"
@@ -1018,6 +1021,9 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	}
 	if _, ok := tt.Underlying().(*types.Chan); ok {
 		// V channels are always allocated (no nil state)
+		if _, call := ast.Unparen(e).(*ast.CallExpr); call {
+			s = "voidptr(" + s + ")" // isnil needs an lvalue otherwise
+		}
 		if eq {
 			return "isnil(" + s + ")"
 		}

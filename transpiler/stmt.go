@@ -192,7 +192,13 @@ func (t *pkgT) stmt(s ast.Stmt) {
 			t.globalStore(s.X, t.expr(s.X)+" "+op+" 1")
 			return
 		}
-		t.p("%s%s", t.expr(s.X), s.Tok.String())
+		x := t.expr(s.X)
+		if strings.HasPrefix(x, "&") {
+			// `&T(p).f--` parses as an expression statement in V
+			t.p("%s %s= 1", x, s.Tok.String()[:1])
+			return
+		}
+		t.p("%s%s", x, s.Tok.String())
 	case *ast.DeclStmt:
 		t.emitGenDecl(s.Decl.(*ast.GenDecl), false)
 	case *ast.ReturnStmt:
@@ -418,13 +424,13 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				val := t.castIfNeeded(t.valueExpr(s.Rhs[0], obj.Type(), t.mut[obj]), obj.Type())
 				if _, isSt := obj.Type().Underlying().(*types.Struct); isSt && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") {
 					if _, isID := ast.Unparen(s.Rhs[0]).(*ast.Ident); isID {
-						val = "unsafe { " + val + " }" // a mutable copy of a struct whose pointers alias (Go shallow copy)
+						val = "unsafe { " + stripUnsafe(val) + " }" // a mutable copy of a struct whose pointers alias (Go shallow copy)
 					}
 				}
 				if _, isMap := obj.Type().Underlying().(*types.Map); isMap && !strings.HasPrefix(val, "unsafe {") {
 					if _, isSel := ast.Unparen(s.Rhs[0]).(*ast.SelectorExpr); isSel {
 						if _, pm := t.isPMap(obj.Type()); !pm {
-							val = "unsafe { " + val + " }" // Go map values alias; V refuses to copy a mut field's map
+							val = "unsafe { " + stripUnsafe(val) + " }" // Go map values alias; V refuses to copy a mut field's map
 						}
 					}
 				}
@@ -441,7 +447,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 						}
 					}
 					if !skipWrap {
-						val = "unsafe { " + val + " }" // mutable copy of a pointee
+						val = "unsafe { " + stripUnsafe(val) + " }" // mutable copy of a pointee
 					}
 				}
 				t.p("%s", t.defineLine(obj, val))
