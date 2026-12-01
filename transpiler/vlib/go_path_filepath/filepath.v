@@ -465,3 +465,66 @@ fn walk_dir_rec(path string, d go2v.DirEntry, f fn (string, go2v.DirEntry, IErro
 		}
 	}
 }
+
+// walk is filepath.Walk: like walk_dir, but fn gets each file's FileInfo
+// (lstat), in lexical order.
+pub fn walk(root string, f fn (string, go2v.FileInfo, IError) !) ! {
+	info := go2v.os_lstat(root) or {
+		f(root, go2v.FileInfo{}, err) or {
+			if is_skip(err, go2v.err_skip_dir) || is_skip(err, go2v.err_skip_all) {
+				return
+			}
+			return err
+		}
+		return
+	}
+	walk_rec(root, info, f) or {
+		if is_skip(err, go2v.err_skip_dir) || is_skip(err, go2v.err_skip_all) {
+			return
+		}
+		return err
+	}
+}
+
+fn walk_rec(path string, info go2v.FileInfo, f fn (string, go2v.FileInfo, IError) !) ! {
+	if !info.is_dir() {
+		f(path, info, IError(none))!
+		return
+	}
+	ents := go2v.os_read_dir(path) or {
+		f(path, info, err) or {
+			if is_skip(err, go2v.err_skip_dir) {
+				return
+			}
+			return err
+		}
+		return
+	}
+	f(path, info, IError(none)) or {
+		if is_skip(err, go2v.err_skip_dir) {
+			return
+		}
+		return err
+	}
+	for e in ents {
+		p := join(path, e.name)
+		fi := go2v.os_lstat(p) or {
+			f(p, go2v.FileInfo{}, err) or {
+				if is_skip(err, go2v.err_skip_dir) {
+					continue
+				}
+				return err
+			}
+			continue
+		}
+		walk_rec(p, fi, f) or {
+			if is_skip(err, go2v.err_skip_dir) {
+				if !fi.is_dir() {
+					break // SkipDir on a file skips the rest of its directory
+				}
+				continue
+			}
+			return err
+		}
+	}
+}

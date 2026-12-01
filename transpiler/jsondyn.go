@@ -259,7 +259,7 @@ func (t *pkgT) jsonDynCall(data string, target ast.Expr, recv string) string {
 			}
 			fmt.Fprintf(&b, "\tif %s {\n\t\tmut p := %s\n", test, t.ifaceExtract("x", st, ct))
 			arg := "mut p"
-			if jsonByRef(el) {
+			if t.jsonByRefT(el) {
 				arg = "p"
 			}
 			if recv != "" {

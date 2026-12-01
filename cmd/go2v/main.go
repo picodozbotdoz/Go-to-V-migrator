@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/picodozbotdoz/go-to-v-migrator/transpiler"
 )
@@ -12,7 +13,11 @@ import (
 func main() {
 	out := flag.String("o", "", "output directory (default: print to stdout)")
 	quiet := flag.Bool("q", false, "suppress warnings")
+	drop := flag.String("drop-blank", "", "comma-separated import path prefixes whose blank (_) imports are left out")
 	flag.Parse()
+	if *drop != "" {
+		transpiler.DropBlankImports = strings.Split(*drop, ",")
+	}
 	if flag.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "usage: go2v [-o outdir] <package dir>")
 		os.Exit(2)

@@ -29,7 +29,13 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	}
 	if _, isId := e.(*ast.Ident); !isId && types.IsInterface(target) && !t.hoistingTP {
 		c := e
-		if _, isTP := t.typeOf(c).(*types.TypeParam); isTP {
+		iife := false
+		if ce, ok := c.(*ast.CallExpr); ok {
+			// an immediately called closure inside `Iface(...)`: V parses
+			// its body with the cast's module prefix (`go2v.m := ...`)
+			_, iife = ast.Unparen(ce.Fun).(*ast.FuncLit)
+		}
+		if _, isTP := t.typeOf(c).(*types.TypeParam); isTP || iife {
 			// V bug: `Iface(h())` with h() of type parameter type reuses
 			// one instantiation's cast for all; through a temp it does not
 			t.hoistingTP = true
@@ -49,6 +55,22 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 	if id, ok := e.(*ast.Ident); ok && id.Name == "nil" {
 		if _, isNil := t.info.Uses[id].(*types.Nil); isNil {
 			return t.nilFor(target)
+		}
+	}
+	if c, ok := e.(*ast.CallExpr); ok {
+		if _, pm := t.isPMap(target); pm {
+			if fn := calleeFunc(t.info, c); fn != nil {
+				if sig, ok := fn.Origin().Type().(*types.Signature); ok && sig.Results().Len() == 1 {
+					rt := sig.Results().At(0).Type()
+					if _, isMap := rt.Underlying().(*types.Map); isMap && hasTypeParam(rt) {
+						if _, gpm := t.isPMap(rt); !gpm {
+							// a generic map[K]V result is a plain V map
+							t.imports["go2v"] = true
+							return "go2v.pmap_from(" + t.expr(e) + ")"
+						}
+					}
+				}
+			}
 		}
 	}
 	if r, ok := t.fsInfoValue(e, target); ok {
@@ -839,7 +861,7 @@ func (t *pkgT) resliceFn(st *types.Slice) string {
 }
 
 func (t *pkgT) needImportsFor(v string) {
-	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v."} {
+	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v.", "go_syscall.", "go_bytes."} {
 		if strings.Contains(v, m) && !strings.Contains(v, "."+m) {
 			t.imports[strings.TrimSuffix(m, ".")] = true
 		}
@@ -1500,6 +1522,19 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	a := t.expr(arg)
 	tu := to.Underlying()
 	fu := from.Underlying()
+	if _, tp := from.(*types.TypeParam); tp {
+		if sl, ok := tu.(*types.Slice); ok {
+			if b, ok := sl.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Int32 {
+				t.imports["go2v"] = true
+				return "go2v.to_runes[" + t.vType(from) + "](" + a + ")"
+			}
+		}
+	}
+	if _, tp := to.(*types.TypeParam); tp && isStringOrBytes(from) {
+		// T(x) with T ~string|~[]byte: every instance compiles each branch
+		t.imports["go2v"] = true
+		return "go2v.conv_sb[" + t.vType(to) + ", " + t.vType(from) + "](" + a + ")"
+	}
 	if _, isSl := fu.(*types.Slice); isSl && strings.HasPrefix(a, "[]") {
 		if _, named := to.(*types.Named); named && strings.Contains(t.vType(to), ".") {
 			// V misparses `mod.Named([]u8{...})` (see make)
@@ -1577,6 +1612,12 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 			return "unsafe { " + t.vType(to) + "(go2v.arr_view[" + t.elemType(at.Elem()) + "](" + stripUnsafe(a) + ", " + fmt.Sprint(at.Len()) + ")) }"
 		}
 		if _, fromPtr := fu.(*types.Pointer); fromPtr {
+			if b, basic := p.Elem().Underlying().(*types.Basic); basic && b.Info()&types.IsString != 0 {
+				// &Str(voidptr(p)) with Str a string type renders
+				// as the address of a converted temporary
+				t.imports["go2v"] = true
+				return "go2v.ptr_as[" + t.vType(p.Elem()) + "](unsafe { voidptr(" + stripUnsafe(a) + ") })"
+			}
 			// *A -> *B between types with the same layout
 			return "unsafe { " + t.vType(to) + "(voidptr(" + stripUnsafe(a) + ")) }"
 		}
@@ -1730,6 +1771,11 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			t.imports["go2v"] = true
 			t.imports["strings"] = true
 			return "go2v.new_val[strings.Builder](strings.new_builder(0))"
+		}
+		if _, tp := ty.(*types.TypeParam); tp {
+			// `&T(x)` casts x to a pointer
+			t.imports["go2v"] = true
+			return "go2v.new_val[" + t.vType(ty) + "](" + t.zeroValue(ty) + ")"
 		}
 		switch ty.Underlying().(type) {
 		case *types.Struct:
@@ -3018,4 +3064,19 @@ func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []str
 	}
 	ind := strings.Repeat("\t", t.ind)
 	return "fn " + capList(caps) + gen + " (" + params + ")" + res + " {\n" + ind + "\t" + call + "\n" + ind + "}"
+}
+
+// isStringOrBytes reports a (non-generic) string or []byte type.
+func isStringOrBytes(tt types.Type) bool {
+	if _, tp := tt.(*types.TypeParam); tp {
+		return false
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&types.IsString != 0
+	case *types.Slice:
+		b, ok := u.Elem().Underlying().(*types.Basic)
+		return ok && b.Kind() == types.Byte
+	}
+	return false
 }

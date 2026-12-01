@@ -406,6 +406,13 @@ pub const local = &Location{
 	offset: time.offset()
 }
 
+// set_local is `time.Local = l`.
+pub fn set_local(l &Location) {
+	unsafe {
+		*local = *l
+	}
+}
+
 // load_location supports UTC and Local; other zones need tzdata parsing
 // (not implemented) and report an error like Go without tzdata.
 pub fn load_location(name string) !&Location {

@@ -737,7 +737,36 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 
 // emitOneForwarder emits one forwarding method on nt for promoted method m.
 func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
-	key := "fwd_" + t.vType(nt) + "_" + t.objName(m)
+	t.emitForwarder(t.vType(nt), nt, m, idx)
+}
+
+// emitAnonForwarders gives a hoisted anonymous struct the methods promoted
+// from its embedded interface and pointer fields (struct{ io.Writer }{w}
+// hides w's other methods; V does not promote through those fields).
+func (t *pkgT) emitAnonForwarders(vt string, st *types.Struct) {
+	if !embedForwardersNeeded(st) {
+		return
+	}
+	ms := types.NewMethodSet(types.NewPointer(st))
+	for i := 0; i < ms.Len(); i++ {
+		sel := ms.At(i)
+		idx := sel.Index()
+		m, ok := sel.Obj().(*types.Func)
+		if !ok || len(idx) != 2 || !isRefEmbed(st.Field(idx[0]).Type()) {
+			continue
+		}
+		if m.Pkg() != nil && !m.Exported() && !t.translatedPkg(m.Pkg()) {
+			continue
+		}
+		if t.skippedStdMethod(m) || t.shimIfaceLacks(m) {
+			continue
+		}
+		t.emitForwarder(vt, st, m, idx)
+	}
+}
+
+func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int) {
+	key := "fwd_" + vt + "_" + t.objName(m)
 	if _, done := t.helpers[key]; done {
 		return
 	}
@@ -749,9 +778,9 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	}
 	mut := t.forwardMut(m)
 	// the receiver form follows the forwarded method's mutability
-	recv := fmt.Sprintf("(%s %s)", fwdRecv, t.vType(nt))
+	recv := fmt.Sprintf("(%s %s)", fwdRecv, vt)
 	if mut {
-		recv = fmt.Sprintf("(mut %s %s)", fwdRecv, t.vType(nt))
+		recv = fmt.Sprintf("(mut %s %s)", fwdRecv, vt)
 	}
 	// the embedding path to the promoted method, re-checked defensively
 	path := []string{fwdRecv}
@@ -785,7 +814,7 @@ func (t *pkgT) emitOneForwarder(nt *types.Named, m *types.Func, idx []int) {
 	t.helpers[key] = fmt.Sprintf("%sfn %s %s %s {\n%s}\n", pub, recv, t.objName(m), "("+params+")"+t.resultString(sig), body)
 	if isStringMethod(m) {
 		// promoted String: mark like a declared one (see stringerOnly)
-		t.helpers[key] += "pub fn (_ " + t.vType(nt) + ") go2v_stringer() {}\n"
+		t.helpers[key] += "pub fn (_ " + vt + ") go2v_stringer() {}\n"
 	}
 }
 

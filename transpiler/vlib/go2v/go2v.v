@@ -620,6 +620,9 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 	if is_error(a) {
 		return fmt_err_arg(to_error(a).msg(), verb, plus, prec, width, minus, zero)
 	}
+	if a is Stringer && (verb == `v` || verb == `s`) {
+		return fmt_string_arg((a as Stringer).str(), verb, prec, width, minus, zero)
+	}
 	if a.type_idx() == typeof[string]().idx {
 		return fmt_string_arg(unbox2[Any, string](a), verb, prec, width, minus, zero)
 	}
@@ -743,7 +746,18 @@ fn fmt_arg_type(a Any) string {
 	if a.type_idx() == typeof[u64]().idx {
 		return 'uint64'
 	}
+	if a.type_idx() == typeof[[]Any]().idx {
+		return '[]interface {}'
+	}
+	if a.type_idx() == typeof[map[string]Any]().idx {
+		return 'map[string]interface {}'
+	}
 	return '?'
+}
+
+// type_name_fallback is %T for values the generated helpers do not list.
+pub fn type_name_fallback(a Any) string {
+	return fmt_arg_type(a)
 }
 
 fn fmt_pad(s string, width int, minus bool, zero bool) string {
@@ -3029,6 +3043,7 @@ pub fn crypto_rand_reader() &CryptoRandReader {
 // OsSignal is os.Signal (syscall.Signal values implement it).
 pub interface OsSignal {
 	go2v_signal_num() int
+	str() string
 }
 
 // OsProcess is os.Process.
@@ -3620,4 +3635,140 @@ fn C.fflush(voidptr) int
 pub fn main_exit() {
 	C.fflush(unsafe { nil })
 	C._exit(0)
+}
+
+// fwrite is fmt.Fprint* on a writer that is a call result (V needs a
+// mutable local as the receiver of Write).
+pub fn fwrite[W](w W, b []u8) {
+	mut ww := w
+	ww.write(b) or {}
+}
+
+// os_executable is os.Executable.
+pub fn os_executable() !string {
+	p := os.executable()
+	if p == '' {
+		return error('os: executable path unavailable')
+	}
+	return p
+}
+
+// pmap_from wraps a plain V map (a generic function's map[K]V result)
+// as a PMap.
+pub fn pmap_from[K, V](src map[K]V) &PMap[K, V] {
+	mut m := &PMap[K, V]{}
+	for k, v in src {
+		p := mkey(k)
+		unsafe {
+			m.keys[p] = k
+			m.vals[p] = v
+		}
+	}
+	return m
+}
+
+// scan_words reads one line of stdin split at white space (fmt.Scanln).
+pub fn scan_words() []string {
+	return os.get_line().fields()
+}
+
+// scan_n is the item count fmt.Scanln reports.
+pub fn scan_n(w []string, want int) int {
+	return if w.len < want { w.len } else { want }
+}
+
+// conv_sb is the conversion T(x) inside a generic function whose T is
+// string or []byte: V compiles every branch for every instance.
+pub fn conv_sb[T, S](x S) T {
+	$if T is string {
+		$if S is string {
+			return x
+		} $else {
+			return x.bytestr()
+		}
+	} $else {
+		$if S is string {
+			return x.bytes()
+		} $else {
+			return x.clone()
+		}
+	}
+}
+
+// fscanln_strs is fmt.Fscanln into string targets: reads r up to a newline
+// (one byte at a time, like Go without a RuneScanner) and splits it.
+pub fn fscanln_strs[R](r R, ps ...&string) !int {
+	mut rr := r
+	mut line := []u8{}
+	mut b := []u8{len: 1}
+	for {
+		n := rr.read(mut b) or {
+			if line.len == 0 {
+				return err
+			}
+			break
+		}
+		if n == 0 {
+			continue
+		}
+		if b[0] == `\n` {
+			break
+		}
+		line << b[0]
+	}
+	words := line.bytestr().fields()
+	if words.len == 0 && ps.len > 0 {
+		return error('unexpected newline')
+	}
+	mut i := 0
+	for i < ps.len && i < words.len {
+		unsafe {
+			*ps[i] = words[i]
+		}
+		i++
+	}
+	return i
+}
+
+// ptr_as is the pointer conversion (*T)(p) for a string or number type T.
+pub fn ptr_as[T](p voidptr) &T {
+	return p
+}
+
+// to_runes is []rune(s) for a type parameter s (string or []rune).
+pub fn to_runes[T](s T) []rune {
+	$if T is string {
+		return s.runes()
+	} $else $if T is []u8 {
+		return s.bytestr().runes()
+	} $else {
+		return s
+	}
+}
+
+// str_cast is string(x) for a named string type value that is a call
+// result (V casts by address and may call a pointer-receiver str()).
+pub fn str_cast[T](x T) string {
+	return unsafe { (&Cell[string](voidptr(&x))).v }
+}
+
+// err_any converts an error to any: a nil error becomes a nil any.
+pub fn err_any(e IError) Any {
+	if e is none {
+		return Any(Nil{})
+	}
+	return Any(e)
+}
+
+// os_read_file is os.ReadFile, with Go's error text (os.IsNotExist works).
+pub fn os_read_file(name string) ![]u8 {
+	return os.read_bytes(name) or {
+		if !os.exists(name) {
+			return error('open ' + name + ': no such file or directory')
+		}
+		if os.is_dir(name) {
+			return error('read ' + name + ': is a directory')
+		}
+		return error('open ' + name + ': ' + err.msg())
+	}
 }

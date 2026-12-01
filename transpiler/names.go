@@ -34,7 +34,7 @@ var vReservedFuncs = map[string]bool{
 	"os": true, "strings": true, "math": true, "strconv": true, "time": true,
 	"json": true, "http": true, "io": true, "sync": true, "rand": true, "arrays": true,
 	"maps": true, "gort": true, "C": true, "JS": true, "flag": true, "log": true,
-	"sort": true, "bits": true, "utf8": true, "errors": true, "fmt": true,
+	"sort": true, "bits": true, "utf8": true, "errors": true, "fmt": true, "init": true,
 }
 
 // vReservedTypes are V builtin type names that user types must not take.
@@ -276,8 +276,10 @@ func (t *pkgT) nameMethods(named *types.Named) {
 		nm := safeIdent(snake(m.Name()))
 		if m.Name() == "Error" && implErr {
 			nm = "msg"
-		} else if m.Name() == "String" && m.Type().(*types.Signature).Params().Len() == 0 {
+		} else if m.Name() == "String" && isStringMethod(m) {
 			nm = "str"
+		} else if m.Name() == "String" {
+			nm = "string_" // V's str() must be `() string`
 		} else if vSpecialMethod[nm] {
 			nm += "_" // Go Str(x)/Msg(x)/Code(): V reserves these signatures
 		}
@@ -472,6 +474,9 @@ func (t *pkgT) objName(obj types.Object) string {
 			if nm := safeIdent(snake(o.Name())); vSpecialMethod[nm] {
 				return nm + "_"
 			}
+			if o.Name() == "String" && !isStringMethod(o) {
+				return "string_"
+			}
 			if named, ok := sig.Recv().Type().(*types.Named); ok && named.Obj().Pkg() != nil {
 				if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
 					// the shim's V declaration decides (reflect.Type.bits)
@@ -566,6 +571,12 @@ func isIfaceMethod(m *types.Func) bool {
 // (renamed local types such as Alias2, mapped types such as
 // strings.Builder for bytes.Buffer).
 func (t *pkgT) fieldVName(o *types.Var) string {
+	if t.prog.fieldClash == nil {
+		t.prog.fieldClash = t.prog.collectFieldClashes()
+	}
+	if n, ok := t.prog.fieldClash[o]; ok {
+		return n
+	}
 	n := fieldName(o)
 	if nt, ok := types.Unalias(o.Type()).(*types.Named); ok && o.Embedded() && !isRefEmbed(o.Type()) && nt.Obj().Pkg() != nil && (nt.Obj().Parent() != nt.Obj().Pkg().Scope() || !t.isTranslated(nt.Obj().Pkg().Path())) {
 		var vn string
@@ -597,4 +608,52 @@ func (t *pkgT) pkgTypeVName(v string) bool {
 	}
 	tn, ok := t.pkg.Scope().Lookup(base).(*types.TypeName)
 	return ok && t.objName(tn) == v
+}
+
+// collectFieldClashes renames unexported struct fields whose V name equals
+// an exported sibling's (Go Args/args both become `args`).
+func (p *Program) collectFieldClashes() map[*types.Var]string {
+	out := map[*types.Var]string{}
+	seen := map[*types.Struct]bool{}
+	visit := func(st *types.Struct) {
+		if seen[st] {
+			return
+		}
+		seen[st] = true
+		used := map[string]bool{}
+		for i := 0; i < st.NumFields(); i++ {
+			if f := st.Field(i); f.Exported() || f.Embedded() {
+				used[fieldName(f)] = true
+			}
+		}
+		for i := 0; i < st.NumFields(); i++ {
+			f := st.Field(i)
+			if f.Exported() || f.Embedded() {
+				continue
+			}
+			n := fieldName(f)
+			if !used[n] {
+				used[n] = true
+				continue
+			}
+			for used[n] {
+				n += "_"
+			}
+			used[n] = true
+			out[f] = n
+		}
+	}
+	for _, pk := range p.Pkgs {
+		if pk.Info == nil {
+			continue
+		}
+		for _, obj := range pk.Info.Defs {
+			if tn, ok := obj.(*types.TypeName); ok {
+				if st, ok := tn.Type().Underlying().(*types.Struct); ok {
+					visit(st)
+				}
+			}
+		}
+	}
+	return out
 }

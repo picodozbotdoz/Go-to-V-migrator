@@ -213,6 +213,14 @@ pub fn last_index_byte(s []u8, c u8) int {
 	return -1
 }
 
+// index_rune is bytes.IndexRune (r encoded as UTF-8).
+pub fn index_rune(s []u8, r rune) int {
+	if r >= 0 && r < 0x80 {
+		return index_byte(s, u8(r))
+	}
+	return index(s, r.str().bytes())
+}
+
 pub fn index(s []u8, sep []u8) int {
 	if sep.len == 0 {
 		return 0
@@ -280,6 +288,51 @@ pub fn builder_read_from(mut b strings.Builder, r go_io.Reader) !i64 {
 		}
 	}
 	return total
+}
+
+// builder_read_bytes is bytes.Buffer.ReadBytes: consumes up to and
+// including delim (io.EOF, after consuming everything, when absent).
+pub fn builder_read_bytes(mut b strings.Builder, delim u8) ![]u8 {
+	mut i := 0
+	for i < b.len && b[i] != delim {
+		i++
+	}
+	if i == b.len {
+		b.clear()
+		return go_io.eof
+	}
+	out := b[0..i + 1].clone()
+	b.delete_many(0, i + 1)
+	return out
+}
+
+pub fn builder_read_string(mut b strings.Builder, delim u8) !string {
+	return builder_read_bytes(mut b, delim)!.bytestr()
+}
+
+// builder_read is bytes.Buffer.Read.
+pub fn builder_read(mut b strings.Builder, mut p []u8) !int {
+	if b.len == 0 {
+		if p.len == 0 {
+			return 0
+		}
+		return go_io.eof
+	}
+	n := if p.len < b.len { p.len } else { b.len }
+	for i in 0 .. n {
+		p[i] = b[i]
+	}
+	b.delete_many(0, n)
+	return n
+}
+
+pub fn builder_read_byte(mut b strings.Builder) !u8 {
+	if b.len == 0 {
+		return go_io.eof
+	}
+	c := b[0]
+	b.delete(0)
+	return c
 }
 
 pub fn new_buffer(b []u8) &strings.Builder {
@@ -405,10 +458,6 @@ pub fn split(s []u8, sep []u8) [][]u8 {
 	return split_n(s, sep, -1)
 }
 
-pub fn to_lower(s []u8) []u8 {
-	return s.bytestr().to_lower().bytes()
-}
-
 pub fn trim(s []u8, cutset string) []u8 {
 	return trim_right(trim_left(s, cutset), cutset)
 }
@@ -471,4 +520,12 @@ pub fn trim_right_func(s []u8, f fn (rune) bool) []u8 {
 // trim_func mirrors bytes.TrimFunc.
 pub fn trim_func(s []u8, f fn (rune) bool) []u8 {
 	return trim_right_func(trim_left_func(s, f), f)
+}
+
+pub fn to_upper(s []u8) []u8 {
+	return s.bytestr().to_upper().bytes()
+}
+
+pub fn to_lower(s []u8) []u8 {
+	return s.bytestr().to_lower().bytes()
 }

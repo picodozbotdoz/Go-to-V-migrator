@@ -230,6 +230,7 @@ pub mut:
 	deadline   go_time.Time_
 	keep_alive go_time.Duration_
 	dual_stack bool
+	resolver   &Resolver = unsafe { nil }
 }
 
 pub fn (d &Dialer) dial(network string, address string) !Conn {
@@ -340,9 +341,18 @@ pub struct Resolver {
 pub mut:
 	prefer_go     bool
 	strict_errors bool
+	// dial is accepted for API compatibility; lookups use the system resolver
+	dial fn (ctx go_context.Context, network string, address string) !Conn = unsafe { nil }
 }
 
 pub const default_resolver = &Resolver{}
+
+// set_default_resolver is `net.DefaultResolver = r`.
+pub fn set_default_resolver(r &Resolver) {
+	unsafe {
+		*default_resolver = *r
+	}
+}
 
 pub fn (r &Resolver) lookup_ip_addr(ctx go_context.Context, host string) ![]IPAddr {
 	ips := lookup_ip(host)!

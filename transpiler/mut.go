@@ -583,6 +583,13 @@ func (t *pkgT) markCallMut(c *ast.CallExpr, markContent func(ast.Expr), params m
 			}
 		}
 	}
+	if sel, ok := fun.(*ast.SelectorExpr); ok && len(c.Args) > 0 {
+		// e.g. r.WriteTo(w) where WriteTo implements io.WriterTo, whose
+		// V signature takes `mut w`: the argument is passed as mut
+		if fn, ok := t.info.Uses[sel.Sel].(*types.Func); ok && fn.Type().(*types.Signature).Recv() != nil && t.shimIfaceMutParam(fn.Origin(), 0) {
+			markContent(c.Args[0])
+		}
+	}
 	if len(c.Args) > 0 && t.shimMutCall(c) {
 		markContent(c.Args[0]) // e.g. conn.Read(buf) on a shim interface
 	}

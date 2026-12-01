@@ -330,7 +330,10 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 			ex := x
 			if _, named := tt.(*types.Named); named {
 				if strings.HasSuffix(x, ")") {
-					ex = "'${" + x + "}'" // V cannot cast a call result by address
+					// V cannot cast a call result by address, and '${x}'
+					// calls a pointer-receiver str() on an rvalue
+					t.imports["go2v"] = true
+					ex = "go2v.str_cast(" + x + ")"
 				} else {
 					ex = "string(" + x + ")"
 				}
@@ -881,7 +884,8 @@ func (t *pkgT) visibleType(tt types.Type) bool {
 func (t *pkgT) hashStringExpr(x string, tt types.Type) string {
 	if _, named := tt.(*types.Named); named {
 		if strings.HasSuffix(x, ")") {
-			return "'${" + x + "}'" // V cannot cast a call result by address
+			t.imports["go2v"] = true
+			return "go2v.str_cast(" + x + ")" // V cannot cast a call result by address
 		}
 		return "string(" + x + ")"
 	}
@@ -1753,7 +1757,12 @@ func (t *pkgT) dynTypeName(x string, tt types.Type) string {
 				b.WriteString("\tif " + t.ifaceTest("v", tt, ct) + " {\n\t\treturn " + vQuote(goTypeName(ct)) + "\n\t}\n")
 			}
 		}
-		t.helpers[name] = "fn " + name + "(v " + t.vType(tt) + ") string {\n" + b.String() + "\treturn '?'\n}\n"
+		tail := "\treturn '?'\n"
+		if iface.Empty() && t.vType(tt) == "go2v.Any" {
+			// e.g. what encoding/json decodes into interface{}
+			tail = "\treturn go2v.type_name_fallback(v)\n"
+		}
+		t.helpers[name] = "fn " + name + "(v " + t.vType(tt) + ") string {\n" + b.String() + tail + "}\n"
 	}
 	return name + "(" + x + ")"
 }
