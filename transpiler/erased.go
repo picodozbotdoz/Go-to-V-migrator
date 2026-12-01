@@ -152,3 +152,25 @@ func (t *pkgT) repeatedEmbedMethod(u *types.Interface) (string, bool, bool) {
 	}
 	return "", false, false
 }
+
+func hasDoublePtrField(st *types.Struct) bool {
+	for i := 0; i < st.NumFields(); i++ {
+		if p, ok := st.Field(i).Type().(*types.Pointer); ok {
+			if _, ok := p.Elem().Underlying().(*types.Pointer); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasVStrMethod: a Go method that becomes V's str (Str).
+func hasVStrMethod(n *types.Named) bool {
+	ms := types.NewMethodSet(types.NewPointer(n))
+	for i := 0; i < ms.Len(); i++ {
+		if ms.At(i).Obj().Name() == "Str" {
+			return true
+		}
+	}
+	return false
+}

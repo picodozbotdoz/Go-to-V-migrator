@@ -786,6 +786,14 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("}")
 		if named, ok := obj.Type().(*types.Named); ok {
 			t.emitEmbedForwarders(named)
+			if hasDoublePtrField(u) && !hasVStrMethod(named) {
+				// V's auto str() emits invalid C for &&T fields; go2v
+				// formats values itself, so a stub is enough
+				t.p("")
+				t.p("%sfn (x &%s%s) str() string {", pub, name, tparams)
+				t.p("\treturn '%s{...}'", name)
+				t.p("}")
+			}
 		}
 	case *types.Interface:
 		if !u.IsMethodSet() {
