@@ -3366,6 +3366,12 @@ pub fn any_of[T](x T) Any {
 	return Any(x)
 }
 
+// any_ptr is Any(p) for a pointer to a type parameter: the explicit type
+// argument instantiates per T (V types `&cell.v` by the first instance).
+pub fn any_ptr[T](p &T) Any {
+	return Any(p)
+}
+
 // any_tix is x.type_idx() as a plain function (see transpiler/erased.go).
 pub fn any_tix(x Any) int {
 	return x.type_idx()
