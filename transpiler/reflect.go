@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"fmt"
+	"go/ast"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -291,6 +292,30 @@ func (t *pkgT) reflectInits() []string {
 			continue // type expressions (closure over uses covers them)
 		}
 		exprTypes = append(exprTypes, tv.Type)
+	}
+	// types named only in type expressions: reflect.TypeFor[X]() and
+	// reflect.TypeOf((*X)(nil))
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			c, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			fun := ast.Unparen(c.Fun)
+			if ix, ok := fun.(*ast.IndexExpr); ok {
+				if fn, ok := t.info.Uses[selIdent(ix.X)].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "reflect" && fn.Name() == "TypeFor" {
+					if tv := t.info.Types[ix.Index]; tv.Type != nil {
+						exprTypes = append(exprTypes, tv.Type)
+					}
+				}
+			}
+			if t.info.Types[fun].IsType() && len(c.Args) == 1 && t.info.Types[c.Args[0]].IsNil() {
+				if pt, ok := t.info.Types[fun].Type.(*types.Pointer); ok {
+					exprTypes = append(exprTypes, pt.Elem())
+				}
+			}
+			return true
+		})
 	}
 	// deterministic output
 	sort.Slice(exprTypes, func(i, j int) bool { return exprTypes[i].String() < exprTypes[j].String() })

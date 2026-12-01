@@ -4,6 +4,8 @@ package main
 
 import (
 	"fmt"
+	"math/big"
+	"reflect"
 
 	"github.com/picodozbotdoz/go-to-v-migrator/testdata/golden/reflect_ptr_elem/reg"
 )
@@ -22,4 +24,6 @@ func init() {
 
 func main() {
 	fmt.Println(reg.Name(Union{}), reg.Name(Other{}), reg.Name(3) == "")
+	m := map[reflect.Type]int{reflect.TypeFor[big.Int](): 1, reflect.TypeOf((*big.Rat)(nil)).Elem(): 2}
+	fmt.Println(m[reflect.TypeOf(big.Int{})], m[reflect.TypeOf(*big.NewRat(1, 2))], reflect.TypeFor[big.Int]().String())
 }
