@@ -19,6 +19,7 @@ var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Inte
 
 // pkgT holds the state for translating one Go package.
 type pkgT struct {
+	deps map[*types.Package]bool // this package and its transitive imports (mono.go)
 	prog *Program
 	// structGeneric: emitting the fields of a generic struct
 	structGeneric bool

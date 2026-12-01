@@ -138,6 +138,11 @@ func (t *pkgT) concreteInsts(owner types.Object, depth int, visiting map[types.O
 		for _, a := range args {
 			tparamsIn(a, tps)
 		}
+		for _, a := range args {
+			if !t.typeVisible(a) {
+				return nil, false // naming it here would import a dependent package
+			}
+		}
 		var vts []string
 		for _, a := range args {
 			vts = append(vts, t.vType(a))
@@ -424,4 +429,60 @@ func renameIdent(s, old, nw string) string {
 		b.WriteByte(c)
 	}
 	return b.String()
+}
+
+// typeVisible reports whether every named type inside tt belongs to this
+// package or one it (transitively) imports.
+func (t *pkgT) typeVisible(tt types.Type) bool {
+	if t.deps == nil {
+		t.deps = map[*types.Package]bool{}
+		var walk func(p *types.Package)
+		walk = func(p *types.Package) {
+			if t.deps[p] {
+				return
+			}
+			t.deps[p] = true
+			for _, q := range p.Imports() {
+				walk(q)
+			}
+		}
+		walk(t.pkg)
+	}
+	ok := true
+	var visit func(types.Type)
+	visit = func(x types.Type) {
+		switch y := x.(type) {
+		case *types.Named:
+			if pk := y.Obj().Pkg(); pk != nil && !t.deps[pk] {
+				ok = false
+			}
+			for i := 0; i < y.TypeArgs().Len(); i++ {
+				visit(y.TypeArgs().At(i))
+			}
+		case *types.Pointer:
+			visit(y.Elem())
+		case *types.Slice:
+			visit(y.Elem())
+		case *types.Array:
+			visit(y.Elem())
+		case *types.Map:
+			visit(y.Key())
+			visit(y.Elem())
+		case *types.Chan:
+			visit(y.Elem())
+		case *types.Signature:
+			for i := 0; i < y.Params().Len(); i++ {
+				visit(y.Params().At(i).Type())
+			}
+			for i := 0; i < y.Results().Len(); i++ {
+				visit(y.Results().At(i).Type())
+			}
+		case *types.Struct:
+			for i := 0; i < y.NumFields(); i++ {
+				visit(y.Field(i).Type())
+			}
+		}
+	}
+	visit(tt)
+	return ok
 }
