@@ -3366,6 +3366,19 @@ pub fn any_of[T](x T) Any {
 	return Any(x)
 }
 
+// dup heap-copies x behind a voidptr (sized by T: V sizes a generic-typed
+// local by its last instance).
+pub fn dup[T](x T) voidptr {
+	mut c := x
+	return unsafe { memdup(voidptr(&c), int(sizeof(T))) }
+}
+
+// raw_zero is an all-zero-bytes T, for temps that are overwritten before
+// use (V cannot render a generic struct's `= none` field default).
+pub fn raw_zero[T]() T {
+	return unsafe { *(&T(vcalloc(int(sizeof(T))))) }
+}
+
 // any_ptr is Any(p) for a pointer to a type parameter: the explicit type
 // argument instantiates per T (V types `&cell.v` by the first instance).
 pub fn any_ptr[T](p &T) Any {

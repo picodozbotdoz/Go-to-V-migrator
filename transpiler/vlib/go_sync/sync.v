@@ -355,7 +355,8 @@ pub fn (mut m Map_) range(f fn (go2v.Any, go2v.Any) bool) {
 	for sk, v in m.m {
 		sks << sk
 		vals << v
-		ks << (m.keys[sk] or { go2v.Any(go2v.Nil{}) })
+		kv := m.keys[sk] or { go2v.Any(go2v.Nil{}) }
+		ks << kv
 	}
 	m.mu.unlock()
 	for i, sk in sks {

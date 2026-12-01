@@ -2316,10 +2316,11 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 	type selArm struct {
 		cc   *ast.CommClause
 		head string
+		pre  string
 	}
 	var arms []selArm
 	for _, cc := range append(append(recv, send...), deft...) {
-		var head string
+		var head, armPre string
 		switch comm := cc.Comm.(type) {
 		case nil:
 			head = "else {"
@@ -2343,11 +2344,27 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			}
 			if lhs == nil {
 				head = "_ := <-" + cs + " {"
+			} else if lt := t.typeOf(lhs[0]); tok == token.DEFINE && lt != nil && !isBlank(lhs[0]) && isStructUnder(lt) {
+				// V miscompiles a select-declared @[heap] struct: receive
+				// into a predeclared temp and copy it in the arm
+				tmp := t.tmp("sv")
+				zv := t.zeroValue(lt)
+				if tps := (map[*types.TypeParam]bool{}); true {
+					if tparamsIn(lt, tps); len(tps) > 0 {
+						// V cannot render a generic struct's `= none` field
+						// default in a literal inside a generic fn
+						t.imports["go2v"] = true
+						zv = "go2v.raw_zero[" + t.vType(lt) + "]()"
+					}
+				}
+				prologue = append(prologue, "mut "+tmp+" := "+zv)
+				head = tmp + " = <-" + cs + " {"
+				armPre = t.lhsName(lhs[0], true) + " := " + tmp
 			} else {
 				head = t.lhsName(lhs[0], tok == token.DEFINE) + " " + tok.String() + " <-" + cs + " {"
 			}
 		}
-		arms = append(arms, selArm{cc, head})
+		arms = append(arms, selArm{cc, head, armPre})
 	}
 	for _, p := range prologue {
 		t.p("%s", p)
@@ -2357,6 +2374,11 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 		t.ind++
 		for _, a := range arms {
 			t.p("%s", a.head)
+			if a.pre != "" {
+				t.ind++
+				t.p("%s", a.pre)
+				t.ind--
+			}
 			t.block(a.cc.Body)
 			t.p("}")
 		}
@@ -2785,4 +2807,14 @@ func selectTerminates(s *ast.SelectStmt) bool {
 		}
 	}
 	return true
+}
+
+func isBlank(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == "_"
+}
+
+func isStructUnder(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Struct)
+	return ok
 }

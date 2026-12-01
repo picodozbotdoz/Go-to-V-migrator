@@ -79,10 +79,13 @@ func (t *pkgT) ensureChSendHelper() {
 // too. Select send arms cannot call helpers and stay inline; they remain
 // divergent on closed channels.
 func (t *pkgT) emitSend(s *ast.SendStmt) {
-	t.ensureChSendHelper()
 	ch := t.typeOf(s.Chan).Underlying().(*types.Chan)
-	if _, isPtr := ch.Elem().Underlying().(*types.Pointer); isPtr {
-		// V generics turn chan &X into chan mut X: send inline
+	_, isPtr := ch.Elem().Underlying().(*types.Pointer)
+	tps := map[*types.TypeParam]bool{}
+	tparamsIn(ch.Elem(), tps)
+	if isPtr || types.IsInterface(ch.Elem()) || len(tps) > 0 {
+		// V generics turn chan &X into chan mut X, and reuse one
+		// instance's interface cast for `ch <- v` in all: send inline
 		c := t.expr(s.Chan)
 		if !isIdentLike(c) {
 			tmp := t.tmp("ch")
@@ -94,6 +97,7 @@ func (t *pkgT) emitSend(s *ast.SendStmt) {
 		t.p("%s <- %s", c, v)
 		return
 	}
+	t.ensureChSendHelper()
 	t.p("go2v_chsend(%s, %s)", t.expr(s.Chan), t.valueExpr(s.Value, ch.Elem(), false))
 }
 
