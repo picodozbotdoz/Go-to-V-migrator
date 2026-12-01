@@ -683,3 +683,24 @@ pub fn (_ Level) go2v_stringer() {}
 pub fn go2v_any_anchor() []go2v.Any {
 	return [go2v.Any(Level(0))]
 }
+
+// DiscardHandler (slog.DiscardHandler) drops every record.
+@[heap]
+pub struct DiscardHandlerT {}
+
+pub fn (h &DiscardHandlerT) enabled(ctx go_context.Context, level Level) bool {
+	return false
+}
+
+pub fn (mut h DiscardHandlerT) handle(ctx go_context.Context, r Record) ! {
+}
+
+pub fn (h &DiscardHandlerT) with_attrs(attrs []Attr) Handler {
+	return &DiscardHandlerT{}
+}
+
+pub fn (h &DiscardHandlerT) with_group(name string) Handler {
+	return &DiscardHandlerT{}
+}
+
+pub const discard_handler = Handler(&DiscardHandlerT{})

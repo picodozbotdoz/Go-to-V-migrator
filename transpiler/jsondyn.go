@@ -112,6 +112,96 @@ func (p *Program) jsonDynTargets() []types.Type {
 		}
 	}
 	seen := map[string]bool{}
+	add := func(tt types.Type) {
+		if _, named := tt.(*types.Named); !named {
+			return
+		}
+		if k := tt.String(); !seen[k] {
+			seen[k] = true
+			p.jsonDyn = append(p.jsonDyn, tt)
+		}
+	}
+	// type arguments of generic function instances, per type parameter
+	tpArgs := map[*types.TypeParam][]types.Type{}
+	for _, pk := range pkgs {
+		for id, in := range pk.Info.Instances {
+			fn, ok := pk.Info.Uses[id].(*types.Func)
+			if !ok {
+				continue
+			}
+			tps := fn.Origin().Type().(*types.Signature).TypeParams()
+			for i := 0; tps != nil && i < tps.Len() && i < in.TypeArgs.Len(); i++ {
+				tpArgs[tps.At(i)] = append(tpArgs[tps.At(i)], in.TypeArgs.At(i))
+			}
+		}
+	}
+	var argsOf func(tp *types.TypeParam, depth int) []types.Type
+	argsOf = func(tp *types.TypeParam, depth int) []types.Type {
+		var out []types.Type
+		for _, a := range tpArgs[tp] {
+			if atp, ok := a.(*types.TypeParam); ok {
+				if depth < 4 {
+					out = append(out, argsOf(atp, depth+1)...)
+				}
+				continue
+			}
+			out = append(out, a)
+		}
+		return out
+	}
+	// interface-typed local sinks: the pointers stored into them
+	// (var target any = &in, with in of a type-parameter type too)
+	addStored := func(tt types.Type) {
+		switch x := tt.(type) {
+		case *types.Pointer:
+			if tp, ok := x.Elem().(*types.TypeParam); ok {
+				for _, a := range argsOf(tp, 0) {
+					add(a)
+				}
+				return
+			}
+			add(x.Elem())
+		case *types.TypeParam:
+			for _, a := range argsOf(x, 0) {
+				if pt, ok := a.(*types.Pointer); ok {
+					add(pt.Elem())
+				}
+			}
+		}
+	}
+	for _, pk := range pkgs {
+		info := pk.Info
+		for _, f := range pk.Files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					if len(x.Lhs) != len(x.Rhs) {
+						return true
+					}
+					for i, l := range x.Lhs {
+						id, ok := l.(*ast.Ident)
+						if !ok {
+							continue
+						}
+						v, _ := info.ObjectOf(id).(*types.Var)
+						if v != nil && sinks[v] && !v.IsField() {
+							addStored(info.TypeOf(x.Rhs[i]))
+						}
+					}
+				case *ast.ValueSpec:
+					if len(x.Names) != len(x.Values) {
+						return true
+					}
+					for i, id := range x.Names {
+						if v, _ := info.Defs[id].(*types.Var); v != nil && sinks[v] {
+							addStored(info.TypeOf(x.Values[i]))
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
 	for _, cl := range calls {
 		sinkArgs(cl, func(_ int, a ast.Expr) {
 			tv := cl.info.Types[a]
@@ -161,7 +251,13 @@ func (t *pkgT) jsonDynCall(data string, target ast.Expr, recv string) string {
 				continue
 			}
 			h := t.jsonUnmarshalHelper(el)
-			fmt.Fprintf(&b, "\tif %s {\n\t\tmut p := %s\n", t.ifaceTest("x", st, ct), t.ifaceExtract("x", st, ct))
+			test := t.ifaceTest("x", st, ct)
+			if t.ptrBoxName(ct) != "" && !strings.Contains(test, "||") {
+				// pointers converted inside generic bodies keep V's
+				// value index (a value target is a Go error anyway)
+				test = "(" + test + " || x.type_idx() == typeof[" + t.vType(el) + "]().idx)"
+			}
+			fmt.Fprintf(&b, "\tif %s {\n\t\tmut p := %s\n", test, t.ifaceExtract("x", st, ct))
 			arg := "mut p"
 			if jsonByRef(el) {
 				arg = "p"

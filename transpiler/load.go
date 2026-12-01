@@ -176,6 +176,7 @@ type Program struct {
 	erasedFields map[*types.Var]bool
 	errBoxFields map[*types.Var]bool
 	mono         *monoIndex
+	flow         map[string]bool // ifaceFlow cache
 	ctxt         build.Context
 	vmods        map[string]string // V module name -> import path
 	errs         []error
@@ -246,7 +247,8 @@ func (p *Program) pkgTOf(tp *types.Package) *pkgT {
 // extShims maps non-std import paths that have a hand-written V module in
 // vlib/ to that module's name (translating them needs OS facilities).
 var extShims = map[string]string{
-	"golang.org/x/sys/unix": "x_sys_unix",
+	"golang.org/x/sys/unix":  "x_sys_unix",
+	"modernc.org/sqlite/lib": "sqlite3_native",
 }
 
 func (p *Program) modeOf(bp *build.Package) pkgMode {
@@ -403,7 +405,15 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 	if pk.Mode != modeTranslate {
 		mode = parser.SkipObjectResolution
 	}
-	if src, ok := srcOverlays[bp.ImportPath]; ok {
+	src, ok := srcOverlays[bp.ImportPath]
+	if f := overlayFiles[bp.ImportPath]; f != "" {
+		b, err := fs.ReadFile(vlib, "vlib/go2v_overlays/"+f)
+		if err != nil {
+			return nil, err
+		}
+		src, ok = string(b), true
+	}
+	if ok {
 		// replaced by a small Go source (see srcOverlays)
 		names = nil
 		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, "go2v_overlay.go"), src, mode)
@@ -472,6 +482,14 @@ func init() {
 // srcOverlays replaces third-party packages by Go source written against
 // the standard library: drop-in reimplementations whose real code is
 // beyond V (unsafe/reflect-driven codecs).
+// overlayFiles are srcOverlays kept as files under vlib/go2v_overlays.
+var overlayFiles = map[string]string{
+	// a database/sql driver over the system SQLite instead of the
+	// C-to-Go translated SQLite + libc (too large for V)
+	"modernc.org/sqlite":     "modernc_sqlite.go.txt",
+	"modernc.org/sqlite/lib": "modernc_sqlite_lib.go.txt",
+}
+
 var srcOverlays = map[string]string{
 	// segmentio/encoding/json is an API-compatible fast encoding/json
 	"github.com/segmentio/encoding/json": `package json

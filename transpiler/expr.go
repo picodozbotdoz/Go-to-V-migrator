@@ -151,6 +151,13 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 		// pointers and fixed arrays convert through generated boxes so
 		// their dynamic type is distinguishable from the value form (and
 		// because V cannot box fixed arrays at all)
+		if p, ok := st.(*types.Pointer); ok && t.vType(target) == "go2v.Any" {
+			if _, tp := p.Elem().(*types.TypeParam); tp {
+				// &T: V types the operand (a generic struct's field) by
+				// the first instance; an explicit type argument does not
+				return "go2v.any_ptr[" + t.vType(p.Elem()) + "](" + s + ")"
+			}
+		}
 		if p, ok := st.(*types.Pointer); ok && hasTypeParam(p) {
 			if cvt := t.boxWrap(st, s); cvt != "" {
 				// V reuses the first instance's interface cast for a
@@ -333,6 +340,11 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if tv := t.info.Types[x.X]; tv.Type != nil {
 			if _, isSig := tv.Type.(*types.Signature); isSig {
 				// generic instantiation f[T]
+				if t.callFun != x {
+					if sig, ok := t.typeOf(x).(*types.Signature); ok {
+						return t.fnValueClosure(t.explicitInst(x.X), sig, "")
+					}
+				}
 				return t.explicitInst(x.X)
 			}
 		}
@@ -386,6 +398,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return base + "[" + idx + "]"
 	case *ast.IndexListExpr:
+		if t.callFun != x {
+			if sig, ok := t.typeOf(x).(*types.Signature); ok {
+				// V cannot use an explicitly instantiated generic fn as a value
+				return t.fnValueClosure(t.explicitInst(x.X), sig, "")
+			}
+		}
 		return t.explicitInst(x.X)
 	case *ast.SliceExpr:
 		if se, ok := ast.Unparen(x.X).(*ast.StarExpr); ok && isArrayPtr(t.typeOf(se.X)) {
@@ -715,6 +733,32 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		}
 		if strings.HasPrefix(recv, "&") {
 			recv = "(" + recv + ")" // &T{}.m() would take the address of the call
+		}
+		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal && !isCallee && !types.IsInterface(sel.Recv()) {
+			if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode != modeTranslate {
+				if sig, ok := t.typeOf(x).(*types.Signature); ok {
+					// shim method value: V rejects `x.m` when the receiver
+					// might live on the stack; bind it in a closure
+					tmp := t.tmp("mrecv")
+					t.pre = append(t.pre, "mut "+tmp+" := "+recv)
+					var ps, as []string
+					for i := 0; i < sig.Params().Len(); i++ {
+						ps = append(ps, fmt.Sprintf("a%d_ %s", i, t.paramVType(sig.Params().At(i).Type())))
+						as = append(as, fmt.Sprintf("a%d_", i))
+					}
+					call := tmp + "." + t.objName(sel.Obj()) + "(" + strings.Join(as, ", ") + ")"
+					res := t.resultString(sig)
+					body := "return " + call
+					if res == "" {
+						body = call
+					} else if strings.TrimSpace(res) == "!" {
+						body = call + "!"
+					} else if strings.HasPrefix(strings.TrimSpace(res), "!") {
+						body = "return " + call + "!"
+					}
+					return "fn [mut " + tmp + "] (" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+				}
+			}
 		}
 		return recv + "." + t.objName(sel.Obj())
 	}
@@ -1156,6 +1200,12 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 	sig, _ := ftv.Type.Underlying().(*types.Signature)
 	t.callFun = fun
 	f := t.expr(fun)
+	if strings.HasPrefix(f, "*") {
+		// V cannot call `(*p)(args)` (it reads `(*p)` then `(args)`)
+		tmp := t.tmp("fp")
+		t.pre = append(t.pre, tmp+" := "+f)
+		f = tmp
+	}
 	if isIterSeq(t.typeOf(fun)) && len(c.Args) == 1 {
 		// iter.Seq is lowered to a slice: calling it feeds yield
 		t.imports["go2v"] = true
@@ -1357,6 +1407,13 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 		}
 		s := t.valueExpr(a, pt, false)
+		if id, ok := ast.Unparen(a).(*ast.Ident); ok && pt != nil && types.IsInterface(pt) && calleeFunc(t.info, c) == nil {
+			if o := t.info.Uses[id]; o != nil && t.mutParam[o] && s == t.objName(o) {
+				// V passes a mut interface param to a fn value by address
+				t.imports["go2v"] = true
+				s = "go2v.cp(" + s + ")"
+			}
+		}
 		if pv != nil && pt != nil && hasTypeParam(pv.Type()) {
 			if _, isMap := pv.Type().Underlying().(*types.Map); isMap {
 				if _, pm := t.isPMap(pt); pm {
@@ -1514,16 +1571,26 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		return "IError(" + a + ")"
 	}
 	if p, ok := to.(*types.Pointer); ok {
+		if at, ok := p.Elem().Underlying().(*types.Array); ok && t.loweredArray(at) && isUnsafePtr(fu) {
+			// raw memory viewed as a lowered (slice) array
+			t.imports["go2v"] = true
+			return "unsafe { " + t.vType(to) + "(go2v.arr_view[" + t.elemType(at.Elem()) + "](" + stripUnsafe(a) + ", " + fmt.Sprint(at.Len()) + ")) }"
+		}
 		if _, fromPtr := fu.(*types.Pointer); fromPtr {
 			// *A -> *B between types with the same layout
 			return "unsafe { " + t.vType(to) + "(voidptr(" + stripUnsafe(a) + ")) }"
 		}
-		return "&" + t.vType(p.Elem()) + "(" + a + ")"
+		return t.vType(p) + "(" + a + ")"
 	}
 	if _, ok := tu.(*types.Signature); ok {
 		return a
 	}
 	if b, ok := tu.(*types.Basic); ok && b.Kind() == types.UnsafePointer {
+		if fp, ok := fu.(*types.Pointer); ok {
+			if at, ok := fp.Elem().Underlying().(*types.Array); ok && t.loweredArray(at) {
+				return "voidptr((" + a + ").data)" // the elements, not the V slice header
+			}
+		}
 		if fp, ok := fu.(*types.Pointer); ok {
 			if eb, ok := fp.Elem().Underlying().(*types.Basic); ok && eb.Info()&types.IsString != 0 {
 				// V: casting &string to voidptr needs unsafe
@@ -2159,7 +2226,9 @@ func (t *pkgT) keyedArray(cl *ast.CompositeLit, elem, ty types.Type, n int) stri
 	}
 	s := "[" + strings.Join(parts, ", ") + "]"
 	if n >= 0 {
-		s += "!"
+		if at, ok := ty.Underlying().(*types.Array); !ok || !t.loweredArray(at) {
+			s += "!"
+		}
 	}
 	return s
 }
@@ -2258,7 +2327,7 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	saved, savedOut, savedInd := t.fn, t.out, t.ind
 	savedPre := t.pre
 	t.pre = nil
-	caps := t.capturesOf(fl)
+	caps, capObjs := t.capturesOfObjs(fl)
 	t.fn = &funcCtx{sig: sig, result: isResultSig(sig), parent: saved}
 	t.out = &bytes.Buffer{}
 	t.ind = savedInd + 1
@@ -2379,6 +2448,9 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	if gen != "" {
 		if name := t.monoClosure(fl, caps, tps, params, t.resultString(sig), body); name != "" {
 			return name
+		}
+		if h := t.hoistGenericClosure(caps, capObjs, tps, params, t.resultString(sig), body); h != "" {
+			lit = h
 		}
 		// V instantiates a generic closure passed straight into a generic
 		// call with the callee's same-named type parameters; bind it first
@@ -2832,4 +2904,118 @@ func (t *pkgT) errBoxWrap(f *types.Var, v string) string {
 		return "go2v.ErrBox{e: " + v + "}"
 	}
 	return v
+}
+
+func isUnsafePtr(tt types.Type) bool {
+	b, ok := tt.Underlying().(*types.Basic)
+	return ok && b.Kind() == types.UnsafePointer
+}
+
+// fnValueClosure wraps callee (a V expression naming a function) in a
+// closure of signature sig, capturing caps (V capture list, may be empty).
+func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) string {
+	var ps, as []string
+	for i := 0; i < sig.Params().Len(); i++ {
+		pt := sig.Params().At(i).Type()
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			ps = append(ps, fmt.Sprintf("a%d_ ...%s", i, t.vType(pt.(*types.Slice).Elem())))
+			as = append(as, fmt.Sprintf("...a%d_", i))
+			continue
+		}
+		ps = append(ps, fmt.Sprintf("a%d_ %s", i, t.paramVType(pt)))
+		as = append(as, fmt.Sprintf("a%d_", i))
+	}
+	call := callee + "(" + strings.Join(as, ", ") + ")"
+	res := t.resultString(sig)
+	body := "return " + call
+	switch r := strings.TrimSpace(res); {
+	case r == "":
+		body = call
+	case r == "!":
+		body = call + "!"
+	case strings.HasPrefix(r, "!"):
+		body = "return " + call + "!"
+	}
+	if caps != "" {
+		caps += " "
+	}
+	return "fn " + caps + "(" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+}
+
+// hoistGenericClosure moves a generic closure's body into a generic
+// top-level function and returns a closure that only forwards to it: V
+// renders types inside a generic closure (interface casts, multi-return
+// structs, struct literals) with its first instance's type arguments,
+// while generic function calls are instantiated per instance. Closures
+// with mut captures keep their body (their copies must persist).
+func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []string, params, res, body string) string {
+	if len(t.duckLetters) > 0 || len(caps) < len(objs) || len(caps) > len(objs)+1 {
+		return "" // (one extra: the dummy capture of capture-less closures)
+	}
+	var hps, args []string
+	for i, c := range caps[:len(objs)] {
+		if strings.HasPrefix(c, "mut ") || t.boxed[objs[i]] {
+			return ""
+		}
+		hps = append(hps, c+" "+t.vType(objs[i].Type()))
+		args = append(args, c)
+	}
+	if strings.TrimSpace(params) != "" {
+		depth := 0
+		start := 0
+		var ps []string
+		for i := 0; i < len(params); i++ {
+			switch params[i] {
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				depth--
+			case ',':
+				if depth == 0 {
+					ps = append(ps, params[start:i])
+					start = i + 1
+				}
+			}
+		}
+		ps = append(ps, params[start:])
+		for _, p := range ps {
+			p = strings.TrimSpace(p)
+			mutKw := ""
+			if strings.HasPrefix(p, "mut ") {
+				mutKw = "mut "
+				p = p[4:]
+			}
+			sp := strings.IndexByte(p, ' ')
+			if sp < 0 {
+				return ""
+			}
+			nm, ty := p[:sp], strings.TrimSpace(p[sp+1:])
+			if nm == "_" {
+				return ""
+			}
+			if strings.HasPrefix(ty, "...") {
+				args = append(args, "..."+nm)
+			} else {
+				args = append(args, mutKw+nm)
+			}
+		}
+		hps = append(hps, params)
+	}
+	t.gcloN++
+	name := fmt.Sprintf("go2v_gclo_%d", t.gcloN)
+	gen := "[" + strings.Join(tps, ", ") + "]"
+	t.hoisted = append(t.hoisted, "fn "+name+gen+"("+strings.Join(hps, ", ")+")"+res+" {\n"+body+"}\n")
+	call := name + gen + "(" + strings.Join(args, ", ") + ")"
+	r := strings.TrimSpace(res)
+	switch {
+	case r == "":
+	case r == "!" || r == "?":
+		call += r
+	case strings.HasPrefix(r, "!") || strings.HasPrefix(r, "?"):
+		call = "return " + call + r[:1]
+	default:
+		call = "return " + call
+	}
+	ind := strings.Repeat("\t", t.ind)
+	return "fn " + capList(caps) + gen + " (" + params + ")" + res + " {\n" + ind + "\t" + call + "\n" + ind + "}"
 }

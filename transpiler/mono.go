@@ -105,6 +105,11 @@ func tparamsIn(tt types.Type, out map[*types.TypeParam]bool) {
 		for i := 0; i < x.TypeArgs().Len(); i++ {
 			tparamsIn(x.TypeArgs().At(i), out)
 		}
+		if x.TypeArgs().Len() == 0 {
+			for _, tp := range localTParams(x.Obj()) {
+				out[tp] = true
+			}
+		}
 	case *types.Signature:
 		for i := 0; i < x.Params().Len(); i++ {
 			tparamsIn(x.Params().At(i).Type(), out)
@@ -341,7 +346,19 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 		vn := t.objName(v)
 		pn := t.tmp(vn + "_p")
 		ptrOf[vn] = pn
-		b.WriteString("mut " + pn + "v := unsafe { " + vn + " }\n" + ind + pn + " := unsafe { memdup(voidptr(&" + pn + "v), int(sizeof(" + pn + "v))) }\n" + ind)
+		// V sizes a generic-typed local by the last instance: size by type
+		targ := t.vType(v.Type())
+		if strings.HasPrefix(targ, "&") {
+			targ = ""
+		} else {
+			targ = "[" + targ + "]"
+		}
+		if _, isFn := v.Type().Underlying().(*types.Signature); isFn {
+			// fn values are one pointer (V rejects fn types as type args here)
+			b.WriteString("mut " + pn + "v := unsafe { " + vn + " }\n" + ind + pn + " := unsafe { memdup(voidptr(&" + pn + "v), int(sizeof(voidptr))) }\n" + ind)
+		} else {
+			b.WriteString(pn + " := go2v.dup" + targ + "(" + vn + ")\n" + ind)
+		}
 		for i, c := range bcaps {
 			if c == vn {
 				bcaps[i] = pn

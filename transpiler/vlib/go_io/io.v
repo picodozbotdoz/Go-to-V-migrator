@@ -8,6 +8,8 @@ pub const eof = error('EOF')
 
 pub const err_short_write = error('short write')
 
+pub const err_short_buffer = error('short buffer')
+
 pub const err_unexpected_eof = error('unexpected EOF')
 
 pub const err_no_progress = error('multiple Read calls return no data or error')

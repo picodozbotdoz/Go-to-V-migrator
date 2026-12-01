@@ -534,7 +534,12 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 		if _, done := t.helpers[name]; !done {
 			t.addHelper(name, "")
 			arg := t.vType(tt)
-			body := fmt.Sprintf("fn %s(a %s) string {\n\tmut parts := []string{}\n\tfor x in a {\n\t\tparts << %s\n\t}\n\treturn '[' + parts.join(' ') + ']'\n}\n", name, arg, t.fmtOf("x", elem, verb, plus, f))
+			sig := "(a " + arg + ")"
+			if _, anon := types.Unalias(elem).(*types.Struct); anon {
+				// foreign anonymous struct elements are another module's Anon type
+				sig = "[A](a A)"
+			}
+			body := fmt.Sprintf("fn %s%s string {\n\tmut parts := []string{}\n\tfor x in a {\n\t\tparts << %s\n\t}\n\treturn '[' + parts.join(' ') + ']'\n}\n", name, sig, t.fmtOf("x", elem, verb, plus, f))
 			t.helpers[name] = body
 		}
 		return name + "(" + x + ")"
@@ -604,7 +609,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				joined = "[" + strings.Join(parts, ", ") + "].join(' ')"
 			}
 			body := fmt.Sprintf("fn %s(s_ %s) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, t.vType(tt), joined)
-			if _, named := tt.(*types.Named); !named {
+			if _, named := types.Unalias(tt).(*types.Named); !named {
 				// anonymous structs: each module hoists its own Anon struct,
 				// so a foreign struct's field holds a different V type
 				body = fmt.Sprintf("fn %s[S](s_ S) string {\n\tmut s := unsafe { s_ }\n\treturn '{' + %s + '}'\n}\n", name, joined)
@@ -665,7 +670,7 @@ func (t *pkgT) fmtHelperName(tt types.Type, verb rune, plus bool, f fmtFlags) st
 	if k := f.key(); k != "" {
 		suffix += "_" + k
 	}
-	return "go2v_fmt_" + mangle(t.vType(tt)) + "_" + suffix
+	return "go2v_fmt_" + mangle(strings.ReplaceAll(t.vType(tt), ".", "0")) + "_" + suffix
 }
 
 // anyBasicKinds lists the basic Go types an empty interface can hold.
@@ -947,7 +952,7 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 		}
 		hdr := goTypeName(tt)
 		if byteElem {
-			if _, named := tt.(*types.Named); !named {
+			if _, named := types.Unalias(tt).(*types.Named); !named {
 				// Go's %#v spells plain byte slices as []byte (unlike %T's []uint8)
 				hdr = "[]byte"
 			}

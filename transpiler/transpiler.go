@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -48,6 +49,7 @@ type pkgT struct {
 	helpers      map[string]string
 	helperNm     []string
 	hoisted      []string  // hoisted local type declarations
+	gcloN        int       // hoisted generic closure bodies
 	skippedSpans []posSpan // dropped top-level specs and funcs: their expressions need no helpers
 	spansSorted  bool
 	duckLetters  map[types.Object]string   // duck params -> their type parameter (isDuckParam)
@@ -466,6 +468,18 @@ func (t *pkgT) assemble() *Result {
 				fmt.Fprintf(&hdr, "import %s\n", k)
 			}
 		}
+		for _, is := range f.Imports {
+			// side-effect imports (`import _ "pkg"`): keep the module so
+			// its init runs (database/sql drivers register there)
+			if is.Name == nil || is.Name.Name != "_" {
+				continue
+			}
+			ip, _ := strconv.Unquote(is.Path.Value)
+			if pk := t.prog.byPath[ip]; pk != nil && pk.VMod != "" && !imps[pk.VMod] {
+				imps[pk.VMod] = true
+				fmt.Fprintf(&hdr, "import %s as _\n", pk.VMod)
+			}
+		}
 		if len(t.fileImps[f]) > 0 {
 			hdr.WriteString("\n")
 		}
@@ -578,6 +592,10 @@ func stmtStartFix(s string) string {
 	if j > 1 && j+1 < len(s) && s[j+1] == '.' && isIdentLike(s[1:j]) && !strings.Contains(s[1:j], ".") {
 		return s[1:j] + s[j+1:]
 	}
+	if !strings.Contains(s, ":=") && !strings.Contains(s, "\n") && !strings.HasSuffix(s, "{") {
+		// otherwise V continues the previous line as a call: `x.f\n(y)...`
+		return "{ " + s + " }"
+	}
 	return s
 }
 
@@ -637,6 +655,12 @@ func (t *pkgT) packageInit() string {
 		b.WriteString("\t" + l + "\n")
 	}
 	for _, l := range t.ifaceHookInits() {
+		b.WriteString("\t" + l + "\n")
+	}
+	for _, l := range t.genericMethodKeepAlive() {
+		b.WriteString("\t" + l + "\n")
+	}
+	for _, l := range t.anyCastKeepAlive() {
 		b.WriteString("\t" + l + "\n")
 	}
 	done := map[types.Object]bool{}
@@ -766,6 +790,12 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			for _, n := range f.Names {
 				ps = append(ps, tpName(t.info.Defs[n].Type().(*types.TypeParam)))
 			}
+		}
+		tparams = "[" + strings.Join(ps, ", ") + "]"
+	} else if tps := localTParams(obj); len(tps) > 0 {
+		var ps []string
+		for _, tp := range tps {
+			ps = append(ps, tpName(tp))
 		}
 		tparams = "[" + strings.Join(ps, ", ") + "]"
 	}
@@ -1539,6 +1569,15 @@ func (t *pkgT) emitLocalVarSpec(vs *ast.ValueSpec) {
 func (t *pkgT) defineLine(obj types.Object, val string) string {
 	if t.boxed[obj] {
 		t.boxDeclared[obj] = true
+		tps := map[*types.TypeParam]bool{}
+		tparamsIn(obj.Type(), tps)
+		if len(tps) > 0 {
+			// V instantiates a generic struct literal inside a generic
+			// closure for its first instance only; a generic fn call
+			// is instantiated for each
+			t.imports["go2v"] = true
+			return "mut " + t.objName(obj) + " := go2v.new_cell[" + t.elemType(obj.Type()) + "](" + val + ")"
+		}
 		return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{v: " + val + "}"
 	}
 	return t.mutKw(obj) + t.objName(obj) + " := " + val
@@ -1737,6 +1776,12 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	}
 	if name == "main" && sig.Recv() == nil {
 		pub = ""
+		if t.pkg.Name() == "main" {
+			// Go ends the process when main returns; V would wait in exit
+			// handlers while goroutine threads still run on freed state
+			t.imports["go2v"] = true
+			copies = append(copies, "defer { go2v.main_exit() }")
+		}
 	}
 	if sig.Recv() != nil {
 		if fname, ok := t.pmapMethodFunc(obj); ok {
@@ -1901,8 +1946,12 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 			// &[]u8 in V, breaking by-value uses
 			cp := t.copyName(name)
 			parts = append(parts, "mut "+cp+" "+typ)
-			copies = append(copies, fmt.Sprintf("mut %s := %s{}", name, typ))
-			copies = append(copies, fmt.Sprintf("%s = unsafe { %s }", name, cp))
+			if types.IsInterface(ty) {
+				copies = append(copies, fmt.Sprintf("mut %s := %s", name, cp)) // interfaces cannot be instantiated empty
+			} else {
+				copies = append(copies, fmt.Sprintf("mut %s := %s{}", name, typ))
+				copies = append(copies, fmt.Sprintf("%s = unsafe { %s }", name, cp))
+			}
 		case forced:
 			parts = append(parts, "mut "+name+" "+typ)
 		case t.copyParm[v]:
@@ -2518,3 +2567,150 @@ func duckTP(sig *types.Signature, i int) string {
 // posSpan is a source range (a struct, not [2]token.Pos: the self-hosted V
 // build mis-compiles swaps of fixed-array elements in sort helpers).
 type posSpan struct{ lo, hi token.Pos }
+
+// anyCastKeepAlive boxes a zero value of each non-struct named type with
+// methods into go2v.Any: V's interface-to-Any cast (I_X_as_I_Any) calls
+// every implementer's Any cast, but only emits those some code uses
+// (missing for e.g. uuid.UUID as a driver.Valuer).
+func (t *pkgT) anyCastKeepAlive() []string {
+	var out []string
+	sc := t.pkg.Scope()
+	for _, n := range sc.Names() {
+		tn, ok := sc.Lookup(n).(*types.TypeName)
+		if !ok || tn.IsAlias() || skipFuncs[t.pkg.Path()+"."+n] {
+			continue
+		}
+		nt, ok := tn.Type().(*types.Named)
+		if !ok || nt.TypeParams().Len() > 0 || nt.NumMethods() == 0 {
+			continue
+		}
+		switch u := nt.Underlying().(type) {
+		case *types.Basic:
+		case *types.Slice:
+		case *types.Array:
+			if !t.loweredArray(u) {
+				continue
+			}
+		default:
+			continue
+		}
+		if _, pm := t.isPMap(nt); pm {
+			continue
+		}
+		t.imports["go2v"] = true
+		z := t.zeroValue(nt)
+		if vt := t.vType(nt); !strings.HasPrefix(z, vt+"(") {
+			z = vt + "(" + z + ")"
+		}
+		out = append(out, "{", "\tka := "+z, "\t_ = go2v.Any(ka)", "}")
+	}
+	return out
+}
+
+// genericMethodKeepAlive takes a method value of every method of each
+// concrete instance of this package's generic structs: V emits interface
+// adapters for every instance that implements an interface but
+// instantiates only the methods some code calls on that instance
+// (mcp.ClientRequest[*CreateMessageParams].GetSession was missing).
+func (t *pkgT) genericMethodKeepAlive() []string {
+	vis := t.visiblePkgs()
+	nameable := func(tt types.Type) bool {
+		ok := true
+		var walk func(tt types.Type, d int)
+		walk = func(tt types.Type, d int) {
+			if !ok || d > 6 {
+				ok = false
+				return
+			}
+			switch x := tt.(type) {
+			case *types.Basic:
+			case *types.Pointer:
+				walk(x.Elem(), d+1)
+			case *types.Slice:
+				walk(x.Elem(), d+1)
+			case *types.Map:
+				walk(x.Key(), d+1)
+				walk(x.Elem(), d+1)
+			case *types.Named:
+				o := x.Obj()
+				if o.Pkg() == nil || hasTypeParam(x) || o.Parent() != o.Pkg().Scope() {
+					ok = false
+					return
+				}
+				if o.Pkg() != t.pkg && (!vis[o.Pkg()] || !o.Exported()) {
+					ok = false
+					return
+				}
+				for i := 0; i < x.TypeArgs().Len(); i++ {
+					walk(x.TypeArgs().At(i), d+1)
+				}
+			default:
+				ok = false
+			}
+		}
+		walk(tt, 0)
+		return ok
+	}
+	seen := map[string]bool{}
+	var keys []string
+	lines := map[string][]string{}
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeTranslate || pk.Info == nil {
+			continue
+		}
+		for _, in := range pk.Info.Instances {
+			nt, ok := in.Type.(*types.Named)
+			if !ok || nt.Obj().Pkg() != t.pkg || nt.Obj().Parent() != t.pkg.Scope() || nt.Origin().NumMethods() == 0 {
+				continue
+			}
+			if _, st := nt.Underlying().(*types.Struct); !st || !nameable(nt) {
+				continue
+			}
+			if _, pm := t.isPMap(nt); pm {
+				continue
+			}
+			vt := t.vType(nt)
+			if seen[vt] {
+				continue
+			}
+			seen[vt] = true
+			keys = append(keys, vt)
+			// method values alone do not make V emit the instance: calls
+			// (never run) do for parameterless methods
+			ls := []string{"{", "\tmut ka := &" + vt + "{}", "\tif ka == unsafe { nil } {"}
+			for i := 0; i < nt.Origin().NumMethods(); i++ {
+				m := nt.Origin().Method(i)
+				if skipFuncs[t.pkg.Path()+"."+nt.Obj().Name()+"."+m.Name()] {
+					continue
+				}
+				sig := m.Type().(*types.Signature)
+				call := "ka." + t.objName(m) + "()"
+				switch {
+				case sig.Params().Len() > 0 || sig.Variadic():
+					ls = append(ls, "\t\t_ = unsafe { ka."+t.objName(m)+" }")
+					continue
+				case isResultSig(sig):
+					call += " or { panic(err) }"
+				}
+				switch n := sig.Results().Len(); {
+				case isResultSig(sig) && n == 1, n == 0:
+					ls = append(ls, "\t\t"+call)
+				case isResultSig(sig):
+					ls = append(ls, "\t\t"+strings.TrimSuffix(strings.Repeat("_, ", n-1), ", ")+" := "+call)
+				case n == 1:
+					ls = append(ls, "\t\t_ := "+call)
+				default:
+					ls = append(ls, "\t\t"+strings.TrimSuffix(strings.Repeat("_, ", n), ", ")+" := "+call)
+				}
+			}
+			ls = append(ls, "\t}", "}")
+			lines[vt] = ls
+		}
+	}
+	sort.Strings(keys)
+	var out []string
+	for _, k := range keys {
+		out = append(out, lines[k]...)
+	}
+	return out
+}

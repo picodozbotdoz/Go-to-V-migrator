@@ -1,0 +1,29 @@
+// Package sqlite3 (go2v overlay of modernc.org/sqlite/lib): the native
+// SQLite calls the modernc.org/sqlite overlay needs, implemented by the V
+// shim module sqlite3_native over the system libsqlite3. Bodies are
+// ignored (shim package).
+package sqlite3
+
+func Open(path string) (uintptr, int)                    { panic("native") }
+func Close(db uintptr) int                               { panic("native") }
+func Errmsg(db uintptr) string                           { panic("native") }
+func Changes(db uintptr) int64                           { panic("native") }
+func LastInsertRowid(db uintptr) int64                   { panic("native") }
+func Prepare(db uintptr, sql string) (uintptr, int, int) { panic("native") }
+func Finalize(st uintptr) int                            { panic("native") }
+func Step(st uintptr) int                                { panic("native") }
+func BindParameterCount(st uintptr) int                  { panic("native") }
+func BindParameterName(st uintptr, i int) string         { panic("native") }
+func BindNull(st uintptr, i int) int                     { panic("native") }
+func BindInt64(st uintptr, i int, v int64) int           { panic("native") }
+func BindDouble(st uintptr, i int, v float64) int        { panic("native") }
+func BindText(st uintptr, i int, v string) int           { panic("native") }
+func BindBlob(st uintptr, i int, v []byte) int           { panic("native") }
+func ColumnCount(st uintptr) int                         { panic("native") }
+func ColumnName(st uintptr, i int) string                { panic("native") }
+func ColumnDecltype(st uintptr, i int) string            { panic("native") }
+func ColumnType(st uintptr, i int) int                   { panic("native") }
+func ColumnInt64(st uintptr, i int) int64                { panic("native") }
+func ColumnDouble(st uintptr, i int) float64             { panic("native") }
+func ColumnText(st uintptr, i int) string                { panic("native") }
+func ColumnBlob(st uintptr, i int) []byte                { panic("native") }

@@ -3204,6 +3204,10 @@ fn os_expand_shell_name(s string) (string, int) {
 // err_not_exist is os.ErrNotExist / fs.ErrNotExist.
 pub const err_not_exist = error('file does not exist')
 
+pub const err_skip_dir = error('skip this directory')
+
+pub const err_skip_all = error('skip everything and stop the walk')
+
 pub const err_closed = error('file already closed')
 
 pub const err_exist = error('file already exists')
@@ -3351,9 +3355,34 @@ pub mut:
 	v T
 }
 
+// new_cell heap-allocates a Cell: boxes of type-parameter variables
+// (generic struct literals in generic closures only get their first instance).
+pub fn new_cell[T](v T) &Cell[T] {
+	return &Cell[T]{v: v}
+}
+
 // any_of is Any(x) for a type-parameter value (see transpiler anyFrom).
 pub fn any_of[T](x T) Any {
 	return Any(x)
+}
+
+// dup heap-copies x behind a voidptr (sized by T: V sizes a generic-typed
+// local by its last instance).
+pub fn dup[T](x T) voidptr {
+	mut c := x
+	return unsafe { memdup(voidptr(&c), int(sizeof(T))) }
+}
+
+// raw_zero is an all-zero-bytes T, for temps that are overwritten before
+// use (V cannot render a generic struct's `= none` field default).
+pub fn raw_zero[T]() T {
+	return unsafe { *(&T(vcalloc(int(sizeof(T))))) }
+}
+
+// any_ptr is Any(p) for a pointer to a type parameter: the explicit type
+// argument instantiates per T (V types `&cell.v` by the first instance).
+pub fn any_ptr[T](p &T) Any {
+	return Any(p)
 }
 
 // any_tix is x.type_idx() as a plain function (see transpiler/erased.go).
@@ -3554,4 +3583,41 @@ pub fn xml_marshal_unsupported() ![]u8 {
 pub struct ErrBox {
 pub mut:
 	e IError = IError(none)
+}
+
+fn C.getpagesize() int
+fn C.sched_yield() int
+
+pub fn getpagesize() int {
+	return C.getpagesize()
+}
+
+pub fn gosched() {
+	C.sched_yield()
+}
+
+// arr_view returns a heap slice header viewing n elements at p: Go's
+// (*[N]T)(unsafe.Pointer(p)) when [N]T is lowered to a V slice.
+pub fn arr_view[T](p voidptr, n int) voidptr {
+	mut h := &[]T{}
+	unsafe {
+		*h = array{
+			data:         p
+			len:          n
+			cap:          n
+			element_size: int(sizeof(T))
+			flags:        .noslices | .noshrink | .nogrow | .nofree
+		}
+	}
+	return voidptr(h)
+}
+
+fn C._exit(int)
+fn C.fflush(voidptr) int
+
+// main_exit ends the process when Go's main returns: other threads
+// (goroutines) are abandoned, as in Go.
+pub fn main_exit() {
+	C.fflush(unsafe { nil })
+	C._exit(0)
 }

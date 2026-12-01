@@ -43,6 +43,16 @@ func (t *pkgT) stmtList(list []ast.Stmt) {
 			}
 		}
 		t.stmt(s)
+		if _, ret := s.(*ast.ReturnStmt); ret {
+			// skip dead code up to the next label: V reads a bare
+			// `return` followed by `goto x` as returning that expression
+			for i+1 < len(list) {
+				if _, lb := list[i+1].(*ast.LabeledStmt); lb {
+					break
+				}
+				i++
+			}
+		}
 	}
 }
 
@@ -271,6 +281,11 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.EmptyStmt:
 	case *ast.SelectStmt:
 		t.emitSelect(s)
+		if selectTerminates(s) {
+			// Go: a select whose every arm terminates ends the block; V
+			// would report a missing return
+			t.p("panic('unreachable')")
+		}
 	default:
 		t.warn(s, "unsupported statement %T", s)
 		t.p("// UNSUPPORTED %T", s)
@@ -2226,7 +2241,14 @@ func containsReturn(b *ast.BlockStmt) bool {
 
 // capturesOf lists local variables referenced in n but declared outside it.
 func (t *pkgT) capturesOf(n ast.Node) []string {
+	caps, _ := t.capturesOfObjs(n)
+	return caps
+}
+
+// capturesOfObjs is capturesOf plus the captured objects, in order.
+func (t *pkgT) capturesOfObjs(n ast.Node) ([]string, []types.Object) {
 	var caps []string
+	var objs []types.Object
 	seen := map[types.Object]bool{}
 	ast.Inspect(n, func(m ast.Node) bool {
 		id, ok := m.(*ast.Ident)
@@ -2262,9 +2284,10 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 			name = "mut " + name
 		}
 		caps = append(caps, name)
+		objs = append(objs, obj)
 		return true
 	})
-	return caps
+	return caps, objs
 }
 
 // ---- select ----
@@ -2293,10 +2316,11 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 	type selArm struct {
 		cc   *ast.CommClause
 		head string
+		pre  string
 	}
 	var arms []selArm
 	for _, cc := range append(append(recv, send...), deft...) {
-		var head string
+		var head, armPre string
 		switch comm := cc.Comm.(type) {
 		case nil:
 			head = "else {"
@@ -2320,11 +2344,27 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			}
 			if lhs == nil {
 				head = "_ := <-" + cs + " {"
+			} else if lt := t.typeOf(lhs[0]); tok == token.DEFINE && lt != nil && !isBlank(lhs[0]) && isStructUnder(lt) {
+				// V miscompiles a select-declared @[heap] struct: receive
+				// into a predeclared temp and copy it in the arm
+				tmp := t.tmp("sv")
+				zv := t.zeroValue(lt)
+				if tps := (map[*types.TypeParam]bool{}); true {
+					if tparamsIn(lt, tps); len(tps) > 0 {
+						// V cannot render a generic struct's `= none` field
+						// default in a literal inside a generic fn
+						t.imports["go2v"] = true
+						zv = "go2v.raw_zero[" + t.vType(lt) + "]()"
+					}
+				}
+				prologue = append(prologue, "mut "+tmp+" := "+zv)
+				head = tmp + " = <-" + cs + " {"
+				armPre = t.lhsName(lhs[0], true) + " := " + tmp
 			} else {
 				head = t.lhsName(lhs[0], tok == token.DEFINE) + " " + tok.String() + " <-" + cs + " {"
 			}
 		}
-		arms = append(arms, selArm{cc, head})
+		arms = append(arms, selArm{cc, head, armPre})
 	}
 	for _, p := range prologue {
 		t.p("%s", p)
@@ -2334,6 +2374,11 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 		t.ind++
 		for _, a := range arms {
 			t.p("%s", a.head)
+			if a.pre != "" {
+				t.ind++
+				t.p("%s", a.pre)
+				t.ind--
+			}
 			t.block(a.cc.Body)
 			t.p("}")
 		}
@@ -2750,4 +2795,26 @@ func (t *pkgT) calleeFunc(c *ast.CallExpr) *types.Func {
 		return fn
 	}
 	return nil
+}
+
+func selectTerminates(s *ast.SelectStmt) bool {
+	if len(s.Body.List) == 0 || hasBreak(s.Body) {
+		return false
+	}
+	for _, c := range s.Body.List {
+		if !terminates(c.(*ast.CommClause).Body) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBlank(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	return ok && id.Name == "_"
+}
+
+func isStructUnder(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Struct)
+	return ok
 }

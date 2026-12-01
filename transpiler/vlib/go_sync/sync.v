@@ -355,7 +355,8 @@ pub fn (mut m Map_) range(f fn (go2v.Any, go2v.Any) bool) {
 	for sk, v in m.m {
 		sks << sk
 		vals << v
-		ks << (m.keys[sk] or { go2v.Any(go2v.Nil{}) })
+		kv := m.keys[sk] or { go2v.Any(go2v.Nil{}) }
+		ks << kv
 	}
 	m.mu.unlock()
 	for i, sk in sks {
@@ -408,4 +409,39 @@ pub fn (mut c Cond) signal() {
 
 pub fn (mut c Cond) broadcast() {
 	c.c.broadcast()
+}
+
+// compare_and_swap is Map.CompareAndSwap (values compared like keys).
+pub fn (mut m Map_) compare_and_swap(k go2v.Any, old go2v.Any, new go2v.Any) bool {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	if v := m.m[sk] {
+		if map_key(v) == map_key(old) {
+			m.m[sk] = new
+			return true
+		}
+	}
+	return false
+}
+
+// compare_and_delete is Map.CompareAndDelete.
+pub fn (mut m Map_) compare_and_delete(k go2v.Any, old go2v.Any) bool {
+	m.mu.lock()
+	defer {
+		m.mu.unlock()
+	}
+	m.ensure()
+	sk := map_key(k)
+	if v := m.m[sk] {
+		if map_key(v) == map_key(old) {
+			m.m.delete(sk)
+			m.keys.delete(sk)
+			return true
+		}
+	}
+	return false
 }

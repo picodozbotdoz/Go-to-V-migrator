@@ -537,3 +537,56 @@ pub fn compare_and_swap_int64(addr &i64, old i64, new i64) bool {
 	}
 	return false
 }
+
+pub fn load_uintptr(addr &usize) usize {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	return unsafe { *addr }
+}
+
+pub fn store_uintptr(addr &usize, v usize) {
+	atomic_mu.lock()
+	unsafe {
+		*addr = v
+	}
+	atomic_mu.unlock()
+}
+
+pub fn add_uintptr(addr &usize, delta usize) usize {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		*addr += delta
+	}
+	return unsafe { *addr }
+}
+
+pub fn swap_uintptr(addr &usize, v usize) usize {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	old := unsafe { *addr }
+	unsafe {
+		*addr = v
+	}
+	return old
+}
+
+pub fn compare_and_swap_uintptr(addr &usize, old usize, new usize) bool {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	if unsafe { *addr } == old {
+		unsafe {
+			*addr = new
+		}
+		return true
+	}
+	return false
+}
