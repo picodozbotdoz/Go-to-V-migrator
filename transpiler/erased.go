@@ -16,6 +16,8 @@ import (
 func (p *Program) erasedField(f *types.Var) bool {
 	if p.erasedFields == nil {
 		p.erasedFields = map[*types.Var]bool{}
+		p.errBoxFields = map[*types.Var]bool{}
+		errT := types.Universe.Lookup("error").Type()
 		for _, pk := range p.Pkgs {
 			if pk.Mode != modeTranslate || pk.Types == nil {
 				continue
@@ -36,6 +38,9 @@ func (p *Program) erasedField(f *types.Var) bool {
 				}
 				for i := 0; i < st.NumFields(); i++ {
 					fv := st.Field(i)
+					if types.Identical(fv.Type(), errT) {
+						p.errBoxFields[fv] = true
+					}
 					if _, isPtr := fv.Type().(*types.Pointer); isPtr && cyclicInst(fv.Type(), nt.Origin(), false, map[types.Type]bool{}) {
 						p.erasedFields[fv] = true
 					}
@@ -44,6 +49,14 @@ func (p *Program) erasedField(f *types.Var) bool {
 		}
 	}
 	return p.erasedFields[f.Origin()]
+}
+
+// errBoxField: an `error` field of a generic struct. V mis-generates its
+// `= none` default when the struct is instantiated from another module
+// (InvalidType in C), so it is stored as go2v.ErrBox and accessed via `.e`.
+func (p *Program) errBoxField(f *types.Var) bool {
+	p.erasedField(f)
+	return p.errBoxFields[f.Origin()]
 }
 
 // cyclicInst reports whether tt holds an instance of another generic type

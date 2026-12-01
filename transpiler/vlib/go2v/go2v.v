@@ -3512,3 +3512,9 @@ pub fn xml_unsupported() ! {
 pub fn xml_marshal_unsupported() ![]u8 {
 	return error('go2v: encoding/xml is not supported')
 }
+
+// ErrBox holds an `error` field of a generic struct (see errBoxField).
+pub struct ErrBox {
+pub mut:
+	e IError = IError(none)
+}

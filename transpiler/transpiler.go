@@ -1081,6 +1081,10 @@ func (t *pkgT) emitStructFields(st *types.Struct) {
 			t.p("%s voidptr // %s", fn, t.vType(f.Type()))
 			continue
 		}
+		if t.prog.errBoxField(f) {
+			t.p("%s go2v.ErrBox", fn)
+			continue
+		}
 		t.p("%s %s%s", fn, t.vType(f.Type()), def)
 	}
 	t.ind--

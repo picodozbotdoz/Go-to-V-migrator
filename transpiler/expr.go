@@ -670,6 +670,9 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 		if fv, ok := sel.Obj().(*types.Var); ok && !t.lvalue && t.prog.erasedField(fv) {
 			return "go2v.ptr_from[" + t.vType(sel.Type()) + "](" + t.expr(x.X) + "." + t.objName(fv) + ")"
 		}
+		if fv, ok := sel.Obj().(*types.Var); ok && t.prog.errBoxField(fv) {
+			return t.expr(x.X) + "." + t.objName(fv) + ".e"
+		}
 		return t.expr(x.X) + "." + t.objName(sel.Obj())
 	}
 	if sel != nil && sel.Kind() == types.MethodExpr && t.callFun != x {
@@ -1923,11 +1926,11 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 			if kv, ok := el.(*ast.KeyValueExpr); ok {
 				key := kv.Key.(*ast.Ident)
 				f := t.info.Uses[key].(*types.Var)
-				parts = append(parts, t.objName(f)+": "+t.fieldValue(kv.Value, f.Type()))
+				parts = append(parts, t.objName(f)+": "+t.errBoxWrap(f, t.fieldValue(kv.Value, f.Type())))
 				continue
 			}
 			f := u.Field(i)
-			parts = append(parts, t.objName(f)+": "+t.fieldValue(el, f.Type()))
+			parts = append(parts, t.objName(f)+": "+t.errBoxWrap(f, t.fieldValue(el, f.Type())))
 		}
 		shadow := t.embedShadowed(u)
 		hasFn := false
@@ -2038,9 +2041,10 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 					ks += ", "
 					vs += ", "
 				}
-				if kvT := t.vType(pm.Key()); kvT == "string" && i > 0 {
-					// only the first element types the array (V mis-emits
-					// `volatilestring` for repeated string() casts)
+				if kvT := t.vType(pm.Key()); kvT == "string" {
+					// no casts: V mis-emits `volatilestring` for repeated
+					// string() casts, and a cast first key forces C temps that
+					// corrupt the value array's temps (`volatilego2v__Any`)
 					ks += t.elemValue(kv.Key, pm.Key())
 				} else {
 					ks += kvT + "(" + t.elemValue(kv.Key, pm.Key()) + ")"
@@ -2756,4 +2760,11 @@ func (t *pkgT) duckTypeArgs(fun ast.Expr, c *ast.CallExpr) string {
 		}
 	}
 	return out
+}
+
+func (t *pkgT) errBoxWrap(f *types.Var, v string) string {
+	if t.prog.errBoxField(f) {
+		return "go2v.ErrBox{e: " + v + "}"
+	}
+	return v
 }
