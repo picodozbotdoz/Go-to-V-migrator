@@ -188,6 +188,32 @@ func (p *Program) jsonDynTargets() []types.Type {
 							addStored(info.TypeOf(x.Rhs[i]))
 						}
 					}
+				case *ast.CompositeLit:
+					// prototype tables (map[string]any{"k": T{}}) feeding
+					// reflect.New(reflect.TypeOf(proto)).Interface()
+					if !importsReflect(pk) {
+						return true
+					}
+					var elem types.Type
+					switch u := info.TypeOf(x).Underlying().(type) {
+					case *types.Map:
+						elem = u.Elem()
+					case *types.Slice:
+						elem = u.Elem()
+					}
+					if elem == nil || !types.IsInterface(elem) {
+						return true
+					}
+					for _, e := range x.Elts {
+						if kv, ok := e.(*ast.KeyValueExpr); ok {
+							e = kv.Value
+						}
+						if cl, ok := ast.Unparen(e).(*ast.CompositeLit); ok {
+							if _, st := info.TypeOf(cl).Underlying().(*types.Struct); st {
+								add(info.TypeOf(cl))
+							}
+						}
+					}
 				case *ast.ValueSpec:
 					if len(x.Names) != len(x.Values) {
 						return true
@@ -275,4 +301,14 @@ func (t *pkgT) jsonDynCall(data string, target ast.Expr, recv string) string {
 		return name + "(mut " + recv + ", " + t.expr(target) + ")"
 	}
 	return name + "(" + data + ", " + t.expr(target) + ")"
+}
+
+// importsReflect reports whether pk imports package reflect.
+func importsReflect(pk *Package) bool {
+	for _, im := range pk.Types.Imports() {
+		if im.Path() == "reflect" {
+			return true
+		}
+	}
+	return false
 }

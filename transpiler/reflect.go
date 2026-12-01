@@ -364,6 +364,11 @@ func (t *pkgT) idxOf(tt types.Type) string {
 	if vt == "rune" {
 		vt = "i32"
 	}
+	// reference maps sit in interfaces under their value index
+	vt = strings.TrimPrefix(vt, "&go2v.PMap[")
+	if vt != t.vType(tt) && vt != "i32" {
+		vt = "go2v.PMap[" + vt
+	}
 	return "typeof[" + vt + "]().idx"
 }
 
@@ -461,7 +466,8 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 	case *types.Map:
 		f("key_idx: %s", t.fieldIdx(u.Key()))
 		f("elem_idx: %s", t.fieldIdx(u.Elem()))
-		if strings.HasPrefix(vt, "map[") {
+		_, named := tt.(*types.Named)
+		if strings.HasPrefix(vt, "map[") || (named && strings.HasPrefix(t.vType(u), "map[")) {
 			// concrete bodies: V mis-instantiates generic helpers taking
 			// map[K]V when several map types share K or V
 			kt, et := t.vType(u.Key()), t.vType(u.Elem())
@@ -470,7 +476,17 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 			f("map_set: fn (m voidptr, k voidptr, v voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm[go_reflect.load[%s](k)] = go_reflect.load[%s](v)\n\t\t\tgo_reflect.store[%s](m, mm) }", vt, kt, et, vt)
 			f("map_del: fn (m voidptr, k voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm.delete(go_reflect.load[%s](k))\n\t\t\tgo_reflect.store[%s](m, mm) }", vt, kt, vt)
 			f("map_keys: fn (m voidptr) []voidptr { mm := go_reflect.load[%s](m)\n\t\t\tmut out := []voidptr{}\n\t\t\tfor k, _ in mm { kp := unsafe { malloc(int(sizeof(%s))) }\n\t\t\t\tgo_reflect.store[%s](kp, k)\n\t\t\t\tout << kp }\n\t\t\treturn out }", vt, kt, kt)
-			f("map_new: fn (m voidptr) { go_reflect.store[%s](m, %s{}) }", vt, vt)
+			f("map_new: fn (m voidptr) { go_reflect.store[%s](m, %s(%s{})) }", vt, vt, t.vType(u))
+		} else if pm, ok := t.isPMap(tt); ok && strings.HasPrefix(vt, "&go2v.PMap[") {
+			// reference maps: the slot holds the &PMap pointer
+			kt, et := t.vType(pm.Key()), t.vType(pm.Elem())
+			zero := t.zeroValue(pm.Elem())
+			f("map_len: fn (m voidptr) int { mm := go_reflect.load[%s](m)\n\t\t\treturn mm.len() }", vt)
+			f("map_get: fn (m voidptr, k voidptr, o voidptr) bool { mm := go_reflect.load[%s](m)\n\t\t\tval, ok := mm.lookup(go_reflect.load[%s](k), %s)\n\t\t\tif ok { go_reflect.store[%s](o, val) }\n\t\t\treturn ok }", vt, kt, zero, et)
+			f("map_set: fn (m voidptr, k voidptr, v voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tif isnil(mm) { mm = %s\n\t\t\t\tgo_reflect.store[%s](m, mm) }\n\t\t\tmm.set(go_reflect.load[%s](k), go_reflect.load[%s](v)) }", vt, t.pmapNew(pm), vt, kt, et)
+			f("map_del: fn (m voidptr, k voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm.delete(go_reflect.load[%s](k)) }", vt, kt)
+			f("map_keys: fn (m voidptr) []voidptr { mm := go_reflect.load[%s](m)\n\t\t\tmut out := []voidptr{}\n\t\t\tfor k in mm.key_list() { kp := unsafe { malloc(int(sizeof(%s))) }\n\t\t\t\tgo_reflect.store[%s](kp, k)\n\t\t\t\tout << kp }\n\t\t\treturn out }", vt, kt, kt)
+			f("map_new: fn (m voidptr) { go_reflect.store[%s](m, %s) }", vt, t.pmapNew(pm))
 		}
 	case *types.Struct:
 		if t.translatedLayout(tt) && u.NumFields() > 0 {

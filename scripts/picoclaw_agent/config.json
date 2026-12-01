@@ -1,0 +1,6 @@
+{
+  "version": 3,
+  "agents": {"defaults": {"workspace": "WS", "restrict_to_workspace": true, "model_name": "mock",
+    "max_tokens": 1024, "max_tool_iterations": 5, "max_llm_retries": 0}},
+  "model_list": [{"model_name": "mock", "model": "openai/mock-1", "api_keys": ["sk-test"], "api_base": "http://127.0.0.1:18080/v1"}]
+}
