@@ -1562,6 +1562,15 @@ func (t *pkgT) emitLocalVarSpec(vs *ast.ValueSpec) {
 func (t *pkgT) defineLine(obj types.Object, val string) string {
 	if t.boxed[obj] {
 		t.boxDeclared[obj] = true
+		tps := map[*types.TypeParam]bool{}
+		tparamsIn(obj.Type(), tps)
+		if len(tps) > 0 {
+			// V instantiates a generic struct literal inside a generic
+			// closure for its first instance only; a generic fn call
+			// is instantiated for each
+			t.imports["go2v"] = true
+			return "mut " + t.objName(obj) + " := go2v.new_cell[" + t.elemType(obj.Type()) + "](" + val + ")"
+		}
 		return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{v: " + val + "}"
 	}
 	return t.mutKw(obj) + t.objName(obj) + " := " + val

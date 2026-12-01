@@ -3355,6 +3355,12 @@ pub mut:
 	v T
 }
 
+// new_cell heap-allocates a Cell: boxes of type-parameter variables
+// (generic struct literals in generic closures only get their first instance).
+pub fn new_cell[T](v T) &Cell[T] {
+	return &Cell[T]{v: v}
+}
+
 // any_of is Any(x) for a type-parameter value (see transpiler anyFrom).
 pub fn any_of[T](x T) Any {
 	return Any(x)
