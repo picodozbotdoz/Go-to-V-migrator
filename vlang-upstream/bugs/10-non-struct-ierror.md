@@ -5,6 +5,7 @@
 | Area | cgen: IError |
 | V 0.5.2 (7647ce1, pinned in CI) | Reproduces |
 | V master 951e940 (2026-12-01) | **Still present on master 951e940** (now a run-time panic) |
+| Upstream | [vlang/v#33164](https://github.com/vlang/v/issues/33164) |
 | Repro | [`repros/10-alias-ierror.v`](../repros/10-alias-ierror.v) |
 
 A type alias such as `type Code = int` with `msg()` and `code()` methods passes the checker as an `IError`, but V 0.5.2 generates C that names an undeclared `main__Code` in the IError union. On current master the program compiles but `err.msg()` panics at run time.
@@ -50,9 +51,9 @@ master 951e940: V panic: interface method IError.msg not implemented
 
 Non-struct types that implement `error` are boxed in a generated `<T>ErrBox` struct (`transpiler/transpiler.go`, commit e63bce5).
 
-### Draft upstream issue
+### Upstream issue
 
-Not filed yet. Searched vlang/v issues on 2026-12-01 and found no duplicate.
+Filed as [vlang/v#33164](https://github.com/vlang/v/issues/33164) on 2026-12-01 (no duplicate found). Text as filed:
 
 **Title:** Non-struct type implementing IError: C error on 0.5.2, `IError.msg not implemented` panic on master
 

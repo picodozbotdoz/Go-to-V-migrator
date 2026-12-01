@@ -5,9 +5,7 @@ Bugs in the V compiler and vlib that go2v ran into while transpiling itself and 
 Every repro was run on 2026-12-01 against:
 
 - **V 0.5.2 (7647ce1)**, the version pinned in CI (`.github/workflows/ci.yml`). All 23 reproduce.
-- **V master 951e940**, built from source the same day. 21 of 23 are fixed there; **#10 and #23 still reproduce** and have draft upstream issues in their files.
-
-Nothing has been filed on github.com/vlang/v yet.
+- **V master 951e940**, built from source the same day. 21 of 23 are fixed there; **#10 and #23 still reproduce**; they are filed upstream as [vlang/v#33164](https://github.com/vlang/v/issues/33164) and [vlang/v#33165](https://github.com/vlang/v/issues/33165).
 
 Re-check all repros with another V: `repros/check.sh /path/to/v` (or `repros/check.sh /path/to/v 07 10` for some).
 

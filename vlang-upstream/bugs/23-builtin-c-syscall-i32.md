@@ -5,6 +5,7 @@
 | Area | vlib/builtin: C declarations |
 | V 0.5.2 (7647ce1, pinned in CI) | Reproduces |
 | V master 951e940 (2026-12-01) | **Still present on master 951e940** |
+| Upstream | [vlang/v#33165](https://github.com/vlang/v/issues/33165) |
 | Repro | [`repros/23-syscall-i32.c.v`](../repros/23-syscall-i32.c.v) |
 
 `vlib/builtin/cfns.c.v` declares `fn C.syscall(number i32, va ...voidptr) i32`. C's `syscall()` returns `long`, so results such as addresses from `SYS_mmap` are truncated to 32 bits (and negative). Redeclaring it in user code with `i64` works, which shows the builtin declaration is the problem.
@@ -42,9 +43,9 @@ A 64-bit address (e.g. 140680214765568), type i64
 
 `transpiler/vlib/go_syscall/syscall.v` calls `i64(C.syscall(...))`, which still truncates: the go2v shim should declare its own wrapper returning i64 (follow-up).
 
-### Draft upstream issue
+### Upstream issue
 
-Not filed yet. Searched vlang/v issues on 2026-12-01 and found no duplicate.
+Filed as [vlang/v#33165](https://github.com/vlang/v/issues/33165) on 2026-12-01 (no duplicate found). Text as filed:
 
 **Title:** builtin declares `C.syscall` as returning i32; 64-bit results are truncated
 
