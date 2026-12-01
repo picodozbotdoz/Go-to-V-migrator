@@ -531,6 +531,9 @@ func labelName(name string) string {
 		"signed", "unsigned", "auto", "sizeof", "typedef", "inline", "restrict":
 		n += "_"
 	}
+	if n != "" && n[0] >= '0' && n[0] <= '9' {
+		n = "l" + n // ccgo labels like _4 snake to 4_
+	}
 	return n
 }
 

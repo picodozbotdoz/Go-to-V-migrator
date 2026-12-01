@@ -43,6 +43,16 @@ func (t *pkgT) stmtList(list []ast.Stmt) {
 			}
 		}
 		t.stmt(s)
+		if _, ret := s.(*ast.ReturnStmt); ret {
+			// skip dead code up to the next label: V reads a bare
+			// `return` followed by `goto x` as returning that expression
+			for i+1 < len(list) {
+				if _, lb := list[i+1].(*ast.LabeledStmt); lb {
+					break
+				}
+				i++
+			}
+		}
 	}
 }
 

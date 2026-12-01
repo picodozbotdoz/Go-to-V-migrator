@@ -578,6 +578,10 @@ func stmtStartFix(s string) string {
 	if j > 1 && j+1 < len(s) && s[j+1] == '.' && isIdentLike(s[1:j]) && !strings.Contains(s[1:j], ".") {
 		return s[1:j] + s[j+1:]
 	}
+	if !strings.Contains(s, ":=") && !strings.Contains(s, "\n") && !strings.HasSuffix(s, "{") {
+		// otherwise V continues the previous line as a call: `x.f\n(y)...`
+		return "{ " + s + " }"
+	}
 	return s
 }
 

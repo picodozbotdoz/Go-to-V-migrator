@@ -84,6 +84,9 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		return t.objName(obj) + t.typeArgs(x)
 	case *types.Pointer:
+		if _, isSig := x.Elem().(*types.Signature); isSig {
+			return "&" + t.elemType(x.Elem()) // `&fn (..)(p)` misparses
+		}
 		_, isSl := x.Elem().(*types.Slice)
 		_, isArr := x.Elem().(*types.Array)
 		if isSl || isArr {

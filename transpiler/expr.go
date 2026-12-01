@@ -1156,6 +1156,12 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 	sig, _ := ftv.Type.Underlying().(*types.Signature)
 	t.callFun = fun
 	f := t.expr(fun)
+	if strings.HasPrefix(f, "*") {
+		// V cannot call `(*p)(args)` (it reads `(*p)` then `(args)`)
+		tmp := t.tmp("fp")
+		t.pre = append(t.pre, tmp+" := "+f)
+		f = tmp
+	}
 	if isIterSeq(t.typeOf(fun)) && len(c.Args) == 1 {
 		// iter.Seq is lowered to a slice: calling it feeds yield
 		t.imports["go2v"] = true
@@ -1518,7 +1524,7 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 			// *A -> *B between types with the same layout
 			return "unsafe { " + t.vType(to) + "(voidptr(" + stripUnsafe(a) + ")) }"
 		}
-		return "&" + t.vType(p.Elem()) + "(" + a + ")"
+		return t.vType(p) + "(" + a + ")"
 	}
 	if _, ok := tu.(*types.Signature); ok {
 		return a

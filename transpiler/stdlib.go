@@ -94,6 +94,7 @@ var stdFuncs = map[string]string{
 	"unsafe.SliceData":                 "go2v.slice_data($0)",
 	"unsafe.StringData":                "$0.str",
 	"unsafe.Sizeof":                    "usize(sizeof($0))",
+	"unsafe.Add":                       "voidptr(u64($0) + u64($1))",
 	"math.IsNaN":                       "math.is_nan($0)",
 	"math.IsInf":                       "math.is_inf($0, $1)",
 	"math.Hypot":                       "math.hypot($0, $1)",
