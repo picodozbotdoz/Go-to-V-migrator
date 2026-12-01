@@ -151,6 +151,15 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 		// pointers and fixed arrays convert through generated boxes so
 		// their dynamic type is distinguishable from the value form (and
 		// because V cannot box fixed arrays at all)
+		if p, ok := st.(*types.Pointer); ok && hasTypeParam(p) {
+			if cvt := t.boxWrap(st, s); cvt != "" {
+				// V reuses the first instance's interface cast for a
+				// generic box literal cast in place: cast a local instead
+				tmp := t.tmp("gbx")
+				t.pre = append(t.pre, tmp+" := "+cvt)
+				return t.vType(target) + "(" + tmp + ")"
+			}
+		}
 		if cvt := t.boxWrap(st, s); cvt != "" {
 			return t.vType(target) + "(" + cvt + ")"
 		}
@@ -482,7 +491,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 				t.addHelper(fn, "")
 				tn := tpName(tp)
 				// (T may be instantiated with an interface: no unboxing then)
-				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\t$if " + tn + " is $interface {\n\t\treturn unsafe { *(&" + tn + "(voidptr(&x))) }\n\t} $else {\n\t\tif x.type_idx() == typeof[" + tn + "]().idx {\n\t\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t\t}\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
+				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\t$if " + tn + " is $interface {\n\t\treturn unsafe { *(&" + tn + "(voidptr(&x))) }\n\t} $else {\n\t\tif x.type_idx() == typeof[" + tn + "]().idx || go2v.box_of[" + tn + ", " + t.vType(st) + "](x) {\n\t\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t\t}\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
 				t.imports["go2v"] = true
 			}
 			return fn + gen + "(" + sv + ")"
@@ -2318,6 +2327,34 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 			}
 			return true
 		})
+		// generic pointer boxes built in the closure (Box[T]{p: r}) too
+		for i := 0; ; {
+			j := strings.Index(body[i:], "Go2vPtrBox")
+			if j < 0 {
+				break
+			}
+			st := i + j
+			for st > 0 && (body[st-1] == '.' || body[st-1] == '_' || body[st-1] >= 'a' && body[st-1] <= 'z' || body[st-1] >= 'A' && body[st-1] <= 'Z' || body[st-1] >= '0' && body[st-1] <= '9') {
+				st--
+			}
+			k := i + j + len("Go2vPtrBox")
+			for k < len(body) && (body[k] == '_' || body[k] >= 'a' && body[k] <= 'z' || body[k] >= 'A' && body[k] <= 'Z' || body[k] >= '0' && body[k] <= '9') {
+				k++
+			}
+			i = k
+			if k >= len(body) || body[k] != '[' {
+				continue
+			}
+			end := matchClose(body, k, '[', ']')
+			if end < 0 {
+				continue
+			}
+			if vt := body[st : end+1]; !seenInst[vt] {
+				seenInst[vt] = true
+				savedPre = append(savedPre, "_ := unsafe { &"+vt+"(nil) }")
+			}
+			i = end + 1
+		}
 	}
 	lit := "fn " + capList(caps) + gen + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
 	t.pre = savedPre

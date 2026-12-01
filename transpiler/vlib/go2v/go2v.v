@@ -35,6 +35,25 @@ pub fn iface_id[T](x T) voidptr {
 	return p
 }
 
+// box_of reports whether interface value x holds a go2v pointer box
+// (Go2vPtrBoxX) of the pointer type T = &X: a type parameter instantiated
+// with a pointer sees the box, not &X, as the dynamic type. The box's first
+// field is the pointer, so unbox2[I, T] reads it like a held &X.
+pub fn box_of[T, I](x I) bool {
+	tn := x.type_name()
+	if !tn.contains('Go2vPtrBox') {
+		return false
+	}
+	mut en := typeof[T]().name
+	if !en.starts_with('&') || en.contains('[') {
+		return false
+	}
+	en = en[1..]
+	tm := if tn.contains('.') { tn.all_before_last('.') } else { '' }
+	em := if en.contains('.') { en.all_before_last('.') } else { '' }
+	return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
+}
+
 // mkey is the PMap key of x: field values for structs, identity otherwise.
 pub fn mkey[T](x T) string {
 	$if T is $struct {
