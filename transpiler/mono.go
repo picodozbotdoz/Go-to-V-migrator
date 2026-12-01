@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/types"
 	"sort"
@@ -375,7 +376,22 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 		for _, v := range genCaps {
 			vn := t.objName(v)
 			nn := vn + "_m"
-			bbody = ind + "\t\t" + nn + " := go2v.reint[" + replaceLetters(t.vType(v.Type()), rep) + "](" + ptrOf[vn] + ")\n" + renameIdent(bbody, vn, nn)
+			load := nn + " := go2v.reint[" + replaceLetters(t.vType(v.Type()), rep) + "](" + ptrOf[vn] + ")"
+			if fs, ok := v.Type().Underlying().(*types.Signature); ok {
+				// V mangles fn types with ! results into invalid C names
+				// when they are generic arguments: copy into a typed local
+				var ps []string
+				for i := 0; i < fs.Params().Len(); i++ {
+					pt := t.vType(fs.Params().At(i).Type())
+					if fs.Variadic() && i == fs.Params().Len()-1 {
+						pt = "..." + strings.TrimPrefix(pt, "[]")
+					}
+					ps = append(ps, fmt.Sprintf("_ %s", pt))
+				}
+				load = "mut " + nn + " := fn (" + strings.Join(ps, ", ") + ")" + t.resultString(fs) + " {\n" + ind + "\t\t\tpanic('go2v: unset')\n" + ind + "\t\t}\n" + ind + "\t\tunsafe { vmemcpy(voidptr(&" + nn + "), " + ptrOf[vn] + ", int(sizeof(voidptr))) }"
+				load = replaceLetters(load, rep)
+			}
+			bbody = ind + "\t\t" + load + "\n" + renameIdent(bbody, vn, nn)
 		}
 		b.WriteString(ind + "\t" + name + " = fn " + capList(caps) + "[" + strings.Join(tps, ", ") + "] (" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + bbody + ind + "\t}\n")
 	}
