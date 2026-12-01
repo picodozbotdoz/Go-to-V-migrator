@@ -38,7 +38,7 @@ pub fn mkey[T](x T) string {
 			} $else $if f.typ is $interface {
 				// interface fields: dynamic type + identity (V's '${fv}'
 				// emits invalid C for interface fields here)
-				s += '${fv.type_idx()}:${u64(ikey(fv)).hex()}\x1f'
+				s += '${fv.type_idx()}\x1f'
 			} $else {
 				s += '${fv}' + '\x1f'
 			}
@@ -3312,6 +3312,11 @@ pub fn pmap_plain[K, V](m &PMap[K, V]) map[K]V {
 pub struct Cell[T] {
 pub mut:
 	v T
+}
+
+// any_of is Any(x) for a type-parameter value (see transpiler anyFrom).
+pub fn any_of[T](x T) Any {
+	return Any(x)
 }
 
 // any_tix is x.type_idx() as a plain function (see transpiler/erased.go).

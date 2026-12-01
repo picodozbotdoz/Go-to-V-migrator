@@ -340,6 +340,11 @@ func (t *pkgT) idxOf(tt types.Type) string {
 // anyFrom boxes V expression s of Go type st into go2v.Any (as valueExpr).
 func (t *pkgT) anyFrom(s string, st types.Type) string {
 	t.imports["go2v"] = true
+	if _, tp := st.(*types.TypeParam); tp {
+		// V reuses one instantiation's Any(x) cast in all instances of a
+		// generic struct's method; a generic fn call instantiates per T
+		return "go2v.any_of(" + s + ")"
+	}
 	anyT := types.NewInterfaceType(nil, nil)
 	if types.IsInterface(st) {
 		if isErrorType(st) {

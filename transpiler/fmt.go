@@ -248,7 +248,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 	if _, isTP := tt.(*types.TypeParam); isTP {
 		// a type parameter's value formats by its instantiated dynamic type
 		t.imports["go2v"] = true
-		x = "go2v.Any(" + x + ")"
+		x = "go2v.any_of(" + x + ")"
 		tt = types.Universe.Lookup("any").Type()
 	}
 	if t.foreignPrivate(tt) {

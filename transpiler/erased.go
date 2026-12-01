@@ -204,3 +204,30 @@ func (t *pkgT) nestedFixedArrLit(e ast.Expr) bool {
 }
 
 var nilIfaceDefRe = regexp.MustCompile(`^[\w.]+\(((?:[\w]+\.)?Go2vNil\w*\{\})\)$`)
+
+// namedPtrDeref reports whether a value of named pointer type nt is
+// dereferenced or selected through in this package.
+func (t *pkgT) namedPtrDeref(nt types.Type) bool {
+	found := false
+	for _, f := range t.files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			var x ast.Expr
+			switch e := n.(type) {
+			case *ast.StarExpr:
+				x = e.X
+			case *ast.SelectorExpr:
+				x = e.X
+			default:
+				return true
+			}
+			if tv, ok := t.info.Types[x]; ok && !tv.IsType() && types.Identical(tv.Type, nt) {
+				found = true
+			}
+			return true
+		})
+	}
+	return found
+}

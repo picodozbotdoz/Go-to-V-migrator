@@ -794,6 +794,19 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 			// &pkg.Var of another module's __global: its address accessor
 			return "unsafe { &" + t.vType(obj.Type()) + "(" + t.modRef(obj.Pkg()) + ".go2v_g_" + t.objName(obj) + "_ptr()) }"
 		}
+		if ix, ok := ast.Unparen(x.X).(*ast.IndexExpr); ok {
+			// &[]T{v}[0]: the literal is unreachable otherwise, so a fresh
+			// heap value is equivalent (V's `&[v][0]` breaks C HEAP macros)
+			if cl, ok := ast.Unparen(ix.X).(*ast.CompositeLit); ok && len(cl.Elts) == 1 {
+				if st, ok := t.typeOf(cl).Underlying().(*types.Slice); ok {
+					if bl, ok := ix.Index.(*ast.BasicLit); ok && bl.Value == "0" {
+						if _, kv := cl.Elts[0].(*ast.KeyValueExpr); !kv {
+							return "go2v.new_val(" + t.typedFirst(t.elemValue(cl.Elts[0], st.Elem()), cl.Elts[0], st.Elem()) + ")"
+						}
+					}
+				}
+			}
+		}
 		if cl, ok := x.X.(*ast.CompositeLit); ok {
 			if ty := t.typeOf(cl); ty != nil && t.vType(ty) == "strings.Builder" {
 				// &bytes.Buffer{} / &strings.Builder{}: V's Builder is an
@@ -1454,6 +1467,10 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		if _, tp := from.(*types.TypeParam); !tp && types.IsInterface(from) && !types.Identical(from, to) {
 			return t.ifaceConv(a, from, to) // interface to interface
 		}
+		if _, tp := from.(*types.TypeParam); tp && t.vType(to) == "go2v.Any" {
+			t.imports["go2v"] = true
+			return "go2v.any_of(" + a + ")" // see anyFrom
+		}
 		return t.vType(to) + "(" + a + ")"
 	}
 	if isErrorType(to) {
@@ -1863,6 +1880,8 @@ func (t *pkgT) addrComposite(cl *ast.CompositeLit, ty types.Type) string {
 }
 
 func (t *pkgT) compositeLit(cl *ast.CompositeLit) string {
+	t.litDepth++
+	defer func() { t.litDepth-- }()
 	ty := t.info.Types[cl].Type
 	if p, ok := ty.(*types.Pointer); ok {
 		// &T elided inside slice literals
@@ -1917,9 +1936,11 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 				hasFn = true
 			}
 		}
-		if hasFn {
+		if hasFn || (t.litDepth > 1 && (t.fn != nil || t.globalCtx)) {
 			// V emits `_t->f = {...}` (invalid C) for a fixed-array field
-			// in a literal that also holds a closure: assign it afterwards
+			// in a literal that also holds a closure, and an array
+			// compound literal C rejects inside an enclosing literal:
+			// assign it afterwards
 			for _, p := range parts {
 				if strings.HasSuffix(p, "]!") {
 					if shadow == nil {
@@ -2024,7 +2045,13 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 				} else {
 					ks += kvT + "(" + t.elemValue(kv.Key, pm.Key()) + ")"
 				}
-				vs += t.elemValue(kv.Value, pm.Elem())
+				if _, lit := ast.Unparen(kv.Value).(*ast.BasicLit); lit && i == 0 && types.IsInterface(pm.Elem()) {
+					// V emits `volatileT` (no space) for a cast literal as the
+					// first element of a hoisted array literal: go through cp
+					vs += t.vType(pm.Elem()) + "(go2v.cp(" + t.expr(kv.Value) + "))"
+				} else {
+					vs += t.elemValue(kv.Value, pm.Elem())
+				}
 				if i == 0 {
 					vs = t.typedFirst(vs, kv.Value, pm.Elem())
 				}

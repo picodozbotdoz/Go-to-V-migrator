@@ -19,15 +19,17 @@ var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Inte
 
 // pkgT holds the state for translating one Go package.
 type pkgT struct {
-	prog  *Program
+	prog *Program
 	// structGeneric: emitting the fields of a generic struct
 	structGeneric bool
-	vpkg  *Package
-	fset  *token.FileSet
-	pkg   *types.Package
-	info  *types.Info
-	files []*ast.File
-	nm    *namer
+	litDepth      int  // composite literal nesting (compositeLit)
+	globalCtx     bool // rendering a module-init global's initializer
+	vpkg          *Package
+	fset          *token.FileSet
+	pkg           *types.Package
+	info          *types.Info
+	files         []*ast.File
+	nm            *namer
 
 	localTypeUsed map[string]bool
 	fnUsed        map[string]bool
@@ -865,7 +867,14 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	case *types.Signature:
 		t.p("%stype %s%s = %s", pub, name, tparams, t.vType(u))
 	default:
-		t.p("%stype %s = %s", pub, name, t.vType(u))
+		vt := t.vType(u)
+		if _, isPtr := u.(*types.Pointer); isPtr && !obj.Exported() && !t.namedPtrDeref(obj.Type()) {
+			// only converted (unsafe), never dereferenced: a voidptr alias
+			// keeps V's any == from calling the pointee's struct eq on
+			// pointers (otel telemetry sliceptr/mapptr)
+			vt = "voidptr"
+		}
+		t.p("%stype %s = %s", pub, name, vt)
 	}
 	t.p("")
 	// error implementers need code()
@@ -877,6 +886,12 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("%sstruct %s {", pub, box)
 		t.p("pub:")
 		t.p("\tv %s", name)
+		t.p("}")
+		t.p("")
+		// identity ==: V's generated eq would call the PMap struct eq on
+		// the &PMap alias (invalid C) when the box sits in an any
+		t.p("%sfn (a %s) == (b %s) bool {", pub, box, box)
+		t.p("\treturn voidptr(a.v) == voidptr(b.v)")
 		t.p("}")
 		t.p("")
 		for i := 0; i < named.NumMethods(); i++ {
@@ -1348,7 +1363,9 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 			// go:embed into string or []byte: content baked in at compile time
 			val = v
 		} else if len(vs.Values) == len(vs.Names) {
+			t.globalCtx = t.globals[obj] // pre statements go to its init helper
 			val = t.exprTo(vs.Values[i], obj.Type())
+			t.globalCtx = false
 		} else if len(vs.Values) == 0 {
 			val = t.zeroValue(obj.Type())
 		} else if tu, ok := t.typeOf(vs.Values[0]).(*types.Tuple); ok && len(vs.Values) == 1 && tu.Len() == len(vs.Names) {

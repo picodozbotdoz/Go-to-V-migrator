@@ -121,6 +121,9 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 	}
 	if _, tp := from.(*types.TypeParam); tp {
 		// a non-generic helper cannot take T; box directly
+		if toV == "go2v.Any" {
+			return "go2v.any_of(" + v + ")" // see anyFrom
+		}
 		return toV + "(" + v + ")"
 	}
 	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
