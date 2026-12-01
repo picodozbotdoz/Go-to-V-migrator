@@ -173,6 +173,7 @@ type Program struct {
 	// erasedFields: generic struct fields stored as voidptr (see erased.go)
 	erasedFields map[*types.Var]bool
 	errBoxFields map[*types.Var]bool
+	mono         *monoIndex
 	ctxt         build.Context
 	vmods        map[string]string // V module name -> import path
 	errs         []error

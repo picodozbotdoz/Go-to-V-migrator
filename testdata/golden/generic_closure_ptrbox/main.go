@@ -48,9 +48,7 @@ func main() {
 	x := newRequest[*InitParams](&InitParams{Name: "y"})
 	y := newRequest[*PingParams](&PingParams{N: 5})
 	fmt.Println(x.GetParams().(*InitParams).Name, y.GetParams().(*PingParams).N)
-	if len(fmt.Sprint()) > 0 {
-		closures()
-	}
+	closures()
 }
 
 func closures() {
@@ -59,4 +57,25 @@ func closures() {
 	ra := a.newRequest(&InitParams{Name: "x"})
 	rb := b.newRequest(&PingParams{N: 4})
 	fmt.Println(ra.GetParams().(*InitParams).Name, rb.GetParams().(*PingParams).N)
+}
+
+func mapper[A, B any](f func(A) B) func([]A) []B {
+	return func(xs []A) []B {
+		var out []B
+		for _, x := range xs {
+			out = append(out, f(x))
+		}
+		return out
+	}
+}
+
+func outer[T any](x T) string {
+	g := mapper[T, string](func(v T) string { return fmt.Sprint("<", v, ">") })
+	var xs []T
+	xs = append(xs, x, x)
+	return fmt.Sprint(g(xs))
+}
+
+func init() {
+	fmt.Println(outer(3), outer("s"), len(outer(2.5)))
 }

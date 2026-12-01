@@ -2359,6 +2359,9 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	lit := "fn " + capList(caps) + gen + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
 	t.pre = savedPre
 	if gen != "" {
+		if name := t.monoClosure(fl, caps, tps, params, t.resultString(sig), body); name != "" {
+			return name
+		}
 		// V instantiates a generic closure passed straight into a generic
 		// call with the callee's same-named type parameters; bind it first
 		name := t.tmp("gfn")
