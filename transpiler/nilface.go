@@ -98,6 +98,12 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			// to an embedded interface
 			return toV + "(" + v + ")"
 		}
+		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
+			// explicit: V's implicit cast inside a generic instance (PMap
+			// value param) records a second, generic-flagged conversion
+			// and emits I_X_as_I_Any twice
+			return "go2v.Any(" + v + ")"
+		}
 		return v
 	}
 	toV := t.vType(to)
