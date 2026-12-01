@@ -85,6 +85,8 @@ var translateStd = map[string]bool{
 	"encoding/pem":          true,
 	"encoding/binary":       true,
 	"internal/chacha8rand":  true,
+	"database/sql":          true,
+	"database/sql/driver":   true,
 }
 
 // translateStdTree reports std packages translated from Go source as a

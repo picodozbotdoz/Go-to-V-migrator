@@ -216,7 +216,7 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 				if strings.HasPrefix(s, "unsafe {") && strings.HasSuffix(s, "}") {
 					return s
 				}
-				return "unsafe { " + s + " }"
+				return "unsafe { " + stripUnsafe(s) + " }"
 			}
 		}
 	}
@@ -260,6 +260,9 @@ func (t *pkgT) nilFor(target types.Type) string {
 			if vt := t.vType(target); !strings.HasPrefix(vt, "fn ") {
 				return vt + "(unsafe { nil })"
 			}
+		} else {
+			// typed, so it also fits multi-returns and fn-typed results
+			return t.elemType(target) + "(unsafe { nil })"
 		}
 	}
 	return "unsafe { nil }"
@@ -1018,6 +1021,9 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	}
 	if _, ok := tt.Underlying().(*types.Chan); ok {
 		// V channels are always allocated (no nil state)
+		if _, call := ast.Unparen(e).(*ast.CallExpr); call {
+			s = "voidptr(" + s + ")" // isnil needs an lvalue otherwise
+		}
 		if eq {
 			return "isnil(" + s + ")"
 		}
@@ -1154,6 +1160,18 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 		// iter.Seq is lowered to a slice: calling it feeds yield
 		t.imports["go2v"] = true
 		return "go2v.seq_call(" + f + ", " + t.expr(c.Args[0]) + ")"
+	}
+	if se, ok := fun.(*ast.SelectorExpr); ok {
+		base, _ := ast.Unparen(se.X).(*ast.Ident)
+		if s := t.info.Selections[se]; s != nil && s.Kind() == types.FieldVal && hasTypeParam(derefType(s.Recv())) && base != nil && t.mutParam[t.info.Uses[base]] {
+			// V calls a fn field of a generic struct through a `mut`
+			// param with `.` in C (p.f(x)): call a local copy instead
+			// (only there: generic fn-typed locals elsewhere can take the
+			// first instance's type)
+			tmp := t.tmp("ff")
+			t.pre = append(t.pre, tmp+" := "+f)
+			f = tmp
+		}
 	}
 	if _, isCall := fun.(*ast.CallExpr); isCall {
 		// V cannot call a call's result directly: f()(x)

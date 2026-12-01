@@ -19,7 +19,9 @@ var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Inte
 
 // pkgT holds the state for translating one Go package.
 type pkgT struct {
-	prog *Program
+	inSigType int                     // >0 while rendering a fn type (vType)
+	deps      map[*types.Package]bool // this package and its transitive imports (mono.go)
+	prog      *Program
 	// structGeneric: emitting the fields of a generic struct
 	structGeneric bool
 	litDepth      int  // composite literal nesting (compositeLit)
@@ -2070,10 +2072,14 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 				rt = t.vType(u)
 			}
 		}
+		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.inSigType > 0 && !t.ifaceSig {
+			// V cannot parse a fn type returning an inline fn type
+			rt = t.elemType(r.At(i).Type())
+		}
 		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.ifaceSig {
 			// V misparses `m() fn ()` in an interface (the method reads as
 			// returning void): name the fn type
-			al := "Go2vFnT" + mangleUpper(rt)
+			al := "Go2vFnT" + mangleFn(rt)
 			t.addHelper("fnt_"+al, "pub type "+al+" = "+rt+"\n")
 			rt = al
 		}

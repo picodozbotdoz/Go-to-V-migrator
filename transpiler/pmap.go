@@ -33,6 +33,10 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	switch m.Key().Underlying().(type) {
 	case *types.Pointer, *types.Interface, *types.Struct, *types.Array:
 		return m, true
+	case *types.Basic:
+		if m.Key().Underlying().(*types.Basic).Kind() == types.Uintptr {
+			return m, true // V maps reject usize keys
+		}
 	}
 	if t.prog.refMaps[refMapKey(m)] {
 		return m, true

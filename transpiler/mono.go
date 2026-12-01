@@ -1,6 +1,7 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/types"
 	"sort"
@@ -12,7 +13,10 @@ import (
 // function alone: later instances miss struct declarations, $if branches
 // and interface casts. A generic closure whose enclosing declaration has a
 // known, small set of instances is emitted as one concrete closure per
-// instance, selected with $if T is X.
+// instance, selected at run time by typeof[T]().idx. The concrete closures
+// still list the type parameters: V drops the enclosing function's generic
+// context after checking a non-generic closure in it ($if T is X does the
+// same), so they stay generic in form with fully concrete bodies.
 
 // monoIndex maps generic declarations (origin *types.Func or generic
 // *types.TypeName) to the type-argument lists they are instantiated with,
@@ -135,6 +139,11 @@ func (t *pkgT) concreteInsts(owner types.Object, depth int, visiting map[types.O
 		for _, a := range args {
 			tparamsIn(a, tps)
 		}
+		for _, a := range args {
+			if !t.typeVisible(a) {
+				return nil, false // naming it here would import a dependent package
+			}
+		}
 		var vts []string
 		for _, a := range args {
 			vts = append(vts, t.vType(a))
@@ -150,6 +159,9 @@ func (t *pkgT) concreteInsts(owner types.Object, depth int, visiting map[types.O
 				return nil, false
 			}
 			outer = o
+		}
+		if outer == owner {
+			continue // the declaration's own (receiver) instantiation
 		}
 		sub, ok := t.concreteInsts(outer, depth+1, visiting)
 		if !ok {
@@ -170,6 +182,10 @@ func (t *pkgT) concreteInsts(owner types.Object, depth int, visiting map[types.O
 			add(l)
 		}
 	}
+	// Info.Instances is a map: sort so output is deterministic.
+	sort.Slice(out, func(i, j int) bool {
+		return strings.Join(out[i], "\x1f") < strings.Join(out[j], "\x1f")
+	})
 	return out, true
 }
 
@@ -263,27 +279,42 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 	if len(t.duckLetters) > 0 {
 		return ""
 	}
-	// V treats a closure capturing a value of a type-parameter type as
-	// generic whatever its signature: keep those generic
-	genCap := false
+	// captured values of type-parameter types are re-typed per instance
+	// (V insists a closure capturing them is generic)
+	var genCaps []*types.Var
+	seenCap := map[*types.Var]bool{}
 	ast.Inspect(fl.Body, func(n ast.Node) bool {
 		id, ok := n.(*ast.Ident)
 		if !ok {
 			return true
 		}
 		v, ok := t.info.Uses[id].(*types.Var)
-		if !ok || v.Pos() >= fl.Pos() && v.Pos() < fl.End() || v.Parent() == t.pkg.Scope() {
+		if !ok || v.IsField() || seenCap[v] || v.Pos() >= fl.Pos() && v.Pos() < fl.End() || v.Parent() == t.pkg.Scope() || v.Pkg() != t.pkg {
 			return true
 		}
 		tps := map[*types.TypeParam]bool{}
 		tparamsIn(v.Type(), tps)
 		if len(tps) > 0 {
-			genCap = true
+			seenCap[v] = true
+			genCaps = append(genCaps, v)
 		}
 		return true
 	})
-	if genCap {
-		return ""
+	// they are passed as a heap copy behind a voidptr and re-read with the
+	// concrete type inside each instance's closure (V mis-checks the
+	// enclosing function when such values are named inside $if T is)
+	ptrOf := map[string]string{}
+	for _, v := range genCaps {
+		if t.boxed[v] || t.fn != nil && t.fn.errRename[v] != "" {
+			return ""
+		}
+		vn := t.objName(v)
+		for _, c := range caps {
+			if c == "mut "+vn {
+				return "" // writes must persist across calls
+			}
+		}
+		ptrOf[vn] = ""
 	}
 	owner, tpl := t.enclosingGenericDecl(fl)
 	if owner == nil {
@@ -305,6 +336,22 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 	name := t.tmp("gfn")
 	ind := strings.Repeat("\t", t.ind)
 	var b strings.Builder
+	bcaps := append([]string(nil), caps...)
+	for _, v := range genCaps {
+		vn := t.objName(v)
+		pn := t.tmp(vn + "_p")
+		ptrOf[vn] = pn
+		b.WriteString("mut " + pn + "v := unsafe { " + vn + " }\n" + ind + pn + " := unsafe { memdup(voidptr(&" + pn + "v), int(sizeof(" + pn + "v))) }\n" + ind)
+		for i, c := range bcaps {
+			if c == vn {
+				bcaps[i] = pn
+			}
+		}
+	}
+	if len(genCaps) > 0 {
+		t.imports["go2v"] = true
+	}
+	caps = bcaps
 	b.WriteString("mut " + name + " := fn " + capList(caps) + "[" + strings.Join(tps, ", ") + "] (" + params + ")" + res + " {\n" + ind + "\tpanic('go2v: no instance of this generic closure')\n" + ind + "}\n")
 	seen := map[string]bool{}
 	first := true
@@ -316,7 +363,7 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 				return ""
 			}
 			rep[n] = in[idx[n]]
-			conds = append(conds, n+" is "+in[idx[n]])
+			conds = append(conds, "typeof["+n+"]().idx == typeof["+in[idx[n]]+"]().idx")
 		}
 		k := strings.Join(conds, " && ")
 		if seen[k] {
@@ -324,14 +371,138 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 		}
 		seen[k] = true
 		if first {
-			b.WriteString(ind + "$if " + k + " {\n")
+			b.WriteString(ind + "if " + k + " {\n")
 			first = false
 		} else {
-			b.WriteString(ind + "} $else $if " + k + " {\n")
+			b.WriteString(ind + "} else if " + k + " {\n")
 		}
-		b.WriteString(ind + "\t" + name + " = fn " + capList(caps) + "(" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + replaceLetters(body, rep) + ind + "\t}\n")
+		bbody := replaceLetters(body, rep)
+		for _, v := range genCaps {
+			vn := t.objName(v)
+			nn := vn + "_m"
+			load := nn + " := go2v.reint[" + replaceLetters(t.vType(v.Type()), rep) + "](" + ptrOf[vn] + ")"
+			if fs, ok := v.Type().Underlying().(*types.Signature); ok {
+				// V mangles fn types with ! results into invalid C names
+				// when they are generic arguments: copy into a typed local
+				var ps []string
+				for i := 0; i < fs.Params().Len(); i++ {
+					pt := t.vType(fs.Params().At(i).Type())
+					if fs.Variadic() && i == fs.Params().Len()-1 {
+						pt = "..." + strings.TrimPrefix(pt, "[]")
+					}
+					ps = append(ps, fmt.Sprintf("_ %s", pt))
+				}
+				load = "mut " + nn + " := fn (" + strings.Join(ps, ", ") + ")" + t.resultString(fs) + " {\n" + ind + "\t\t\tpanic('go2v: unset')\n" + ind + "\t\t}\n" + ind + "\t\tunsafe { vmemcpy(voidptr(&" + nn + "), " + ptrOf[vn] + ", int(sizeof(voidptr))) }"
+				load = replaceLetters(load, rep)
+			}
+			bbody = ind + "\t\t" + load + "\n" + renameIdent(bbody, vn, nn)
+		}
+		b.WriteString(ind + "\t" + name + " = fn " + capList(caps) + "[" + strings.Join(tps, ", ") + "] (" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + bbody + ind + "\t}\n")
 	}
 	b.WriteString(ind + "}")
 	t.pre = append(t.pre, b.String())
 	return name
+}
+
+// renameIdent renames the V identifier old to nw in s: whole words not
+// after '.', not struct-init keys (`old: `), outside string literals.
+func renameIdent(s, old, nw string) string {
+	var b strings.Builder
+	isID := func(c byte) bool {
+		return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\'' || c == '"' || c == '`' {
+			j := i + 1
+			for ; j < len(s) && s[j] != c; j++ {
+				if s[j] == '\\' {
+					j++
+				}
+			}
+			if j >= len(s) {
+				j = len(s) - 1
+			}
+			lit := s[i : j+1]
+			// rename inside ${...} interpolations
+			for k := 0; k < len(lit); k++ {
+				if strings.HasPrefix(lit[k:], "${") {
+					if e := matchClose(lit, k+1, '{', '}'); e > 0 {
+						b.WriteString("${" + renameIdent(lit[k+2:e], old, nw) + "}")
+						k = e
+						continue
+					}
+				}
+				b.WriteByte(lit[k])
+			}
+			i = j
+			continue
+		}
+		if strings.HasPrefix(s[i:], old) && (i == 0 || !isID(s[i-1]) && s[i-1] != '.') {
+			e := i + len(old)
+			if (e >= len(s) || !isID(s[e])) && !(e+1 < len(s) && s[e] == ':' && s[e+1] == ' ') {
+				b.WriteString(nw)
+				i = e - 1
+				continue
+			}
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// typeVisible reports whether every named type inside tt belongs to this
+// package or one it (transitively) imports.
+func (t *pkgT) typeVisible(tt types.Type) bool {
+	if t.deps == nil {
+		t.deps = map[*types.Package]bool{}
+		var walk func(p *types.Package)
+		walk = func(p *types.Package) {
+			if t.deps[p] {
+				return
+			}
+			t.deps[p] = true
+			for _, q := range p.Imports() {
+				walk(q)
+			}
+		}
+		walk(t.pkg)
+	}
+	ok := true
+	var visit func(types.Type)
+	visit = func(x types.Type) {
+		switch y := x.(type) {
+		case *types.Named:
+			if pk := y.Obj().Pkg(); pk != nil && !t.deps[pk] {
+				ok = false
+			}
+			for i := 0; i < y.TypeArgs().Len(); i++ {
+				visit(y.TypeArgs().At(i))
+			}
+		case *types.Pointer:
+			visit(y.Elem())
+		case *types.Slice:
+			visit(y.Elem())
+		case *types.Array:
+			visit(y.Elem())
+		case *types.Map:
+			visit(y.Key())
+			visit(y.Elem())
+		case *types.Chan:
+			visit(y.Elem())
+		case *types.Signature:
+			for i := 0; i < y.Params().Len(); i++ {
+				visit(y.Params().At(i).Type())
+			}
+			for i := 0; i < y.Results().Len(); i++ {
+				visit(y.Results().At(i).Type())
+			}
+		case *types.Struct:
+			for i := 0; i < y.NumFields(); i++ {
+				visit(y.Field(i).Type())
+			}
+		}
+	}
+	visit(tt)
+	return ok
 }

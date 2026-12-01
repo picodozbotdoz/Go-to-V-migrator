@@ -110,6 +110,8 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Chan:
 		return "chan " + t.elemType(x.Elem())
 	case *types.Signature:
+		t.inSigType++
+		defer func() { t.inSigType-- }()
 		return t.sigString(x, true)
 	case *types.TypeParam:
 		return tpName(x)
@@ -136,18 +138,25 @@ func (t *pkgT) vType(tt types.Type) string {
 func (t *pkgT) elemType(tt types.Type) string {
 	if sig, ok := tt.(*types.Signature); ok {
 		s := t.sigString(sig, true)
-		name := "Go2vFn" + mangleUpper(s)
+		name := "Go2vFn" + mangleFn(s)
 		t.addHelper("fnalias_"+name, "pub type "+name+" = "+s+"\n")
 		return name
 	}
 	v := t.vType(tt)
 	if strings.HasPrefix(v, "fn ") {
 		// a named fn type spelled inline: `[]fn () !T{}` misparses
-		name := "Go2vFn" + mangleUpper(v)
+		name := "Go2vFn" + mangleFn(v)
 		t.addHelper("fnalias_"+name, "pub type "+name+" = "+v+"\n")
 		return name
 	}
 	return v
+}
+
+// mangleFn names a fn type; unlike mangleUpper it keeps result/pointer
+// markers so `fn ()` and `fn () !` get distinct names.
+func mangleFn(s string) string {
+	r := strings.NewReplacer("!", " res ", "?", " opt ", "&", " ref ", "[]", " arr ", "map[", " map ")
+	return mangleUpper(r.Replace(s))
 }
 
 func mangleUpper(s string) string {

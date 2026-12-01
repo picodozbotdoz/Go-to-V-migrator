@@ -79,3 +79,16 @@ func outer[T any](x T) string {
 func init() {
 	fmt.Println(outer(3), outer("s"), len(outer(2.5)))
 }
+
+type pair[K comparable, V any] struct {
+	k K
+	v V
+}
+
+func (p *pair[K, V]) describer() func(prefix string) string {
+	return func(prefix string) string { return fmt.Sprint(prefix, p.k, "=", p.v) }
+}
+
+func init() {
+	fmt.Println((&pair[string, int]{"a", 1}).describer()("p:"), (&pair[int, bool]{2, true}).describer()("q:"))
+}
