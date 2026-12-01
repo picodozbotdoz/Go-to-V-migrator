@@ -151,6 +151,13 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 		// pointers and fixed arrays convert through generated boxes so
 		// their dynamic type is distinguishable from the value form (and
 		// because V cannot box fixed arrays at all)
+		if p, ok := st.(*types.Pointer); ok && t.vType(target) == "go2v.Any" {
+			if _, tp := p.Elem().(*types.TypeParam); tp {
+				// &T: V types the operand (a generic struct's field) by
+				// the first instance; an explicit type argument does not
+				return "go2v.any_of[" + t.vType(st) + "](" + s + ")"
+			}
+		}
 		if p, ok := st.(*types.Pointer); ok && hasTypeParam(p) {
 			if cvt := t.boxWrap(st, s); cvt != "" {
 				// V reuses the first instance's interface cast for a
@@ -2313,7 +2320,7 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	saved, savedOut, savedInd := t.fn, t.out, t.ind
 	savedPre := t.pre
 	t.pre = nil
-	caps := t.capturesOf(fl)
+	caps, capObjs := t.capturesOfObjs(fl)
 	t.fn = &funcCtx{sig: sig, result: isResultSig(sig), parent: saved}
 	t.out = &bytes.Buffer{}
 	t.ind = savedInd + 1
@@ -2434,6 +2441,9 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	if gen != "" {
 		if name := t.monoClosure(fl, caps, tps, params, t.resultString(sig), body); name != "" {
 			return name
+		}
+		if h := t.hoistGenericClosure(caps, capObjs, tps, params, t.resultString(sig), body); h != "" {
+			lit = h
 		}
 		// V instantiates a generic closure passed straight into a generic
 		// call with the callee's same-named type parameters; bind it first
@@ -2923,4 +2933,82 @@ func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) 
 		caps += " "
 	}
 	return "fn " + caps + "(" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+}
+
+// hoistGenericClosure moves a generic closure's body into a generic
+// top-level function and returns a closure that only forwards to it: V
+// renders types inside a generic closure (interface casts, multi-return
+// structs, struct literals) with its first instance's type arguments,
+// while generic function calls are instantiated per instance. Closures
+// with mut captures keep their body (their copies must persist).
+func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []string, params, res, body string) string {
+	if len(t.duckLetters) > 0 || len(caps) < len(objs) || len(caps) > len(objs)+1 {
+		return "" // (one extra: the dummy capture of capture-less closures)
+	}
+	var hps, args []string
+	for i, c := range caps[:len(objs)] {
+		if strings.HasPrefix(c, "mut ") || t.boxed[objs[i]] {
+			return ""
+		}
+		hps = append(hps, c+" "+t.vType(objs[i].Type()))
+		args = append(args, c)
+	}
+	if strings.TrimSpace(params) != "" {
+		depth := 0
+		start := 0
+		var ps []string
+		for i := 0; i < len(params); i++ {
+			switch params[i] {
+			case '(', '[', '{':
+				depth++
+			case ')', ']', '}':
+				depth--
+			case ',':
+				if depth == 0 {
+					ps = append(ps, params[start:i])
+					start = i + 1
+				}
+			}
+		}
+		ps = append(ps, params[start:])
+		for _, p := range ps {
+			p = strings.TrimSpace(p)
+			mutKw := ""
+			if strings.HasPrefix(p, "mut ") {
+				mutKw = "mut "
+				p = p[4:]
+			}
+			sp := strings.IndexByte(p, ' ')
+			if sp < 0 {
+				return ""
+			}
+			nm, ty := p[:sp], strings.TrimSpace(p[sp+1:])
+			if nm == "_" {
+				return ""
+			}
+			if strings.HasPrefix(ty, "...") {
+				args = append(args, "..."+nm)
+			} else {
+				args = append(args, mutKw+nm)
+			}
+		}
+		hps = append(hps, params)
+	}
+	t.gcloN++
+	name := fmt.Sprintf("go2v_gclo_%d", t.gcloN)
+	gen := "[" + strings.Join(tps, ", ") + "]"
+	t.hoisted = append(t.hoisted, "fn "+name+gen+"("+strings.Join(hps, ", ")+")"+res+" {\n"+body+"}\n")
+	call := name + gen + "(" + strings.Join(args, ", ") + ")"
+	r := strings.TrimSpace(res)
+	switch {
+	case r == "":
+	case r == "!" || r == "?":
+		call += r
+	case strings.HasPrefix(r, "!") || strings.HasPrefix(r, "?"):
+		call = "return " + call + r[:1]
+	default:
+		call = "return " + call
+	}
+	ind := strings.Repeat("\t", t.ind)
+	return "fn " + capList(caps) + gen + " (" + params + ")" + res + " {\n" + ind + "\t" + call + "\n" + ind + "}"
 }

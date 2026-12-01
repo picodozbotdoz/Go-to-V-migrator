@@ -49,6 +49,7 @@ type pkgT struct {
 	helpers      map[string]string
 	helperNm     []string
 	hoisted      []string  // hoisted local type declarations
+	gcloN        int       // hoisted generic closure bodies
 	skippedSpans []posSpan // dropped top-level specs and funcs: their expressions need no helpers
 	spansSorted  bool
 	duckLetters  map[types.Object]string   // duck params -> their type parameter (isDuckParam)

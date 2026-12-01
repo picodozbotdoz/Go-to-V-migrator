@@ -2241,7 +2241,14 @@ func containsReturn(b *ast.BlockStmt) bool {
 
 // capturesOf lists local variables referenced in n but declared outside it.
 func (t *pkgT) capturesOf(n ast.Node) []string {
+	caps, _ := t.capturesOfObjs(n)
+	return caps
+}
+
+// capturesOfObjs is capturesOf plus the captured objects, in order.
+func (t *pkgT) capturesOfObjs(n ast.Node) ([]string, []types.Object) {
 	var caps []string
+	var objs []types.Object
 	seen := map[types.Object]bool{}
 	ast.Inspect(n, func(m ast.Node) bool {
 		id, ok := m.(*ast.Ident)
@@ -2277,9 +2284,10 @@ func (t *pkgT) capturesOf(n ast.Node) []string {
 			name = "mut " + name
 		}
 		caps = append(caps, name)
+		objs = append(objs, obj)
 		return true
 	})
-	return caps
+	return caps, objs
 }
 
 // ---- select ----

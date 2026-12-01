@@ -372,6 +372,13 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 		// generic struct's method; a generic fn call instantiates per T
 		return "go2v.any_of(" + s + ")"
 	}
+	if p, ok := st.(*types.Pointer); ok {
+		if _, tp := p.Elem().(*types.TypeParam); tp {
+			// &T: V types the operand (a generic struct's field) by the
+			// first instance; the explicit type argument instantiates per T
+			return "go2v.any_of[" + t.vType(st) + "](" + s + ")"
+		}
+	}
 	anyT := types.NewInterfaceType(nil, nil)
 	if types.IsInterface(st) {
 		if isErrorType(st) {
