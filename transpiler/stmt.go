@@ -688,6 +688,17 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if t.pmapStore(l, val) {
 		return
 	}
+	if sel, ok := ast.Unparen(l).(*ast.SelectorExpr); ok {
+		// a shim package variable that V declares const (time.Local,
+		// net.DefaultResolver): assigned through the shim's setter
+		if v, ok := t.info.Uses[sel.Sel].(*types.Var); ok && v.Pkg() != nil && t.isShim(v.Pkg().Path()) {
+			if pk := t.prog.byPath[v.Pkg().Path()]; pk != nil && shimHasFn(pk.VMod, "set_"+snake(v.Name())) {
+				t.imports[pk.VMod] = true
+				t.p("%s.set_%s(%s)", pk.VMod, snake(v.Name()), val)
+				return
+			}
+		}
+	}
 	if t.globalStore(l, val) {
 		return
 	}
@@ -1557,6 +1568,14 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 				t.p("%sfor %s in 0 .. %s.len {", lbl, k, x)
 			}
 		} else {
+			if strings.HasPrefix(v, "mut ") {
+				if _, lit := ast.Unparen(s.X).(*ast.CompositeLit); lit {
+					// V iterates a literal immutably: bind it first
+					tmp := t.tmp("rl")
+					t.p("mut %s := %s", tmp, x)
+					x = tmp
+				}
+			}
 			t.p("%sfor %s, %s in %s {", lbl, k, v, x)
 		}
 	case *types.Map:
@@ -2114,7 +2133,7 @@ func (t *pkgT) emitDeferSetup(body *ast.BlockStmt) {
 func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	call := s.Call
 	// defer func() { ... }()
-	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) {
+	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) && !containsDefer(fl.Body) {
 		t.p("defer {")
 		saved := t.fn
 		t.fn = &funcCtx{sig: t.info.Types[fl].Type.(*types.Signature), parent: saved, errRename: saved.errRename}
@@ -2817,4 +2836,20 @@ func isBlank(e ast.Expr) bool {
 func isStructUnder(tt types.Type) bool {
 	_, ok := tt.Underlying().(*types.Struct)
 	return ok
+}
+
+// containsDefer reports a defer statement in body outside nested function
+// literals (V rejects nested defer blocks).
+func containsDefer(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.DeferStmt:
+			found = true
+		}
+		return !found
+	})
+	return found
 }

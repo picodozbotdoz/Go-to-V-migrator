@@ -87,6 +87,11 @@ var translateStd = map[string]bool{
 	"internal/chacha8rand":  true,
 	"database/sql":          true,
 	"database/sql/driver":   true,
+	"flag":                  true,
+	"compress/gzip":         true,
+	"archive/tar":           true,
+	"encoding/csv":          true,
+	"image/color":           true,
 }
 
 // translateStdTree reports std packages translated from Go source as a
@@ -101,6 +106,10 @@ func translateStdTree(path string) bool {
 // built on reflect). Nothing else in their packages depends on them.
 var skipFiles = map[string]bool{
 	"go/ast/print.go": true,
+	// archive/tar's optional sys-stat hook (syscall.Stat_t, os/user)
+	"archive/tar/stat_unix.go":    true,
+	"archive/tar/stat_actime1.go": true,
+	"archive/tar/stat_actime2.go": true,
 	// math/rand and encoding support in math/big.
 	"go/types/badlinkname.go": true,
 	"math/big/floatmarsh.go":  true,
@@ -112,7 +121,20 @@ var skipFiles = map[string]bool{
 // OS facilities go2v does not map yet. Calling them from translated code
 // fails at V compile time.
 var skipFuncs = map[string]bool{
-	"go/parser.ParseDir": true,
+	// archive/tar's io/fs views (fs.FileInfo is a go2v struct here)
+	"archive/tar.FileInfoHeader":         true,
+	"archive/tar.FileInfoNames":          true,
+	"archive/tar.Header.FileInfo":        true,
+	"archive/tar.headerFileInfo":         true,
+	"archive/tar.headerFileInfo.Size":    true,
+	"archive/tar.headerFileInfo.IsDir":   true,
+	"archive/tar.headerFileInfo.ModTime": true,
+	"archive/tar.headerFileInfo.Mode":    true,
+	"archive/tar.headerFileInfo.Name":    true,
+	"archive/tar.headerFileInfo.Sys":     true,
+	"archive/tar.headerFileInfo.String":  true,
+	"archive/tar.Writer.AddFS":           true,
+	"go/parser.ParseDir":                 true,
 	// complex numbers (V has none): FormatComplex is rewritten in stdCall
 	"strconv.convErr":       true,
 	"strconv.ParseComplex":  true,
@@ -166,6 +188,10 @@ type Program struct {
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface
+	// fieldClash: unexported struct fields renamed because an exported
+	// sibling snake-cases to the same V name (cobra's Args and args)
+	fieldClash map[*types.Var]string
+	promoCache map[promoKey]bool
 	// jsonDyn: pointee types of pointers passed (through interface-typed
 	// params) to json.Unmarshal / Decoder.Decode with an interface target
 	jsonDyn     []types.Type
@@ -427,6 +453,9 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		if err != nil {
 			return nil, err
 		}
+		if pk.Mode == modeTranslate {
+			dropBlankImports(f)
+		}
 		pk.Files = append(pk.Files, f)
 	}
 	conf := types.Config{Importer: p, Sizes: types.SizesFor("gc", "amd64")}
@@ -459,6 +488,49 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		p.Pkgs = append(p.Pkgs, pk)
 	}
 	return pk, nil
+}
+
+// DropBlankImports lists import path prefixes whose blank imports
+// (`import _ "path"`, used for registration side effects) are removed
+// from translated packages, e.g. to leave optional plugins out of a build.
+var DropBlankImports []string
+
+func dropBlankImports(f *ast.File) {
+	if len(DropBlankImports) == 0 {
+		return
+	}
+	drop := func(s *ast.ImportSpec) bool {
+		if s.Name == nil || s.Name.Name != "_" {
+			return false
+		}
+		ip := strings.Trim(s.Path.Value, "\"`")
+		for _, pre := range DropBlankImports {
+			if ip == pre || strings.HasPrefix(ip, pre+"/") {
+				return true
+			}
+		}
+		return false
+	}
+	var imps []*ast.ImportSpec
+	for _, s := range f.Imports {
+		if !drop(s) {
+			imps = append(imps, s)
+		}
+	}
+	f.Imports = imps
+	for _, d := range f.Decls {
+		g, ok := d.(*ast.GenDecl)
+		if !ok || g.Tok != token.IMPORT {
+			continue
+		}
+		var specs []ast.Spec
+		for _, sp := range g.Specs {
+			if !drop(sp.(*ast.ImportSpec)) {
+				specs = append(specs, sp)
+			}
+		}
+		g.Specs = specs
+	}
 }
 
 // pkgOf returns the program package for a types.Package (nil for unsafe etc).

@@ -931,6 +931,40 @@ pub mut:
 	err     ?IError
 	struct_ string
 	path    []string
+	use_num bool
+}
+
+// to_any decodes into interface{}, honoring Decoder.UseNumber.
+pub fn (st &DecState) to_any(j JVal) go2v.Any {
+	if !st.use_num {
+		return to_any(j)
+	}
+	return to_any_num(j)
+}
+
+fn to_any_num(j JVal) go2v.Any {
+	match j.kind {
+		.number {
+			return go2v.Any(Number(j.raw))
+		}
+		.array {
+			mut out := []go2v.Any{cap: j.arr.len}
+			for x in j.arr {
+				out << to_any_num(x)
+			}
+			return go2v.Any(out)
+		}
+		.object {
+			mut out := map[string]go2v.Any{}
+			for i, k in j.keys {
+				out[k] = to_any_num(j.vals[i])
+			}
+			return go2v.Any(out)
+		}
+		else {
+			return to_any(j)
+		}
+	}
 }
 
 pub fn (mut st DecState) type_err(j JVal, type_ string) {
@@ -1313,6 +1347,7 @@ pub fn (_ Number) go2v_stringer() {}
 // go2v_any_anchor makes V generate the go2v.Any conversions of these
 // types (needed when an interface holding them converts to go2v.Any).
 pub fn go2v_any_anchor() []go2v.Any {
+	_ := go2v.Stringer(Number(''))
 	return [go2v.Any(Number(''))]
 }
 

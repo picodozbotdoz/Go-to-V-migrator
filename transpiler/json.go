@@ -142,12 +142,12 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 	h := t.jsonUnmarshalHelper(elem)
 	var arg string
 	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op.String() == "&" {
-		if jsonByRef(elem) {
+		if t.jsonByRefT(elem) {
 			arg = "&" + t.lvalueExpr(u.X)
 		} else {
 			arg = "mut " + t.lvalueExpr(u.X)
 		}
-	} else if jsonByRef(elem) {
+	} else if t.jsonByRefT(elem) {
 		arg = t.expr(e)
 	} else {
 		// a pointer value: the helper takes the pointee by reference
@@ -197,7 +197,7 @@ func (t *pkgT) jsonUnmarshalHelper(tt types.Type) string {
 	w := &jw{t: t, ind: 1}
 	vt := t.vType(tt)
 	param := "mut v " + vt
-	if jsonByRef(tt) {
+	if t.jsonByRefT(tt) {
 		// V allows mut parameters only for aggregates: basics go by pointer
 		param = "v &" + vt
 		w.p("mut tv := *v")
@@ -208,7 +208,7 @@ func (t *pkgT) jsonUnmarshalHelper(tt types.Type) string {
 	}
 	body := w.b.String()
 	t.helpers[name] = fmt.Sprintf("fn %s(data []u8, %s) ! {\n\tj := %s.parse(data)!\n\tmut st := %s.DecState{}\n%s\tst.finish()!\n}\n\n"+
-		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{}\n%s\tst.finish()!\n}\n",
+		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{\n\t\tuse_num: d.use_numbers()\n\t}\n%s\tst.finish()!\n}\n",
 		name, param, jmod, jmod, body, name, jmod, param, jmod, body)
 	return name
 }
@@ -1162,7 +1162,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		t.jDecStruct(w, lv, tt, u, j, tn)
 	case *types.Interface:
 		if u.Empty() {
-			w.p("%s = %s.to_any(%s)", lv, jmod, j)
+			w.p("%s = st.to_any(%s)", lv, j)
 			return
 		}
 		w.p("if %s.kind != .null { st.type_err(%s, %s) }", j, j, tn)
@@ -1290,6 +1290,15 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 	w.p("} else if %s.kind != .null {", j)
 	w.p("\tst.type_err(%s, %s)", j, tn)
 	w.p("}")
+}
+
+// jsonByRefT: decode helpers take these by pointer (basics, and PMap
+// maps, whose nil pointer the helper may replace).
+func (t *pkgT) jsonByRefT(tt types.Type) bool {
+	if _, ok := t.isPMap(tt); ok {
+		return true
+	}
+	return jsonByRef(tt)
 }
 
 // jsonByRef reports decode targets V cannot take as mut parameters.

@@ -169,6 +169,25 @@ mut:
 	read(mut p []u8) !int
 }
 
+pub interface WriteSeeker {
+	Writer
+	Seeker
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	write(p []u8) !int
+}
+
+pub interface ReadWriteSeeker {
+	Reader
+	Writer
+	Seeker
+	// own method: V treats method-less interfaces as empty (implemented
+	// by every type in the program)
+mut:
+	read(mut p []u8) !int
+}
+
 // copy is io.Copy: read src until EOF, writing everything to dst.
 pub fn copy_(dst_ Writer, src_ Reader) !i64 {
 	mut dst := dst_

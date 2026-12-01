@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -368,6 +369,18 @@ func (t *pkgT) findSlicedArrays() {
 			}
 		}
 	}
+	// fixed arrays as type arguments: V generics mishandle them (indexing
+	// a T = [3]int value calls array_get, zero values are memcpy'd rvalues)
+	for _, inst := range t.info.Instances {
+		for i := 0; i < inst.TypeArgs.Len(); i++ {
+			if at, isArr := inst.TypeArgs.At(i).(*types.Array); isArr {
+				if t.prog.slicedArrays == nil {
+					t.prog.slicedArrays = map[string]bool{}
+				}
+				t.prog.slicedArrays[types.TypeString(at, nil)] = true
+			}
+		}
+	}
 	for _, f := range t.files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			sl, ok := n.(*ast.SliceExpr)
@@ -607,6 +620,15 @@ func (t *pkgT) p(format string, args ...any) {
 		t.out.WriteString("\n")
 	}
 	t.pre = nil
+	if line == "{" {
+		// V parses `x = name` + newline + `{` as a struct literal `name{`:
+		// separate a bare block from a line ending in an identifier
+		b := bytes.TrimRight(t.out.Bytes(), "\n")
+		if n := len(b); n > 0 && (b[n-1] == '_' || b[n-1] >= 'a' && b[n-1] <= 'z' || b[n-1] >= 'A' && b[n-1] <= 'Z' || b[n-1] >= '0' && b[n-1] <= '9') {
+			t.out.WriteString(strings.Repeat("\t", t.ind))
+			t.out.WriteString("_ = 0\n")
+		}
+	}
 	t.out.WriteString(strings.Repeat("\t", t.ind))
 	t.out.WriteString(line)
 	t.out.WriteString("\n")
@@ -1043,7 +1065,7 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 		// promoted into an implementer through embedding (forwarders keep
 		// the mut receiver): same name and signature is enough, since an
 		// immutable implementer still satisfies a mut interface method
-		if m.Pkg() != nil && sameSigNoRecv(obj.Type().(*types.Signature), m.Type().(*types.Signature)) && promotedImplementer(m.Pkg(), iface, obj) {
+		if m.Pkg() != nil && sameSigNoRecv(obj.Type().(*types.Signature), m.Type().(*types.Signature)) && t.prog.promotedImplementerAny(m.Pkg(), iface, obj) {
 			return true
 		}
 	}
@@ -1166,6 +1188,14 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 // the mapped os module at run time.
 func (t *pkgT) emitEmbedFS(vs *ast.ValueSpec, doc *ast.CommentGroup, obj types.Object) {
 	pats := embedPatterns(doc, vs.Doc)
+	if len(pats) == 0 && len(vs.Names) == 1 && len(vs.Values) == 1 {
+		// var x = otherpkg.EmbeddedFS: the same tree (each module has its
+		// own Go2vEmbedFS struct)
+		t.addHelper("go2v_embedfs", go2vEmbedFSHelper)
+		t.p("%sconst %s = Go2vEmbedFS{root: %s.root}", pubIf(vs.Names[0].Name), t.objName(obj), t.expr(vs.Values[0]))
+		t.p("")
+		return
+	}
 	if len(pats) == 0 || len(vs.Names) != 1 {
 		t.warn(vs, "go:embed variable %s: no //go:embed directive, skipped", vs.Names[0].Name)
 		return
@@ -1382,6 +1412,60 @@ pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]go2v.DirEntry {
 	}
 }
 
+// walk_dir is fs.WalkDir over the embedded tree (slash paths below root).
+pub fn (efs Go2vEmbedFS) walk_dir(root string, f fn (string, go2v.DirEntry, IError) !) ! {
+	info := efs.stat(root) or {
+		f(root, go2v.DirEntry{}, err) or {
+			if err.msg() == go2v.err_skip_dir.msg() || err.msg() == go2v.err_skip_all.msg() {
+				return
+			}
+			return err
+		}
+		return
+	}
+	d := go2v.DirEntry{
+		name: os.base(root)
+		mode: info.mode & go2v.mode_type
+		path: os.join_path(efs.root, root)
+	}
+	efs.walk_rec(root, d, f) or {
+		if err.msg() == go2v.err_skip_dir.msg() || err.msg() == go2v.err_skip_all.msg() {
+			return
+		}
+		return err
+	}
+}
+
+fn (efs Go2vEmbedFS) walk_rec(path string, d go2v.DirEntry, f fn (string, go2v.DirEntry, IError) !) ! {
+	f(path, d, IError(none)) or {
+		if err.msg() == go2v.err_skip_dir.msg() && d.is_dir() {
+			return
+		}
+		return err
+	}
+	if !d.is_dir() {
+		return
+	}
+	ents := efs.read_dir(path) or {
+		f(path, d, err) or {
+			if err.msg() == go2v.err_skip_dir.msg() {
+				return
+			}
+			return err
+		}
+		return
+	}
+	for e in ents {
+		p := if path == '.' { e.name } else { path + '/' + e.name }
+		efs.walk_rec(p, e, f) or {
+			if err.msg() == go2v.err_skip_dir.msg() {
+				break
+			}
+			return err
+		}
+	}
+}
+
 `
 
 func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
@@ -1583,9 +1667,18 @@ func (t *pkgT) defineLine(obj types.Object, val string) string {
 	return t.mutKw(obj) + t.objName(obj) + " := " + val
 }
 
+var fixedArrRe = regexp.MustCompile(`\[[0-9]+\]`)
+
 func (t *pkgT) boxType(tt types.Type) string {
 	t.addHelper("box", "@[heap]\nstruct Go2vBox[T] {\nmut:\n\tv T\n}\n")
-	return "Go2vBox[" + t.elemType(tt) + "]"
+	et := t.elemType(tt)
+	if fixedArrRe.MatchString(et) && !strings.HasPrefix(et, "[") {
+		// `Go2vBox[map[K][2]V]{` does not parse: name the type argument
+		alias := "Go2vBoxT_" + mangle(et)
+		t.addHelper(alias, "type "+alias+" = "+et+"\n")
+		et = alias
+	}
+	return "Go2vBox[" + et + "]"
 }
 
 // predeclareBoxed declares boxes for new boxed variables among lhs so that
@@ -2393,11 +2486,61 @@ func (t *pkgT) shimIOEmbeds(u *types.Interface) []string {
 			continue
 		}
 		it := tn.Type().Underlying().(*types.Interface)
-		if types.Implements(u, it) {
+		if !types.Implements(u, it) {
+			continue
+		}
+		viaEmbed := false
+		for j := 0; j < u.NumExplicitMethods(); j++ {
+			// an own immutable method of the same name conflicts with the
+			// shim's mut one once another interface embeds both
+			if m := u.ExplicitMethod(j); it.NumMethods() > 0 && !t.ifaceMethodMut(m) {
+				for k := 0; k < it.NumMethods(); k++ {
+					if it.Method(k).Name() == m.Name() && shimIfaceMethodMut(pk.VMod, n, snake(m.Name())) {
+						viaEmbed = true
+					}
+				}
+			}
+		}
+		for e := range embedded {
+			if eu, ok := e.Underlying().(*types.Interface); ok && types.Implements(eu, it) {
+				viaEmbed = true // the embedded interface carries it already
+			}
+		}
+		if !viaEmbed {
 			out = append(out, t.vType(tn.Type()))
 		}
 	}
 	return out
+}
+
+// promotedImplementerAny is promotedImplementer over m's package and every
+// translated package (a channel type in another package embedding
+// *BaseChannel implements channels.Channel through the promoted method).
+func (p *Program) promotedImplementerAny(home *types.Package, iface *types.Interface, obj types.Object) bool {
+	if promotedImplementer(home, iface, obj) {
+		return true
+	}
+	key := promoKey{iface, obj}
+	if r, ok := p.promoCache[key]; ok {
+		return r
+	}
+	r := false
+	for _, pk := range p.Pkgs {
+		if pk.Types != nil && pk.Types != home && pk.Mode == modeTranslate && promotedImplementer(pk.Types, iface, obj) {
+			r = true
+			break
+		}
+	}
+	if p.promoCache == nil {
+		p.promoCache = map[promoKey]bool{}
+	}
+	p.promoCache[key] = r
+	return r
+}
+
+type promoKey struct {
+	iface *types.Interface
+	obj   types.Object
 }
 
 // promotedImplementer reports whether a named type of pkg implements iface

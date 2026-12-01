@@ -218,6 +218,9 @@ func (t *pkgT) reflectInits() []string {
 		if tt == nil || !t.reflectable(tt) || t.prog.mentionsPruned(tt) {
 			return
 		}
+		if n, ok := types.Unalias(derefType(tt)).(*types.Named); ok && n.Obj().Pkg() != nil && skipFuncs[n.Obj().Pkg().Path()+"."+n.Obj().Name()] {
+			return // a skipped type is never declared
+		}
 		if b, ok := tt.(*types.Basic); ok && b.Kind() != types.UnsafePointer {
 			return // registered by go_reflect itself
 		}
@@ -382,7 +385,8 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 	anyT := types.NewInterfaceType(nil, nil)
 	if types.IsInterface(st) {
 		if isErrorType(st) {
-			return "go2v.Any(" + s + ")"
+			// a nil error is a nil any (V's `none` is not go2v.Nil)
+			return "go2v.err_any(" + s + ")"
 		}
 		return t.ifaceConv(s, st, anyT)
 	}

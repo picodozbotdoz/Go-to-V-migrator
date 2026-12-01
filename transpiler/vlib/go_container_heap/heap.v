@@ -12,7 +12,7 @@ mut:
 	pop() go2v.Any
 }
 
-pub fn init(mut h Interface) {
+pub fn init_(mut h Interface) {
 	n := h.len()
 	for i := n / 2 - 1; i >= 0; i-- {
 		down(mut h, i, n)

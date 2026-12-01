@@ -20,20 +20,23 @@ var stdTypes = map[string]string{
 	// go:embed: valid in packages that declare an embed.FS variable, whose
 	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
 	// FileInfo and DirEntry are plain structs in the go2v module.
-	"embed.FS":        "Go2vEmbedFS",
-	"io/fs.FS":        "Go2vEmbedFS",
-	"io/fs.DirEntry":  "go2v.DirEntry",
-	"io/fs.FileInfo":  "go2v.FileInfo",
-	"io/fs.File":      "go2v.FsFile",
-	"io/fs.FileMode":  "u32",
-	"os.File":         "go2v.File",
-	"os.Root":         "go2v.Root",
-	"log.Logger":      "go_io.GoLogger",
-	"os.Process":      "go2v.OsProcess",
-	"os.Signal":       "go2v.OsSignal",
-	"fmt.Stringer":    "go2v.Stringer",
-	"runtime.Func":    "go2v.RuntimeFunc",
-	"runtime.Cleanup": "go2v.RuntimeCleanup",
+	"embed.FS":          "Go2vEmbedFS",
+	"io/fs.FS":          "Go2vEmbedFS",
+	"io/fs.DirEntry":    "go2v.DirEntry",
+	"io/fs.FileInfo":    "go2v.FileInfo",
+	"io/fs.File":        "go2v.FsFile",
+	"io/fs.FileMode":    "u32",
+	"os.File":           "go2v.File",
+	"os.Root":           "go2v.Root",
+	"log.Logger":        "go_io.GoLogger",
+	"os.Process":        "go2v.OsProcess",
+	"os.Signal":         "go2v.OsSignal",
+	"sort.StringSlice":  "[]string",
+	"sort.IntSlice":     "[]int",
+	"sort.Float64Slice": "[]f64",
+	"fmt.Stringer":      "go2v.Stringer",
+	"runtime.Func":      "go2v.RuntimeFunc",
+	"runtime.Cleanup":   "go2v.RuntimeCleanup",
 	// same method set as hash.Hash; V cannot convert between the two
 	"crypto/internal/fips140.Hash": "go_hash.Hash",
 }
@@ -231,6 +234,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		t.p("pub struct %s {", name) // pub: generic go2v helpers may be instantiated with it
 		t.emitStructFields(u)
 		t.p("}")
+		t.emitAnonForwarders(name, u)
 	case *types.Interface:
 		t.p("pub interface %s%s {", name, tps)
 		var mutMs []string
@@ -382,6 +386,11 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
 		// type params). Covers map reads with comma-ok inside generics.
 		t.imports["go2v"] = true
+		if n, elem := t.arrayTermsLen(tp); n > 0 {
+			// array type arguments are lowered to slices, so every
+			// instance shares one V type: size the zero for the longest
+			return t.vType(tp) + "([]" + elem + "{len: " + strconv.Itoa(n) + "})"
+		}
 		return "go2v.zero[" + t.vType(tp) + "]()"
 	}
 	if named, ok := types.Unalias(tt).(*types.Named); ok && named.Obj().Pkg() != nil {
@@ -418,7 +427,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 			return t.pmapNil(pm) // nil map, like Go
 		}
 		vt := t.vType(tt)
-		if n, named := tt.(*types.Named); named && n.Obj().Pkg() != nil && n.Obj().Pkg() != t.pkg && t.isTranslated(n.Obj().Pkg().Path()) {
+		if n, named := tt.(*types.Named); named && n.Obj().Pkg() != nil && n.Obj().Pkg() != t.pkg && (t.isTranslated(n.Obj().Pkg().Path()) || t.isShim(n.Obj().Pkg().Path())) && strings.Contains(vt, ".") {
 			if sl, isSl := n.Underlying().(*types.Slice); isSl {
 				// mod.SliceAlias{} (and mod.SliceAlias([]E{})) trip V's parser,
 				// which then qualifies later names with mod: return the zero
@@ -448,7 +457,12 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 			if init != "" {
 				init = ", " + init
 			}
-			return "[]" + t.elemType(u.Elem()) + fmt.Sprintf("{len: %d%s}", u.Len(), init)
+			z := "[]" + t.elemType(u.Elem()) + fmt.Sprintf("{len: %d%s}", u.Len(), init)
+			if _, named := types.Unalias(tt).(*types.Named); named {
+				// keep the named type: its methods are not on []T
+				z = t.vType(tt) + "(" + z + ")"
+			}
+			return z
 		}
 		return t.vType(tt) + "{" + init + "}"
 	case *types.Struct:
@@ -732,4 +746,31 @@ func localTParams(obj *types.TypeName) []*types.TypeParam {
 	walk(obj.Type().Underlying())
 	sort.Slice(out, func(i, j int) bool { return out[i].Index() < out[j].Index() })
 	return out
+}
+
+// arrayTermsLen reports the longest array length (and V element type) of a
+// type parameter whose constraint lists only array types.
+func (t *pkgT) arrayTermsLen(tp *types.TypeParam) (int, string) {
+	iface, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return 0, ""
+	}
+	n, elem := 0, ""
+	for i := 0; i < iface.NumEmbeddeds(); i++ {
+		u, ok := iface.EmbeddedType(i).(*types.Union)
+		if !ok {
+			return 0, ""
+		}
+		for j := 0; j < u.Len(); j++ {
+			at, ok := u.Term(j).Type().(*types.Array)
+			if !ok || !t.loweredArray(at) {
+				return 0, ""
+			}
+			if int(at.Len()) > n {
+				n = int(at.Len())
+			}
+			elem = t.elemType(at.Elem())
+		}
+	}
+	return n, elem
 }

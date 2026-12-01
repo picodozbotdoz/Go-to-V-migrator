@@ -15,6 +15,8 @@ var stdValues = map[string]string{
 	"os.Args":               "os.args",
 	"strconv.IntSize":       "32", // V int is 32-bit
 	"os.Stdin":              "go2v.stdin_file()",
+	"os.Interrupt":          "go2v.OsSignal(go_syscall.sigint)",
+	"os.Kill":               "go2v.OsSignal(go_syscall.sigkill)",
 	"os.Stdout":             "go2v.stdout_file()",
 	"os.Stderr":             "go2v.stderr_file()",
 	"os.ErrNotExist":        "go2v.err_not_exist",
@@ -162,6 +164,8 @@ var stdFuncs = map[string]string{
 	"os.Getpid":                            "go2v.getpid()",
 	"os.FindProcess":                       "go2v.find_process($0)",
 	"os.Rename":                            "go2v.os_rename($0, $1)",
+	"os.Chmod":                             "os.chmod($0, int($1))",
+	"os.Executable":                        "go2v.os_executable()",
 	"os.UserHomeDir":                       "go2v.user_home_dir()",
 	"os.UserCacheDir":                      "go2v.user_cache_dir()",
 	"os.UserConfigDir":                     "go2v.user_config_dir()",
@@ -172,7 +176,7 @@ var stdFuncs = map[string]string{
 	"maps.Clone":                           "$0.clone()",
 	"os.Exit":                              "exit($0)",
 	"os.Getenv":                            "os.getenv($0)",
-	"os.ReadFile":                          "os.read_bytes($0)",
+	"os.ReadFile":                          "go2v.os_read_file($0)",
 	"os.WriteFile":                         "go2v.write_file($0, $1, u32($2))",
 	"os.MkdirAll":                          "go2v.mkdir_all($0, u32($1))",
 	"os.Mkdir":                             "go2v.mkdir($0, u32($1))",
@@ -380,6 +384,11 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		}
 		// any other io.Writer (an *os.File, a shim or translated type, an
 		// interface value): call its Write
+		if _, isCall := ast.Unparen(c.Args[0]).(*ast.CallExpr); isCall {
+			// a call result cannot be a mut receiver: write via a local
+			t.imports["go2v"] = true
+			return "go2v.fwrite(" + t.expr(c.Args[0]) + ", (" + s + ").bytes())", true
+		}
 		return t.expr(c.Args[0]) + ".write((" + s + ").bytes()) or { 0 }", true
 	case "slices.Contains", "slices.Index":
 		// identity semantics for pointers and interfaces (V == compares pointees)
@@ -455,6 +464,55 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return "go2v_cut(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 	case "strconv.Quote":
 		t.ensureQuoteHelper()
+	case "fmt.Scanln", "fmt.Scan":
+		// fmt.Scanln(&s, &n): split one stdin line into the targets
+		var tgts []string
+		for _, a := range c.Args {
+			u, ok := ast.Unparen(a).(*ast.UnaryExpr)
+			if !ok || u.Op != token.AND {
+				tgts = nil
+				break
+			}
+			switch b, _ := t.typeOf(u.X).Underlying().(*types.Basic); {
+			case b != nil && b.Info()&types.IsString != 0:
+				tgts = append(tgts, t.expr(u.X)+" = %s or { '' }")
+			case b != nil && b.Info()&types.IsInteger != 0:
+				tgts = append(tgts, t.expr(u.X)+" = "+t.vType(t.typeOf(u.X))+"((%s or { '0' }).i64())")
+			default:
+				tgts = nil
+			}
+			if tgts == nil {
+				break
+			}
+		}
+		if tgts != nil {
+			t.imports["go2v"] = true
+			w := t.tmp("scw")
+			t.pre = append(t.pre, w+" := go2v.scan_words()")
+			for i, tg := range tgts {
+				t.pre = append(t.pre, fmt.Sprintf(tg, fmt.Sprintf("%s[%d]", w, i)))
+			}
+			return "go2v.scan_n(" + w + ", " + strconv.Itoa(len(tgts)) + ")", true
+		}
+	case "fmt.Fscanln":
+		// fmt.Fscanln(r, &s...): string targets only
+		var ps []string
+		for _, a := range c.Args[1:] {
+			u, ok := ast.Unparen(a).(*ast.UnaryExpr)
+			if !ok || u.Op != token.AND || !isStringBasic(t.typeOf(u.X)) {
+				ps = nil
+				break
+			}
+			ps = append(ps, "&"+t.expr(u.X))
+		}
+		if ps != nil {
+			t.imports["go2v"] = true
+			return "go2v.fscanln_strs(" + t.expr(c.Args[0]) + ", " + strings.Join(ps, ", ") + ")", true
+		}
+	case "io/fs.WalkDir":
+		if isEmbedFSType(t.typeOf(c.Args[0])) {
+			return "(" + t.expr(c.Args[0]) + ").walk_dir(" + t.expr(c.Args[1]) + ", " + t.expr(c.Args[2]) + ")", true
+		}
 	case "io/fs.Stat", "io/fs.ReadFile", "io/fs.ReadDir":
 		// go:embed: route through the generated Go2vEmbedFS methods; the
 		// first argument is the embed.FS value itself, so no fs.FS interface
@@ -589,6 +647,9 @@ var stdMethods = map[string]string{
 	"encoding/binary.bigEndian.PutUint64":    "go2v_put_u64_be($0, $1)",
 	"encoding/binary.littleEndian.PutUint32": "go2v_put_u32_le($0, $1)",
 	"encoding/binary.littleEndian.PutUint64": "go2v_put_u64_le($0, $1)",
+	"sort.StringSlice.Sort":                  "$r.sort()",
+	"sort.IntSlice.Sort":                     "$r.sort()",
+	"sort.Float64Slice.Sort":                 "$r.sort()",
 	"strings.Reader.ReadByte":                "$r.read_byte()",
 	"strings.Reader.UnreadByte":              "$r.unread_byte()",
 	"strings.Reader.ReadRune":                "$r.read_rune()",
@@ -624,6 +685,10 @@ var stdMethods = map[string]string{
 	"runtime.Func.Name":                      "$r.name",
 	"bytes.Buffer.WriteTo":                   "go_bytes.builder_write_to(mut $v, $0)",
 	"bytes.Buffer.ReadFrom":                  "go_bytes.builder_read_from(mut $v, $0)",
+	"bytes.Buffer.ReadString":                "go_bytes.builder_read_string(mut $v, $0)",
+	"bytes.Buffer.ReadBytes":                 "go_bytes.builder_read_bytes(mut $v, $0)",
+	"bytes.Buffer.Read":                      "go_bytes.builder_read(mut $v, mut $0)",
+	"bytes.Buffer.ReadByte":                  "go_bytes.builder_read_byte(mut $v)",
 	// os.ReadDir/os.Stat and the embed fs helpers return go2v.DirEntry and
 	// go2v.FileInfo structs (vlib/go2v).
 	"io/fs.DirEntry.Name":      "$r.name",
@@ -744,12 +809,12 @@ var stdResultFuncs = map[string]bool{
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
-	"bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
+	"bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "bytes.Buffer.ReadString": true, "bytes.Buffer.ReadBytes": true, "bytes.Buffer.Read": true, "bytes.Buffer.ReadByte": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)
-	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "embed.FS.ReadFile": true,
-	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true,
+	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "io/fs.WalkDir": true, "fmt.Fscanln": true, "embed.FS.ReadFile": true,
+	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true, "os.Chmod": true, "os.Executable": true,
 	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "encoding/xml.Unmarshal": true, "encoding/xml.Marshal": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
 	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
@@ -1130,3 +1195,8 @@ fn go2v_wrap_err1(msg string, part IError) IError {
 	return &Go2vWrapErr1{msg_: msg, part_: part}
 }
 `
+
+func isStringBasic(tt types.Type) bool {
+	b, ok := tt.Underlying().(*types.Basic)
+	return ok && b.Info()&types.IsString != 0
+}

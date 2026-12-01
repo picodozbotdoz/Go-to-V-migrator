@@ -512,6 +512,10 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 	var b, ptrCases strings.Builder
 	b.WriteString("\tif a.type_idx() != b.type_idx() {\n\t\treturn false\n\t}\n")
 	b.WriteString("\tif " + t.ifaceTest("a", it, nil) + " {\n\t\treturn true\n\t}\n")
+	if iv == "go2v.OsSignal" {
+		// os.Signal values are shim syscall.Signal numbers
+		b.WriteString("\tif a.go2v_signal_num() == b.go2v_signal_num() {\n\t\treturn true\n\t}\n")
+	}
 	var vals []types.Type
 	iface := it.Underlying().(*types.Interface)
 	if iface.Empty() {

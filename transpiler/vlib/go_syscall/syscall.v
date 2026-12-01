@@ -105,6 +105,10 @@ pub fn (s Signal) str() string {
 
 pub fn (s Signal) go2v_stringer() {}
 
+pub const stdin = 0
+pub const stdout = 1
+pub const stderr = 2
+
 pub const sighup = Signal(1)
 pub const sigint = Signal(2)
 pub const sigquit = Signal(3)
