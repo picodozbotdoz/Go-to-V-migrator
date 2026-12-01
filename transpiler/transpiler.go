@@ -2675,15 +2675,35 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 			}
 			seen[vt] = true
 			keys = append(keys, vt)
-			ls := []string{"{", "\tmut ka := &" + vt + "{}"}
+			// method values alone do not make V emit the instance: calls
+			// (never run) do for parameterless methods
+			ls := []string{"{", "\tmut ka := &" + vt + "{}", "\tif ka == unsafe { nil } {"}
 			for i := 0; i < nt.Origin().NumMethods(); i++ {
 				m := nt.Origin().Method(i)
 				if skipFuncs[t.pkg.Path()+"."+nt.Obj().Name()+"."+m.Name()] {
 					continue
 				}
-				ls = append(ls, "\t_ = unsafe { ka."+t.objName(m)+" }")
+				sig := m.Type().(*types.Signature)
+				call := "ka." + t.objName(m) + "()"
+				switch {
+				case sig.Params().Len() > 0 || sig.Variadic():
+					ls = append(ls, "\t\t_ = unsafe { ka."+t.objName(m)+" }")
+					continue
+				case isResultSig(sig):
+					call += " or { panic(err) }"
+				}
+				switch n := sig.Results().Len(); {
+				case isResultSig(sig) && n == 1, n == 0:
+					ls = append(ls, "\t\t"+call)
+				case isResultSig(sig):
+					ls = append(ls, "\t\t"+strings.TrimSuffix(strings.Repeat("_, ", n-1), ", ")+" := "+call)
+				case n == 1:
+					ls = append(ls, "\t\t_ := "+call)
+				default:
+					ls = append(ls, "\t\t"+strings.TrimSuffix(strings.Repeat("_, ", n), ", ")+" := "+call)
+				}
 			}
-			ls = append(ls, "}")
+			ls = append(ls, "\t}", "}")
 			lines[vt] = ls
 		}
 	}
