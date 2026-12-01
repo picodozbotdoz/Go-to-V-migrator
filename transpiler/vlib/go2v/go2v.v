@@ -56,8 +56,8 @@ pub fn box_of[T, I](x I) bool {
 
 // reint reinterprets s as D (same layout): a captured generic value
 // re-typed for one instance of a monomorphized generic closure.
-pub fn reint[D, S](s S) D {
-	return unsafe { (&Cell[D](voidptr(&s))).v }
+pub fn reint[D](p voidptr) D {
+	return unsafe { (&Cell[D](p)).v }
 }
 
 // mkey is the PMap key of x: field values for structs, identity otherwise.

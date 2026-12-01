@@ -1,7 +1,6 @@
 package transpiler
 
 import (
-	"fmt"
 	"go/ast"
 	"go/types"
 	"sort"
@@ -13,7 +12,10 @@ import (
 // function alone: later instances miss struct declarations, $if branches
 // and interface casts. A generic closure whose enclosing declaration has a
 // known, small set of instances is emitted as one concrete closure per
-// instance, selected with $if T is X.
+// instance, selected at run time by typeof[T]().idx. The concrete closures
+// still list the type parameters: V drops the enclosing function's generic
+// context after checking a non-generic closure in it ($if T is X does the
+// same), so they stay generic in form with fully concrete bodies.
 
 // monoIndex maps generic declarations (origin *types.Func or generic
 // *types.TypeName) to the type-argument lists they are instantiated with,
@@ -288,10 +290,21 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 		}
 		return true
 	})
+	// they are passed as a heap copy behind a voidptr and re-read with the
+	// concrete type inside each instance's closure (V mis-checks the
+	// enclosing function when such values are named inside $if T is)
+	ptrOf := map[string]string{}
 	for _, v := range genCaps {
 		if t.boxed[v] || t.fn != nil && t.fn.errRename[v] != "" {
 			return ""
 		}
+		vn := t.objName(v)
+		for _, c := range caps {
+			if c == "mut "+vn {
+				return "" // writes must persist across calls
+			}
+		}
+		ptrOf[vn] = ""
 	}
 	owner, tpl := t.enclosingGenericDecl(fl)
 	if owner == nil {
@@ -313,6 +326,22 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 	name := t.tmp("gfn")
 	ind := strings.Repeat("\t", t.ind)
 	var b strings.Builder
+	bcaps := append([]string(nil), caps...)
+	for _, v := range genCaps {
+		vn := t.objName(v)
+		pn := t.tmp(vn + "_p")
+		ptrOf[vn] = pn
+		b.WriteString("mut " + pn + "v := unsafe { " + vn + " }\n" + ind + pn + " := unsafe { memdup(voidptr(&" + pn + "v), int(sizeof(" + pn + "v))) }\n" + ind)
+		for i, c := range bcaps {
+			if c == vn {
+				bcaps[i] = pn
+			}
+		}
+	}
+	if len(genCaps) > 0 {
+		t.imports["go2v"] = true
+	}
+	caps = bcaps
 	b.WriteString("mut " + name + " := fn " + capList(caps) + "[" + strings.Join(tps, ", ") + "] (" + params + ")" + res + " {\n" + ind + "\tpanic('go2v: no instance of this generic closure')\n" + ind + "}\n")
 	seen := map[string]bool{}
 	first := true
@@ -324,7 +353,7 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 				return ""
 			}
 			rep[n] = in[idx[n]]
-			conds = append(conds, n+" is "+in[idx[n]])
+			conds = append(conds, "typeof["+n+"]().idx == typeof["+in[idx[n]]+"]().idx")
 		}
 		k := strings.Join(conds, " && ")
 		if seen[k] {
@@ -332,29 +361,18 @@ func (t *pkgT) monoClosure(fl *ast.FuncLit, caps []string, tps []string, params,
 		}
 		seen[k] = true
 		if first {
-			b.WriteString(ind + "$if " + k + " {\n")
+			b.WriteString(ind + "if " + k + " {\n")
 			first = false
 		} else {
-			b.WriteString(ind + "} $else $if " + k + " {\n")
+			b.WriteString(ind + "} else if " + k + " {\n")
 		}
-		bcaps := append([]string(nil), caps...)
 		bbody := replaceLetters(body, rep)
 		for _, v := range genCaps {
 			vn := t.objName(v)
-			nn := vn + "_m" + fmt.Sprint(len(seen))
-			gt := t.vType(v.Type())
-			b.WriteString(ind + "\t" + nn + " := go2v.reint[" + replaceLetters(gt, rep) + ", " + gt + "](" + vn + ")\n")
-			for i, c := range bcaps {
-				if c == vn {
-					bcaps[i] = nn
-				} else if c == "mut "+vn {
-					bcaps[i] = "mut " + nn
-				}
-			}
-			bbody = renameIdent(bbody, vn, nn)
+			nn := vn + "_m"
+			bbody = ind + "\t\t" + nn + " := go2v.reint[" + replaceLetters(t.vType(v.Type()), rep) + "](" + ptrOf[vn] + ")\n" + renameIdent(bbody, vn, nn)
 		}
-		t.imports["go2v"] = true
-		b.WriteString(ind + "\t" + name + " = fn " + capList(bcaps) + "(" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + bbody + ind + "\t}\n")
+		b.WriteString(ind + "\t" + name + " = fn " + capList(caps) + "[" + strings.Join(tps, ", ") + "] (" + replaceLetters(params, rep) + ")" + replaceLetters(res, rep) + " {\n" + bbody + ind + "\t}\n")
 	}
 	b.WriteString(ind + "}")
 	t.pre = append(t.pre, b.String())
