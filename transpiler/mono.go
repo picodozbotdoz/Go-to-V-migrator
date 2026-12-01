@@ -182,6 +182,10 @@ func (t *pkgT) concreteInsts(owner types.Object, depth int, visiting map[types.O
 			add(l)
 		}
 	}
+	// Info.Instances is a map: sort so output is deterministic.
+	sort.Slice(out, func(i, j int) bool {
+		return strings.Join(out[i], "\x1f") < strings.Join(out[j], "\x1f")
+	})
 	return out, true
 }
 
