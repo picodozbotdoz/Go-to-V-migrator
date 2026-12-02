@@ -3095,10 +3095,55 @@ func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) 
 	case strings.HasPrefix(r, "!"):
 		body = "return " + call + "!"
 	}
+	// inside a generic function, a closure mentioning its type parameters
+	// must list them: fn [caps] [T] (...)
+	tpn := typeParamNames(sig)
+	for _, l := range typeArgLetters(callee) {
+		tpn = append(tpn, l)
+	}
+	gen := ""
+	if tps := t.enclosingTPs(dedupe(tpn)); len(tps) > 0 {
+		sort.Strings(tps)
+		gen = "[" + strings.Join(tps, ", ") + "] "
+		if caps == "" {
+			gc := t.tmp("gc")
+			t.pre = append(t.pre, gc+" := 0")
+			caps = "[" + gc + "]"
+		}
+	}
 	if caps != "" {
 		caps += " "
 	}
-	return "fn " + caps + "(" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+	return "fn " + caps + gen + "(" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+}
+
+// typeArgLetters returns the single-letter type arguments of a rendered
+// generic call target (f[T], f[T, U]).
+func typeArgLetters(callee string) []string {
+	i := strings.LastIndexByte(callee, '[')
+	if i < 0 || !strings.HasSuffix(callee, "]") {
+		return nil
+	}
+	var out []string
+	for _, a := range strings.Split(callee[i+1:len(callee)-1], ",") {
+		a = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(a), "&"))
+		if len(a) == 1 && a[0] >= 'A' && a[0] <= 'Z' {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func dedupe(xs []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, x := range xs {
+		if !seen[x] {
+			seen[x] = true
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // hoistGenericClosure moves a generic closure's body into a generic

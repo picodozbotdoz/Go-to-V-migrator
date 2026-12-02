@@ -772,7 +772,7 @@ func (t *pkgT) emitAnonForwarders(vt string, st *types.Struct) {
 		if t.skippedStdMethod(m) || t.shimIfaceLacks(m) {
 			continue
 		}
-		if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode == modeMapped && fwdMappedBodies[t.stdMethodKey(m)] == "" {
+		if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode != modeTranslate && strings.HasPrefix(t.stdMethodKey(m), "bytes.Buffer.") && fwdMappedBodies[t.stdMethodKey(m)] == "" {
 			continue // no V form for this promoted std method
 		}
 		t.emitForwarder(vt, st, m, idx)
@@ -814,7 +814,7 @@ func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int)
 			lastPtr = true
 		}
 	}
-	if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode == modeMapped {
+	if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode != modeTranslate {
 		if tpl := fwdMappedBodies[t.stdMethodKey(m)]; tpl != "" {
 			val := strings.Join(path, ".")
 			if lastPtr {

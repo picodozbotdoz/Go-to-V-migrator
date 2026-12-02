@@ -884,10 +884,5 @@ func namedBasic(tt types.Type) bool {
 // mismatched when a variadic parameter uses a fn type alias of another
 // module (opt ...options.Option).
 func (t *pkgT) variadicElemV(el types.Type) string {
-	if n, ok := types.Unalias(el).(*types.Named); ok && n.TypeParams().Len() == 0 {
-		if _, isSig := n.Underlying().(*types.Signature); isSig {
-			return t.vType(n.Underlying())
-		}
-	}
 	return t.vType(el)
 }
