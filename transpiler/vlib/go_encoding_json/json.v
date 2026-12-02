@@ -936,6 +936,14 @@ pub fn to_any(j JVal) go2v.Any {
 			return go2v.Any(out)
 		}
 		.object {
+			if any_pmap {
+				// the program keeps map[string]any as a reference map
+				mut pm := go2v.new_pmap[string, go2v.Any]()
+				for i, k in j.keys {
+					pm.set(k, to_any(j.vals[i]))
+				}
+				return go2v.Any(pm)
+			}
 			mut out := map[string]go2v.Any{}
 			for i, k in j.keys {
 				out[k] = to_any(j.vals[i])
@@ -976,6 +984,13 @@ fn to_any_num(j JVal) go2v.Any {
 			return go2v.Any(out)
 		}
 		.object {
+			if any_pmap {
+				mut pm := go2v.new_pmap[string, go2v.Any]()
+				for i, k in j.keys {
+					pm.set(k, to_any_num(j.vals[i]))
+				}
+				return go2v.Any(pm)
+			}
 			mut out := map[string]go2v.Any{}
 			for i, k in j.keys {
 				out[k] = to_any_num(j.vals[i])

@@ -470,7 +470,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 	case *types.Signature:
 		return t.elemType(tt) + "(unsafe { nil })"
 	case *types.Chan:
-		return "(" + t.vType(tt) + "{})" // `or { chan T{} }` does not parse
+		return t.nilChan(tt)
 	case *types.Interface:
 		if z := t.nilIfaceValue(tt); z != "" {
 			return z

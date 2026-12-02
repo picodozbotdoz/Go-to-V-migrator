@@ -4,6 +4,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 LOG = sys.argv[2]
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
+    def do_GET(self):
+        body = b'<html><head><title>Mock page</title></head><body><h1>Hi</h1><p>Static text.</p></body></html>'
+        self.send_response(200); self.send_header('Content-Type', 'text/html')
+        self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
     def do_POST(self):
         n = int(self.headers.get('Content-Length', 0))
         req = json.loads(self.rfile.read(n) or b'{}')

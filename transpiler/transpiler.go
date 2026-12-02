@@ -271,6 +271,10 @@ func TranspileDir(dir string) (*Result, error) {
 		}
 		res.Warnings = append(res.Warnings, r.Warnings...)
 	}
+	if _, ok := res.Files["go_encoding_json/json.v"]; ok {
+		// decoded JSON objects take the program's map[string]any form
+		res.Files["go_encoding_json/go2v_cfg.v"] = fmt.Sprintf("module go_encoding_json\n\nconst any_pmap = %v\n", prog.refMaps["map[string]interface{}"])
+	}
 	return res, nil
 }
 
@@ -1177,6 +1181,9 @@ func (t *pkgT) fieldDefault(tt types.Type) string {
 		return t.nilIfaceValue(tt)
 	case *types.Signature:
 		return "unsafe { nil }"
+	case *types.Chan:
+		t.imports["go2v"] = true
+		return t.nilChan(tt) // nil channel
 	}
 	return ""
 }
