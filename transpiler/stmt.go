@@ -1148,6 +1148,24 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 
 func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	ctx := t.fn
+	if ctx != nil && ctx.parent != nil {
+		// `return &f` of a closure-local struct: V refuses the address of
+		// a closure's stack value; f is dead after return, so copy it
+		for _, r := range s.Results {
+			if u, ok := ast.Unparen(r).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if id, ok := ast.Unparen(u.X).(*ast.Ident); ok {
+					if v, ok := t.info.Uses[id].(*types.Var); ok && v.Parent() != nil && v.Parent() != t.pkg.Scope() {
+						if _, st := v.Type().Underlying().(*types.Struct); st && !t.boxed[v] {
+							if t.retAddr == nil {
+								t.retAddr = map[*ast.UnaryExpr]bool{}
+							}
+							t.retAddr[u] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	if ctx.defersBeforeReturn && !ctx.inDeferReturn {
 		// Go evaluates results, runs defers (which may modify named results),
 		// then returns the named results.

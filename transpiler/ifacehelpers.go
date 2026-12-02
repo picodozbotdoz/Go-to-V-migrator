@@ -328,7 +328,7 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 		variadic := sig.Variadic() && i == sig.Params().Len()-1
 		ty := t.paramVType(v.Type())
 		if variadic {
-			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
+			ty = "..." + t.variadicElemV(v.Type().(*types.Slice).Elem())
 		}
 		// positional names: Go's may shadow modules the helpers file
 		// imports (html, session, tools), and a and A both snake to a
@@ -772,6 +772,9 @@ func (t *pkgT) emitAnonForwarders(vt string, st *types.Struct) {
 		if t.skippedStdMethod(m) || t.shimIfaceLacks(m) {
 			continue
 		}
+		if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode == modeMapped && fwdMappedBodies[t.stdMethodKey(m)] == "" {
+			continue // no V form for this promoted std method
+		}
 		t.emitForwarder(vt, st, m, idx)
 	}
 }
@@ -809,6 +812,24 @@ func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int)
 		if p, okp := cur.(*types.Pointer); okp {
 			cur = p.Elem()
 			lastPtr = true
+		}
+	}
+	if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode == modeMapped {
+		if tpl := fwdMappedBodies[t.stdMethodKey(m)]; tpl != "" {
+			val := strings.Join(path, ".")
+			if lastPtr {
+				val = "(*" + val + ")"
+			}
+			body := strings.ReplaceAll(strings.ReplaceAll(tpl, "$r", strings.Join(path, ".")), "$v", val)
+			for i, a := range splitArgs(args) {
+				body = strings.ReplaceAll(body, fmt.Sprintf("$%d", i), strings.TrimPrefix(a, "mut "))
+			}
+			pub := ""
+			if m.Exported() {
+				pub = "pub "
+			}
+			t.helpers[key] = fmt.Sprintf("%sfn (mut %s %s) %s(%s)%s {\n\t%s\n}\n", pub, fwdRecv, vt, t.objName(m), params, t.resultString(sig), body)
+			return
 		}
 	}
 	t.fwdLastPtr = lastPtr
@@ -994,4 +1015,40 @@ func splitArgs(args string) []string {
 		}
 	}
 	return append(out, strings.TrimSpace(args[start:]))
+}
+
+// stdMethodKey is "pkg/path.Type.Method" for a method of a named std type.
+func (t *pkgT) stdMethodKey(m *types.Func) string {
+	sig, ok := m.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || m.Pkg() == nil {
+		return ""
+	}
+	n, ok := derefType(sig.Recv().Type()).(*types.Named)
+	if !ok {
+		return ""
+	}
+	return m.Pkg().Path() + "." + n.Obj().Name() + "." + m.Name()
+}
+
+// fwdMappedBodies are forwarder bodies for methods promoted from embedded
+// mapped std types (struct{ *bytes.Buffer }); $r is the embedded field,
+// $v its value form, $N the parameters. Other promoted methods of mapped
+// types get no forwarder.
+var fwdMappedBodies = map[string]string{
+	"bytes.Buffer.Len":         "return $r.len",
+	"bytes.Buffer.Cap":         "return $r.cap",
+	"bytes.Buffer.Available":   "return $r.cap - $r.len",
+	"bytes.Buffer.Bytes":       "return $v[0..$v.len]",
+	"bytes.Buffer.String":      "return $r.bytestr()",
+	"bytes.Buffer.Reset":       "$r.clear()",
+	"bytes.Buffer.ReadByte":    "return go_bytes.builder_read_byte(mut $v)",
+	"bytes.Buffer.Read":        "return go_bytes.builder_read(mut $v, mut $0)",
+	"bytes.Buffer.Next":        "return go_bytes.builder_next(mut $v, $0)",
+	"bytes.Buffer.ReadBytes":   "return go_bytes.builder_read_bytes(mut $v, $0)",
+	"bytes.Buffer.ReadString":  "return go_bytes.builder_read_string(mut $v, $0)",
+	"bytes.Buffer.Write":       "return $r.write($0)",
+	"bytes.Buffer.WriteString": "$r.write_string($0)\n\treturn $0.len",
+	"bytes.Buffer.WriteByte":   "$r.write_u8($0)",
+	"bytes.Buffer.WriteTo":     "return go_bytes.builder_write_to(mut $v, $0)",
+	"bytes.Buffer.ReadFrom":    "return go_bytes.builder_read_from(mut $v, $0)",
 }

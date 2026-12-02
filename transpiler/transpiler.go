@@ -49,16 +49,17 @@ type pkgT struct {
 	imports         map[string]bool // V imports of the current file
 	helpers         map[string]string
 	helperNm        []string
-	hoisted         []string        // hoisted local type declarations
-	rtFnN           int             // lifted descriptor fns (liftRTFn)
-	rtFields        []string        // descriptor field of each lifted fn
-	fwdLastPtr      bool            // fwdCall: the embedded field reached is a pointer
-	derefStructCopy bool            // emitting the RHS of *p = *q
-	impVMods        map[string]bool // V module names of the imports (importedVMods)
-	derefCopy       bool            // rendering x := *recv (see StarExpr)
-	structNames     map[string]bool // "mod.Name" of every emitted struct (inlineCells)
-	gcloN           int             // hoisted generic closure bodies
-	skippedSpans    []posSpan       // dropped top-level specs and funcs: their expressions need no helpers
+	hoisted         []string                // hoisted local type declarations
+	rtFnN           int                     // lifted descriptor fns (liftRTFn)
+	rtFields        []string                // descriptor field of each lifted fn
+	fwdLastPtr      bool                    // fwdCall: the embedded field reached is a pointer
+	derefStructCopy bool                    // emitting the RHS of *p = *q
+	impVMods        map[string]bool         // V module names of the imports (importedVMods)
+	retAddr         map[*ast.UnaryExpr]bool // `return &f` in closures (emitReturn)
+	derefCopy       bool                    // rendering x := *recv (see StarExpr)
+	structNames     map[string]bool         // "mod.Name" of every emitted struct (inlineCells)
+	gcloN           int                     // hoisted generic closure bodies
+	skippedSpans    []posSpan               // dropped top-level specs and funcs: their expressions need no helpers
 	spansSorted     bool
 	duckLetters     map[types.Object]string   // duck params -> their type parameter (isDuckParam)
 	genTypes        []string                  // generic type declarations (emitted in a file V parses first)
@@ -2094,7 +2095,7 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 			typ = t.paramVType(ty)
 		}
 		if sig.Variadic() && i == ps.Len()-1 {
-			typ = "..." + t.vType(ty.(*types.Slice).Elem())
+			typ = "..." + t.variadicElemV(ty.(*types.Slice).Elem())
 		}
 		if isDuckParam(v) {
 			// V cannot check generic interfaces: the parameter becomes an
@@ -2285,6 +2286,9 @@ func shimHasMethod(vmod, tn, name string) bool {
 }
 
 func (t *pkgT) aliasIfRef(v string, ty types.Type) string {
+	if isTypeParam(ty) {
+		return "unsafe { " + v + " }" // an instance may be a slice
+	}
 	switch ty.Underlying().(type) {
 	case *types.Slice, *types.Map, *types.Pointer, *types.Struct:
 		// (a struct copy is shallow in Go too: its slices keep sharing)
@@ -2397,7 +2401,7 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 		v := sig.Params().At(i)
 		ty := t.paramVType(v.Type())
 		if sig.Variadic() && i == sig.Params().Len()-1 {
-			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
+			ty = "..." + t.variadicElemV(v.Type().(*types.Slice).Elem())
 		}
 		if i == 0 && mut0 {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param

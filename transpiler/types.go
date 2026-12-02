@@ -878,3 +878,16 @@ func namedBasic(tt types.Type) bool {
 	_, ok = n.Underlying().(*types.Basic)
 	return ok
 }
+
+// variadicElemV renders the element type of a variadic parameter. A named
+// non-generic fn type is spelled out: V reports interface implementations
+// mismatched when a variadic parameter uses a fn type alias of another
+// module (opt ...options.Option).
+func (t *pkgT) variadicElemV(el types.Type) string {
+	if n, ok := types.Unalias(el).(*types.Named); ok && n.TypeParams().Len() == 0 {
+		if _, isSig := n.Underlying().(*types.Signature); isSig {
+			return t.vType(n.Underlying())
+		}
+	}
+	return t.vType(el)
+}

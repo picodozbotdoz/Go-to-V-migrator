@@ -879,6 +879,7 @@ pub struct Transport {
 pub mut:
 	max_idle_conns          int
 	max_idle_conns_per_host int
+	max_conns_per_host      int
 	idle_conn_timeout       go_time.Duration_
 	tls_handshake_timeout   go_time.Duration_
 	response_header_timeout go_time.Duration_

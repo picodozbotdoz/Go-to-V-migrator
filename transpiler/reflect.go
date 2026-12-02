@@ -851,5 +851,10 @@ func anyWrap(s string) string {
 	if strings.HasPrefix(s, "[") {
 		return "go2v.pany(" + s + ")"
 	}
+	if isIdentLike(s) && !strings.Contains(s, ".") && s != "true" && s != "false" {
+		// a for-in value variable cannot be boxed directly (V: "might be
+		// stored on stack"); through a generic parameter it is copied
+		return "go2v.pany(" + s + ")"
+	}
 	return "go2v.Any(" + s + ")"
 }

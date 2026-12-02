@@ -161,7 +161,7 @@ mut:
 
 pub interface ReadSeekCloser {
 	ReadSeeker // embedded whole so a ReadSeekCloser converts to io.ReadSeeker in V
-	Closer
+	ReadCloser // and to io.ReadCloser
 	// own method: V treats method-less interfaces as empty (implemented
 	// by every type in the program)
 mut:

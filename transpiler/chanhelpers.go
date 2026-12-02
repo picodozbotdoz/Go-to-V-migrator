@@ -331,7 +331,13 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 					if id, ok := l.(*ast.Ident); ok && a.tok == token.DEFINE && t.isNewDef(l) && !t.boxed[t.info.Defs[id]] {
 						t.p("%s := %s", t.lhsName(l, true), vals[j])
 					} else {
-						t.p("%s = %s", t.lhsName(l, false), vals[j])
+						v := vals[j]
+						if j == 0 {
+							if _, sl := t.typeOf(l).Underlying().(*types.Slice); sl {
+								v = "unsafe { " + v + " }" // V rejects array = array
+							}
+						}
+						t.p("%s = %s", t.lhsName(l, false), v)
 					}
 				}
 			}

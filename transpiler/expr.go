@@ -947,6 +947,9 @@ func (t *pkgT) needImportsFor(v string) {
 func (t *pkgT) unary(x *ast.UnaryExpr) string {
 	switch x.Op {
 	case token.AND:
+		if t.retAddr[x] {
+			return "&" + t.vType(t.typeOf(x.X)) + "{\n\t\t..." + t.expr(x.X) + "\n\t}"
+		}
 		if obj, ok := t.foreignGlobalObj(x.X); ok {
 			// &pkg.Var of another module's __global: its address accessor
 			return "unsafe { &" + t.vType(obj.Type()) + "(" + t.modRef(obj.Pkg()) + ".go2v_g_" + t.objName(obj) + "_ptr()) }"
@@ -1368,7 +1371,7 @@ func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool, recvT type
 		}
 		ty := t.vType(sig.Params().At(i).Type())
 		if sig.Variadic() && i == sig.Params().Len()-1 {
-			ty = "..." + t.vType(sig.Params().At(i).Type().(*types.Slice).Elem())
+			ty = "..." + t.variadicElemV(sig.Params().At(i).Type().(*types.Slice).Elem())
 		}
 		fmt.Fprintf(&params, "p%d_ %s", i, ty)
 	}
@@ -1998,6 +2001,9 @@ func (t *pkgT) lenArg(e ast.Expr) string {
 	v := t.expr(e)
 	if b, ok := t.typeOf(e).Underlying().(*types.Basic); ok && b.Kind() != types.Int && b.Info()&types.IsUntyped == 0 {
 		return "int(" + v + ")"
+	}
+	if isTypeParam(t.typeOf(e)) {
+		return "int(" + v + ")" // a generic integer index
 	}
 	return v
 }

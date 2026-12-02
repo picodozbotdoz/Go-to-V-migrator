@@ -903,3 +903,4 @@ pub fn (_ Weekday) go2v_stringer() {}
 pub fn go2v_any_anchor() []go2v.Any {
 	return [go2v.Any(Duration_(0)), go2v.Any(Month(0)), go2v.Any(Weekday(0))]
 }
+pub fn (_ Time_) go2v_stringer() {}
