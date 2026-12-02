@@ -1611,9 +1611,21 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 		if c.Ellipsis.IsValid() && i == len(c.Args)-1 {
 			// spelled-out fn variadics (variadicElemV) do not accept a slice of
 			// a fn alias; re-type the elements
-			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() && isMethodCall(t.info, c) && !(t.isVariadicParam(a) && t.fn.sig.Recv() != nil) {
-				if sig, isSig := sl.Elem().Underlying().(*types.Signature); isSig && !hasTypeParam(sl.Elem()) {
-					s = "(" + s + ").map(fn (e " + t.elemType(sl.Elem()) + ") " + t.vType(sig) + " { return e })"
+			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() && !hasTypeParam(sl.Elem()) {
+				if sig, isSig := sl.Elem().Underlying().(*types.Signature); isSig {
+					_, named := types.Unalias(sl.Elem()).(*types.Named)
+					srcSpelled := t.isVariadicParam(a) && t.fn.sig.Recv() != nil
+					dstSpelled := isMethodCall(t.info, c)
+					from, to := t.elemType(sl.Elem()), t.vType(sig)
+					if named && srcSpelled {
+						from = t.vType(sig)
+					}
+					if named && !dstSpelled {
+						to = t.vType(sl.Elem())
+					}
+					if (named && srcSpelled != dstSpelled) || (!named && dstSpelled && !srcSpelled) {
+						s = "(" + s + ").map(fn (e " + from + ") " + to + " { return e })"
+					}
 				}
 			}
 			s = "..." + s
