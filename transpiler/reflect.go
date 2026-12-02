@@ -430,7 +430,9 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 	vt := t.vType(tt)
 	var b strings.Builder
 	kind := reflectKind(tt)
-	f := func(format string, a ...any) { b.WriteString(fmt.Sprintf("\t\t"+format+"\n", a...)) }
+	f := func(format string, a ...any) {
+		b.WriteString("\t\t" + t.liftRTFn(fmt.Sprintf(format, a...)) + "\n")
+	}
 	b.WriteString("go_reflect.register(&go_reflect.RType{\n")
 	f("kind: go_reflect.Kind(%d)", kind)
 	f("idx: %s", t.idxOf(tt))
@@ -761,4 +763,34 @@ func (t *pkgT) promotedViaStructs(base types.Type, idx []int) bool {
 		cur = ft
 	}
 	return true
+}
+
+// liftRTFn turns a descriptor field `name: fn (params) ret { body }` into a
+// reference to a top-level function. V gives every fn literal a type of its
+// own, and the full picoclaw build has ~55k descriptor closures, which
+// overflows V's 65535-type table; named functions share one fn type per
+// signature. (The closures capture nothing.)
+func (t *pkgT) liftRTFn(line string) string {
+	k := strings.Index(line, ": fn (")
+	if k < 0 || strings.ContainsAny(line[:k], " ({") {
+		return line
+	}
+	po := k + len(": fn ")
+	pc := matchClose(line, po, '(', ')')
+	if pc < 0 {
+		return line
+	}
+	bo := strings.IndexByte(line[pc:], '{')
+	if bo < 0 {
+		return line
+	}
+	bo += pc
+	bc := matchClose(line, bo, '{', '}')
+	if bc != len(line)-1 {
+		return line
+	}
+	t.rtFnN++
+	name := fmt.Sprintf("go2v_rt%d", t.rtFnN)
+	t.hoisted = append(t.hoisted, "fn "+name+line[po:])
+	return line[:k] + ": " + name
 }

@@ -244,6 +244,7 @@ func Load(dir string) (*Program, error) {
 	p.ctxt.CgoEnabled = false
 	// Pure-Go variants of std packages that otherwise use assembly.
 	p.ctxt.BuildTags = append(p.ctxt.BuildTags, "purego", "math_big_pure_go")
+	p.ctxt.BuildTags = append(p.ctxt.BuildTags, BuildTags...)
 	bp, err := p.ctxt.ImportDir(abs, 0)
 	if err != nil {
 		return nil, err
@@ -489,6 +490,9 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 	}
 	return pk, nil
 }
+
+// BuildTags are extra build tags (go2v -tags), like go build -tags.
+var BuildTags []string
 
 // DropBlankImports lists import path prefixes whose blank imports
 // (`import _ "path"`, used for registration side effects) are removed

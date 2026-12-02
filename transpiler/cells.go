@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 )
 
@@ -12,12 +13,48 @@ import (
 // instantiation list on every walk); pkg/tools had 12k unbox2 and 4k
 // load/store instantiations and never finished. Generic struct casts do
 // not go through that path.
-func inlineCells(src string) string {
+func inlineCells(src string, isStruct func(string) bool) string {
 	n := 0
-	return inlineCellsIn(src, false, &n)
+	return inlineCellsIn(src, false, &n, isStruct)
 }
 
-func inlineCellsIn(src string, inUnsafe bool, cellN *int) string {
+var structDeclRe = regexp.MustCompile(`(?m)^(?:pub )?struct ([A-Za-z_][A-Za-z_0-9]*)\s*\{`)
+
+// collectStructs records the V names (module-qualified) of the non-generic
+// structs the package emits. A struct T can be reached through a plain
+// &T(p) cast instead of a go2v.Cell[T] instance: every Cell instance is a
+// new V type, and the full picoclaw build overflows V's 65535-type table.
+func (t *pkgT) collectStructs(set map[string]bool) {
+	add := func(src string) {
+		for _, m := range structDeclRe.FindAllStringSubmatch(src, -1) {
+			set[t.vpkg.VMod+"."+m[1]] = true
+		}
+	}
+	for _, b := range t.fileBody {
+		add(b)
+	}
+	for _, h := range t.hoisted {
+		add(h)
+	}
+	for _, h := range t.helpers {
+		add(h)
+	}
+	for _, g := range t.genTypes {
+		add(g)
+	}
+}
+
+func (t *pkgT) isStructV(name string) bool {
+	if t.structNames == nil {
+		return false
+	}
+	if !strings.Contains(name, ".") {
+		name = t.vpkg.VMod + "." + name
+	}
+	return t.structNames[name]
+}
+
+func inlineCellsIn(src string, inUnsafe bool, cellN *int, isStruct func(string) bool) string {
 	if !strings.Contains(src, "go2v.unbox2[") && !strings.Contains(src, "go2v.unref2[") &&
 		!strings.Contains(src, "go2v.unbox_str[") && !strings.Contains(src, "go_reflect.load[") &&
 		!strings.Contains(src, "go_reflect.store[") {
@@ -93,11 +130,46 @@ func inlineCellsIn(src string, inUnsafe bool, cellN *int) string {
 		}
 		targs := splitTop(src[tstart:tend])
 		args := splitTop(src[tend+2 : aend])
+		raw := append([]string(nil), args...)
 		for k := range args {
-			args[k] = inlineCellsIn(strings.TrimSpace(args[k]), false, cellN)
+			args[k] = inlineCellsIn(strings.TrimSpace(args[k]), false, cellN, isStruct)
 		}
 		rep := ""
-		if lt := strings.TrimSpace(targs[len(targs)-1]); !cellType(lt) || name == "go2v.unref2[" && strings.HasPrefix(lt, "&") {
+		lt := strings.TrimSpace(targs[len(targs)-1])
+		if isStruct != nil && isStruct(lt) {
+			// plain pointer casts: no Cell[T] instance
+			switch name {
+			case "go2v.unbox2[":
+				if len(targs) == 2 && len(args) == 1 {
+					rep = wrap("(*(&" + lt + "(go2v.ikey(" + args[0] + "))))") // (parens: V drops a bare deref before .field)
+				}
+			case "go2v.unref2[":
+				if len(targs) == 2 && len(args) == 1 {
+					rep = wrap("&" + lt + "(go2v.ikey(" + args[0] + "))")
+				}
+			case "go_reflect.load[":
+				if len(targs) == 1 && len(args) == 1 {
+					rep = wrap("(*(&" + lt + "(" + args[0] + ")))")
+				}
+			case "go_reflect.store[":
+				if len(targs) == 1 && len(args) == 2 {
+					*cellN++
+					c := fmt.Sprintf("go2v_cell%d", *cellN)
+					// the value lands inside unsafe { }: no nested unsafe
+					st := "*" + c + " = " + inlineCellsIn(strings.TrimSpace(raw[1]), true, cellN, isStruct)
+					if !inU {
+						st = "unsafe { " + st + " }"
+					}
+					rep = "mut " + c + " := " + wrap("&"+lt+"("+args[0]+")") + "\n\t" + st
+				}
+			}
+			if rep != "" {
+				out.WriteString(rep)
+				i = aend + 1
+				continue
+			}
+		}
+		if !cellType(lt) || name == "go2v.unref2[" && strings.HasPrefix(lt, "&") {
 			name = "" // keep the generic call
 		}
 		switch name {
