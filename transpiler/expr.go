@@ -1129,7 +1129,7 @@ func needsParens(e ast.Expr) bool { return false }
 func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	tt := t.typeOf(e)
 	s := t.expr(e)
-	if isErrorType(tt) {
+	if isErrorType(tt) && t.vType(tt) == "IError" {
 		if eq {
 			return s + " is none"
 		}

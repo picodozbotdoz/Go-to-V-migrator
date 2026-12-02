@@ -218,6 +218,17 @@ func (t *pkgT) anonType(tt types.Type) string {
 	if n, ok := t.anon[key]; ok {
 		return n
 	}
+	if st, ok := tt.(*types.Struct); ok {
+		// a struct field's anonymous type belongs to the field's package:
+		// one V type (core.Anon1), not a copy per user package
+		if opk := t.prog.anonStructOwner(st); opk != nil && opk != t.pkg {
+			if ot := t.prog.pkgTOf(opk); ot != nil {
+				n := t.modRef(opk) + "." + ot.anonType(tt)
+				t.anon[key] = n
+				return n
+			}
+		}
+	}
 	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
 	var tps string
 	if it, ok := tt.(*types.Interface); ok {
@@ -791,4 +802,55 @@ func (t *pkgT) arrayTermsLen(tp *types.TypeParam) (int, string) {
 		}
 	}
 	return n, elem
+}
+
+// anonStructOwner returns the translated package declaring a named struct
+// with a field of anonymous struct type st (directly or behind pointers
+// and containers).
+func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
+	if p.anonOwners == nil {
+		p.anonOwners = map[*types.Struct]*types.Package{}
+		for _, pk := range p.Pkgs {
+			if pk.Mode != modeTranslate || pk.Types == nil {
+				continue
+			}
+			sc := pk.Types.Scope()
+			for _, n := range sc.Names() {
+				tn, ok := sc.Lookup(n).(*types.TypeName)
+				if !ok {
+					continue
+				}
+				u, ok := tn.Type().Underlying().(*types.Struct)
+				if !ok {
+					continue
+				}
+				for i := 0; i < u.NumFields(); i++ {
+					ft := u.Field(i).Type()
+					for {
+						switch x := ft.(type) {
+						case *types.Pointer:
+							ft = x.Elem()
+							continue
+						case *types.Slice:
+							ft = x.Elem()
+							continue
+						case *types.Array:
+							ft = x.Elem()
+							continue
+						case *types.Map:
+							ft = x.Elem()
+							continue
+						}
+						break
+					}
+					if as, ok := ft.(*types.Struct); ok && as.NumFields() > 0 {
+						if _, seen := p.anonOwners[as]; !seen {
+							p.anonOwners[as] = pk.Types
+						}
+					}
+				}
+			}
+		}
+	}
+	return p.anonOwners[st]
 }

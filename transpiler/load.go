@@ -218,6 +218,7 @@ type Program struct {
 	copyParm       map[types.Object]bool
 	heapTypes      map[types.Object]bool
 	pruned         map[types.Object]bool // third-party declarations dropped by prune
+	anonOwners     map[*types.Struct]*types.Package
 	prunedSpecs    map[ast.Node]bool
 	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
