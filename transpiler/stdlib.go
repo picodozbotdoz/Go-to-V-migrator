@@ -137,6 +137,8 @@ var stdFuncs = map[string]string{
 	"runtime.Callers":                  "go2v.callers($0, $1)",
 	"runtime.KeepAlive":                "go2v.keep_alive($0)",
 	"runtime.Goexit":                   "go2v.goexit()",
+	"runtime.GOMAXPROCS":               "go2v.gomaxprocs($0)",
+	"runtime.NumCPU":                   "go2v.num_cpu()",
 	"runtime.SetFinalizer":             "go2v.set_finalizer()",
 	"runtime/debug.ReadBuildInfo":      "go2v.read_build_info()",
 	"runtime.FuncForPC":                "go2v.func_for_pc($0)",

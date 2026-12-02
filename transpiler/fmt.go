@@ -882,6 +882,11 @@ func (t *pkgT) visibleType(tt types.Type) bool {
 // hashStringExpr renders a string-typed expression as a plain V string
 // (named string types are cast), for %q/#q handling.
 func (t *pkgT) hashStringExpr(x string, tt types.Type) string {
+	if sl, ok := tt.Underlying().(*types.Slice); ok {
+		if b, ok := sl.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+			return "(" + x + ").bytestr()" // %#q of []byte
+		}
+	}
 	if _, named := tt.(*types.Named); named {
 		if strings.HasSuffix(x, ")") {
 			t.imports["go2v"] = true

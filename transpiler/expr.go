@@ -318,6 +318,15 @@ func (t *pkgT) expr(e ast.Expr) string {
 		return t.selector(x)
 	case *ast.StarExpr:
 		if t.derefdIdent(x.X) {
+			if pt, ok := t.typeOf(x.X).(*types.Pointer); ok && !t.lvalue && t.derefCopy {
+				if _, named := pt.Elem().(*types.Named); named {
+					if _, sl := pt.Elem().Underlying().(*types.Slice); sl {
+						// a mut slice-alias receiver reads as &Alias in V
+						// (bb := *b would copy the pointer)
+						return "(*" + t.expr(x.X) + ")"
+					}
+				}
+			}
 			return t.expr(x.X)
 		}
 		if r, ok := t.bytesStringPun(x); ok {
@@ -907,7 +916,13 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 				t.imports["strings"] = true
 				return "go2v.new_val[strings.Builder](strings.new_builder(0))"
 			}
-			return "&" + t.compositeLit(cl)
+			lit := t.compositeLit(cl)
+			if strings.HasPrefix(lit, "go2v_zero_") {
+				// a helper call (cross-module named array zero): no &call()
+				t.imports["go2v"] = true
+				return "go2v.new_val[" + t.vType(t.typeOf(cl)) + "](" + lit + ")"
+			}
+			return "&" + lit
 		}
 		if at, ok := t.typeOf(x.X).Underlying().(*types.Array); ok && !t.loweredArray(at) {
 			// V cannot reference a stack fixed array outside unsafe
@@ -1771,7 +1786,7 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			return t.vType(ty) + "{}"
 		case *types.Chan:
 			if len(c.Args) > 1 {
-				return "chan " + t.vType(u.Elem()) + "{cap: " + t.expr(c.Args[1]) + "}"
+				return "chan " + t.vType(u.Elem()) + "{cap: int(" + t.expr(c.Args[1]) + ")}"
 			}
 			return "chan " + t.vType(u.Elem()) + "{}"
 		}
@@ -2296,7 +2311,11 @@ func (t *pkgT) fieldValue(e ast.Expr, ft types.Type) string {
 		isPtr = true
 	}
 	if _, isSl := ft.Underlying().(*types.Slice); isSl {
-		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+		ue := ast.Unparen(e)
+		if se, ok := ue.(*ast.SliceExpr); ok && se.Low == nil && se.High == nil {
+			ue = ast.Unparen(se.X) // arr[:] of a package array renders as arr
+		}
+		if id, ok := ue.(*ast.Ident); ok {
 			if pv, isVar := t.info.Uses[id].(*types.Var); isVar && pv.Parent() == t.pkg.Scope() && !strings.Contains(v, "unsafe") {
 				// read-only package slices are V consts, which V refuses to
 				// store in a mut field unless shared explicitly

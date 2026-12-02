@@ -1,9 +1,11 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -28,7 +30,7 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 		if pk := t.prog.byPath[n.Obj().Pkg().Path()]; pk != nil && pk.Mode != modeTranslate {
 			return nil, false // a shim's map type (http.Header) keeps its V map
 		}
-		if n.Obj().Pkg().Path() == "net/url" && n.Obj().Name() == "Values" {
+		if fixedVMap(n) {
 			return nil, false // the go_net_http shim indexes url.Values as a V map
 		}
 
@@ -71,7 +73,10 @@ func (p *Program) markRefMaps() {
 		seen[tt] = true
 		switch x := tt.(type) {
 		case *types.Map:
-			if inner, ok := x.Elem().Underlying().(*types.Map); ok {
+			if inner, ok := x.Elem().Underlying().(*types.Map); ok && !fixedVMap(x.Elem()) {
+				if os.Getenv("GO2V_DEBUG_REFMAPS") != "" && !p.refMaps[refMapKey(inner)] {
+					fmt.Fprintf(os.Stderr, "refmap %s via %s\n", refMapKey(inner), x)
+				}
 				p.refMaps[refMapKey(inner)] = true
 			}
 			walk(x.Key())
@@ -710,7 +715,7 @@ func (p *Program) markLazyMaps(pk *Package) {
 				return true
 			}
 			m, ok := obj.Type().Underlying().(*types.Map)
-			if !ok {
+			if !ok || fixedVMap(obj.Type()) {
 				return true
 			}
 			for _, st := range is.Body.List {
@@ -748,4 +753,18 @@ func genericNonStructRecv(n *types.Named) bool {
 	}
 	_, ok := n.Underlying().(*types.Signature)
 	return ok
+}
+
+// fixedVMap: translated map types that hand-written shims use as plain V
+// maps (go_net_http reads url.Values and textproto.MIMEHeader).
+func fixedVMap(tt types.Type) bool {
+	n, ok := types.Unalias(tt).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return false
+	}
+	switch n.Obj().Pkg().Path() + "." + n.Obj().Name() {
+	case "net/url.Values", "net/textproto.MIMEHeader", "net/http.Header":
+		return true
+	}
+	return false
 }

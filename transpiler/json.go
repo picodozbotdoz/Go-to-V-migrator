@@ -679,6 +679,12 @@ func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
 		if m, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("raw")
+			if _, ptrRecv := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); !ptrRecv && t.mutRecvMethods[m] {
+				// a value receiver V declares mut (it writes its copy)
+				mc := w.tmp("mrecv")
+				w.p("mut %s := %s", mc, x)
+				x = mc
+			}
 			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
 			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
 			return

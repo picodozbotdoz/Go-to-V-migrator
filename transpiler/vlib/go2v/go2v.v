@@ -3,6 +3,7 @@ module go2v
 
 import math
 import time
+import runtime
 import strings
 import os
 import rand
@@ -3853,4 +3854,13 @@ fn C.pthread_exit(retval voidptr)
 // goexit: runtime.Goexit (V threads cannot be unwound: the thread exits).
 pub fn goexit() {
 	C.pthread_exit(unsafe { nil })
+}
+
+// gomaxprocs: runtime.GOMAXPROCS (reports the CPU count; setting is a no-op).
+pub fn gomaxprocs(n int) int {
+	return runtime.nr_cpus()
+}
+
+pub fn num_cpu() int {
+	return runtime.nr_cpus()
 }

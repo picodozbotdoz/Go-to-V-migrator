@@ -51,6 +51,7 @@ type pkgT struct {
 	helperNm     []string
 	hoisted      []string        // hoisted local type declarations
 	rtFnN        int             // lifted descriptor fns (liftRTFn)
+	derefCopy    bool            // rendering x := *recv (see StarExpr)
 	structNames  map[string]bool // "mod.Name" of every emitted struct (inlineCells)
 	gcloN        int             // hoisted generic closure bodies
 	skippedSpans []posSpan       // dropped top-level specs and funcs: their expressions need no helpers
@@ -2375,7 +2376,11 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param
 		}
 		if v.Name() != "" && v.Name() != "_" {
-			ps = append(ps, safeIdent(snake(v.Name()))+" "+ty)
+			pn := safeIdent(snake(v.Name()))
+			if modPrefixed(ty, pn) {
+				pn += "_" // `ast ast.Node`: the name would hide the module
+			}
+			ps = append(ps, pn+" "+ty)
 		} else if named {
 			ps = append(ps, fmt.Sprintf("p%d_ %s", i, ty))
 		} else {
@@ -2478,7 +2483,19 @@ func looksLiteral(v string) bool {
 		return false
 	}
 	switch c := v[0]; {
-	case c >= '0' && c <= '9', c == '-', c == '\'', c == '"', c == '`':
+	case c == '\'' || c == '"':
+		// one string literal (its bytes may contain parentheses)
+		j := 1
+		for ; j < len(v) && v[j] != c; j++ {
+			if v[j] == '\\' {
+				j++
+			}
+		}
+		if j == len(v)-1 {
+			return true
+		}
+		return !strings.ContainsAny(v[1:], "(")
+	case c >= '0' && c <= '9', c == '-', c == '`':
 		return !strings.ContainsAny(v[1:], "(")
 	}
 	return v == "true" || v == "false"
@@ -2961,4 +2978,23 @@ func (t *pkgT) unmappedStdIface(tt types.Type) (*types.Interface, bool) {
 	}
 	iu, ok := n.Underlying().(*types.Interface)
 	return iu, ok
+}
+
+// modPrefixed reports whether type string ty names module mod (mod.X).
+func modPrefixed(ty, mod string) bool {
+	for i := 0; ; {
+		j := strings.Index(ty[i:], mod+".")
+		if j < 0 {
+			return false
+		}
+		j += i
+		if j == 0 {
+			return true
+		}
+		c := ty[j-1]
+		if !(c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.') {
+			return true
+		}
+		i = j + 1
+	}
 }

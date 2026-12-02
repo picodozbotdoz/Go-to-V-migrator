@@ -369,6 +369,12 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		return
 	}
 	define := s.Tok == token.DEFINE
+	if define && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
+		if _, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
+			t.derefCopy = true
+			defer func() { t.derefCopy = false }()
+		}
+	}
 	if len(s.Rhs) == 1 && t.allBlankIdents(s.Lhs) {
 		if c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
 			if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
