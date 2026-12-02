@@ -168,6 +168,8 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 	if vt == "rune" {
 		vt = "i32" // rune values box as i32
 	}
+	// reference types (&go2v.PMap...) box under their value index
+	vt = strings.TrimPrefix(vt, "&")
 	return subj + ".type_idx() == typeof[" + vt + "]().idx"
 }
 
@@ -212,6 +214,10 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		// map[K]G[A]: a one-argument wrapper parses
 		t.imports["go2v"] = true
 		return "go2v.unbox_from[" + cv + "](" + subj + ")"
+	}
+	if strings.HasPrefix(cv, "&") {
+		// a reference type (&go2v.PMap...) is held by its pointer
+		return "go2v.unref2[" + sv + ", " + cv[1:] + "](" + subj + ")"
 	}
 	return "go2v.unbox2[" + sv + ", " + cv + "](" + subj + ")"
 }

@@ -1536,6 +1536,29 @@ fn basic_to_any(d &RType, p voidptr) go2v.Any {
 			k_float32 { return go2v.Any(*(&f32(p))) }
 			k_float64 { return go2v.Any(*(&f64(p))) }
 			k_string { return go2v.Any(*(&string(p))) }
+			k_ptr {
+				// pointer to an unnamed basic (e.g. *bool of a struct field):
+				// V boxes &T under T's index holding the pointer itself
+				q := *(&voidptr(p))
+				if e := opt_idx(d.elem_idx) {
+					match e.kind {
+						k_bool { return go2v.Any(&bool(q)) }
+						k_int { return go2v.Any(&int(q)) }
+						k_int8 { return go2v.Any(&i8(q)) }
+						k_int16 { return go2v.Any(&i16(q)) }
+						k_int32 { return go2v.Any(&i32(q)) }
+						k_int64 { return go2v.Any(&i64(q)) }
+						k_uint8 { return go2v.Any(&u8(q)) }
+						k_uint16 { return go2v.Any(&u16(q)) }
+						k_uint32 { return go2v.Any(&u32(q)) }
+						k_uint, k_uint64 { return go2v.Any(&u64(q)) }
+						k_float32 { return go2v.Any(&f32(q)) }
+						k_float64 { return go2v.Any(&f64(q)) }
+						k_string { return go2v.Any(&string(q)) }
+						else {}
+					}
+				}
+			}
 			else {}
 		}
 	}

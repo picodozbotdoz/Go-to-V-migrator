@@ -762,6 +762,27 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 	if v is Go2vJson {
 		return v.go2v_jenc(mut b, mut st)
 	}
+	if v is &go2v.PMap[string, go2v.Any] {
+		// map[string]any held as a reference map
+		pm := v as &go2v.PMap[string, go2v.Any]
+		if isnil(pm) {
+			b.write_string('null')
+			return
+		}
+		mut keys := pm.key_list()
+		keys.sort()
+		b.write_u8(`{`)
+		for i, k in keys {
+			if i > 0 {
+				b.write_u8(`,`)
+			}
+			write_str(mut b, k, st.html)
+			b.write_u8(`:`)
+			enc_any(mut b, pm.get(k, go2v.Any(go2v.Nil{})), mut st)!
+		}
+		b.write_u8(`}`)
+		return
+	}
 	match v {
 		string {
 			write_str(mut b, v, st.html)
@@ -885,7 +906,7 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 		}
 		else {
 			return IError(&UnsupportedTypeError{
-				type_: 'go2v: dynamic value without JSON support'
+				type_: 'go2v: dynamic value without JSON support (' + v.type_name() + ')'
 			})
 		}
 	}
