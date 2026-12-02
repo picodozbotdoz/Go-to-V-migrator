@@ -105,7 +105,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			if isErrorType(from) {
 				return "go2v.err_any(" + v + ")" // a nil error is a nil any
 			}
-			return "go2v.Any(" + v + ")"
+			return anyWrap(v)
 		}
 		return v
 	}

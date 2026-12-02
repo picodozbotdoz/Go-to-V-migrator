@@ -13,6 +13,7 @@ import go_net
 import go_net_url
 import go_context
 import go_time
+import go_bufio
 
 pub const err_server_closed = error('http: Server closed')
 pub const err_body_not_allowed = error('http: request method or response status code does not allow body')
@@ -963,7 +964,15 @@ pub mut:
 // must not be empty: V gives every empty interface cast functions for all
 // struct types of the program.
 pub interface CookieJar {
-	go2v_cookie_jar()
+	set_cookies(u &go_net_url.URL, cookies []&Cookie)
+	cookies(u &go_net_url.URL) []&Cookie
+}
+
+// Hijacker is http.Hijacker (the shim server does not hand out
+// connections; implementers exist only in translated code).
+pub interface Hijacker {
+mut:
+	hijack() !(go_net.Conn, &go_bufio.ReadWriter)
 }
 
 __global default_client = &Client{}
@@ -1287,4 +1296,151 @@ pub mut:
 
 pub fn (c &Cookie) str() string {
 	return c.name + '=' + c.value
+}
+
+fn cookie_line(cs []&Cookie) string {
+	mut parts := []string{}
+	for c in cs {
+		parts << c.name + '=' + c.value
+	}
+	return parts.join('; ')
+}
+
+fn parse_cookie_pairs(line string) []&Cookie {
+	mut out := []&Cookie{}
+	for part in line.split(';') {
+		kv := part.trim_space()
+		if kv == '' {
+			continue
+		}
+		i := kv.index('=') or { continue }
+		out << &Cookie{
+			name:  kv[..i]
+			value: kv[i + 1..].trim('"')
+		}
+	}
+	return out
+}
+
+// add_cookie is Request.AddCookie.
+pub fn (r &Request) add_cookie(c &Cookie) {
+	s := c.name + '=' + c.value
+	old := r.header.get('Cookie')
+	r.header.set('Cookie', if old == '' { s } else { old + '; ' + s })
+}
+
+// cookies is Request.Cookies.
+pub fn (r &Request) cookies() []&Cookie {
+	mut out := []&Cookie{}
+	for line in r.header['Cookie'] or { []string{} } {
+		out << parse_cookie_pairs(line)
+	}
+	return out
+}
+
+// cookies is Response.Cookies (name and value of each Set-Cookie).
+pub fn (r &Response) cookies() []&Cookie {
+	mut out := []&Cookie{}
+	for line in r.header['Set-Cookie'] or { []string{} } {
+		first := line.all_before(';')
+		cs := parse_cookie_pairs(first)
+		if cs.len > 0 {
+			out << cs[0]
+		}
+	}
+	return out
+}
+
+// write is Request.Write: an HTTP/1.1 request on w.
+pub fn (r &Request) write(w go_io.Writer) ! {
+	mut ww := w
+	m := if r.method == '' { 'GET' } else { r.method }
+	mut uri := r.request_uri
+	if uri == '' && !isnil(r.url) {
+		uri = r.url.request_uri()
+	}
+	host := if r.host != '' { r.host } else if !isnil(r.url) { r.url.host } else { '' }
+	mut sb := strings.new_builder(256)
+	sb.write_string('${m} ${uri} HTTP/1.1\r\nHost: ${host}\r\n')
+	if 'User-Agent' !in r.header {
+		sb.write_string('User-Agent: Go-http-client/1.1\r\n')
+	}
+	mut body := []u8{}
+	if r.content_length > 0 && go2v.ikey(r.body) != unsafe { nil } {
+		body = go_io.read_all(r.body)!
+	}
+	mut keys := r.header.keys()
+	keys.sort()
+	for k in keys {
+		for v in r.header[k] {
+			sb.write_string('${k}: ${v}\r\n')
+		}
+	}
+	if body.len > 0 && 'Content-Length' !in r.header {
+		sb.write_string('Content-Length: ${body.len}\r\n')
+	}
+	sb.write_string('\r\n')
+	mut out := sb.str().bytes()
+	out << body
+	ww.write(out)!
+}
+
+fn read_crlf_line(br &go_bufio.Reader) !string {
+	mut b := unsafe { br }
+	mut line := []u8{}
+	for {
+		c := b.read_byte()!
+		if c == `\n` {
+			break
+		}
+		line << c
+	}
+	if line.len > 0 && line[line.len - 1] == `\r` {
+		line.delete_last()
+	}
+	return line.bytestr()
+}
+
+// read_response is http.ReadResponse: status line, headers and a
+// Content-Length body (chunked bodies are not decoded).
+pub fn read_response(br &go_bufio.Reader, req &Request) !&Response {
+	status := read_crlf_line(br)!
+	parts := status.split_nth(' ', 3)
+	if parts.len < 2 || !parts[0].starts_with('HTTP/') {
+		return error('malformed HTTP response "${status}"')
+	}
+	code := parts[1].int()
+	mut resp := &Response{
+		status:      if parts.len > 2 { parts[1] + ' ' + parts[2] } else { parts[1] }
+		status_code: code
+		proto:       parts[0]
+		request:     req
+	}
+	mut h := Header(map[string][]string{})
+	for {
+		line := read_crlf_line(br)!
+		if line == '' {
+			break
+		}
+		i := line.index(':') or { continue }
+		h.add(line[..i].trim_space(), line[i + 1..].trim_space())
+	}
+	resp.header = h
+	n := h.get('Content-Length').i64()
+	if n > 0 {
+		mut b := unsafe { br }
+		mut buf := []u8{len: int(n)}
+		mut got := 0
+		for got < buf.len {
+			mut rest := unsafe { buf[got..] }
+			k := b.read(mut rest)!
+			if k <= 0 {
+				break
+			}
+			got += k
+		}
+		resp.content_length = n
+		resp.body = go_io.nop_closer(go_io.Reader(go2v.new_str_reader(buf[..got].bytestr())))
+	}
+	return resp
 }

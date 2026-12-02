@@ -628,6 +628,12 @@ pub fn (l &GoLogger) print(s string) {
 	l.output(2, s) or {}
 }
 
+// printf lets *log.Logger satisfy user interfaces with Printf (direct
+// calls are lowered to print by go2v).
+pub fn (mut l GoLogger) printf(format string, args ...go2v.Any) {
+	l.output(2, go2v.sprintf(format, args)) or {}
+}
+
 pub fn logger_fatal(l &GoLogger, s string) {
 	l.output(2, s) or {}
 	exit(1)

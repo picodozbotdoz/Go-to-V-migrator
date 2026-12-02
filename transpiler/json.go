@@ -159,7 +159,14 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 				return "", "", false
 			}
 		}
-		arg = "mut " + t.expr(e)
+		x := t.expr(e)
+		if strings.HasPrefix(x, "unsafe {") {
+			// V rejects `mut unsafe {...}`: bind the converted pointer first
+			tmp := t.tmp("jt")
+			t.pre = append(t.pre, "mut "+tmp+" := "+x)
+			x = tmp
+		}
+		arg = "mut " + x
 	}
 	return h, arg, true
 }
@@ -1085,7 +1092,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.p("\t%s.clear()", lv)
 		if isByteElem(u.Elem()) {
 			w.p("} else if %s.kind == .string_ {", j)
-			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); %s }", lv, jmod, j, lv)
+			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); []u8{} }", lv, jmod, j)
 		}
 		w.p("} else if %s.kind == .array {", j)
 		w.ind++

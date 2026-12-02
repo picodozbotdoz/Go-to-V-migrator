@@ -404,12 +404,12 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 		return "go2v.Any(go2v.FnVal{p: voidptr(" + s + ")})"
 	}
 	if cvt := t.boxWrap(st, s); cvt != "" {
-		return "go2v.Any(" + cvt + ")"
+		return anyWrap(cvt)
 	}
 	if t.vType(st) == "rune" {
 		return "go2v.Any(i32(" + s + "))"
 	}
-	return "go2v.Any(" + s + ")"
+	return anyWrap(s)
 }
 
 // unsafeWrap wraps s in unsafe{} unless it already holds one (V rejects
@@ -827,7 +827,7 @@ var rtDispArgs = map[string][2]string{
 // builds the per-field closures from it.
 func (t *pkgT) rtDispatcher() string {
 	var b strings.Builder
-	b.WriteString("fn go2v_rtd(id int, p voidptr, q voidptr, r voidptr, a go2v.Any, s string) go_reflect.RtRes {\n\tmatch id {\n")
+	b.WriteString("fn go2v_rtd(go2v_rid int, p voidptr, q voidptr, r voidptr, a go2v.Any, s string) go_reflect.RtRes {\n\tmatch go2v_rid {\n")
 	for i, f := range t.rtFields {
 		d := rtDispArgs[f]
 		call := fmt.Sprintf("go2v_rt%d(%s)", i+1, d[0])
@@ -842,4 +842,14 @@ func (t *pkgT) rtDispatcher() string {
 	}
 	b.WriteString("\t\telse {}\n\t}\n\treturn go_reflect.RtRes{}\n}\n")
 	return b.String()
+}
+
+// anyWrap boxes s as go2v.Any. V's parser reads the element type of an
+// array literal inside `mod.Type(...)` as mod-qualified (go2v.u8), so array
+// literals go through the generic go2v.pany instead.
+func anyWrap(s string) string {
+	if strings.HasPrefix(s, "[") {
+		return "go2v.pany(" + s + ")"
+	}
+	return "go2v.Any(" + s + ")"
 }

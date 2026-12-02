@@ -280,7 +280,8 @@ func TranspileDir(dir string) (*Result, error) {
 			prefix = pk.VMod + "/"
 		}
 		for name, src := range r.Files {
-			res.Files[prefix+name] = src
+			// V reads `[]u8` inside `go2v.Any(...)` as go2v.u8
+			res.Files[prefix+name] = strings.ReplaceAll(src, "go2v.Any([]", "go2v.pany([]")
 		}
 		for name, src := range r.DataFiles {
 			res.Files[name] = src // go:embed tree: never module-prefixed
@@ -826,8 +827,11 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	if t.fn == nil && skipFuncs[t.pkg.Path()+"."+ts.Name.Name] {
 		return
 	}
-	if n, ok := obj.Type().(*types.Named); ok && genericNonStructRecv(n) {
+	if n, ok := obj.Type().(*types.Named); ok && (genericNonStructRecv(n) || plainChanNamed(n)) {
 		return // spelled out at every use (see vType)
+	}
+	if _, isCh := types.Unalias(obj.Type()).Underlying().(*types.Chan); isCh && ts.Assign != 0 {
+		return
 	}
 	name := t.objName(obj)
 	pub := "pub " // all types are pub (function-local ones too): generic go2v helpers must be able to name them
@@ -1451,6 +1455,13 @@ pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
 	return os.read_bytes(os.join_path(efs.root, name)) or {
 		return error('open ' + name + ': file does not exist')
 	}
+}
+
+pub fn (efs Go2vEmbedFS) open(name string) !go2v.FsFile {
+	f := go2v.os_open(os.join_path(efs.root, name)) or {
+		return error('open ' + name + ': file does not exist')
+	}
+	return go2v.FsFile(f)
 }
 
 pub fn (efs Go2vEmbedFS) stat(name string) !go2v.FileInfo {

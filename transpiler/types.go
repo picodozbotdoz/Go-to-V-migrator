@@ -60,6 +60,9 @@ func (t *pkgT) vType(tt types.Type) string {
 			// of the referenced struct, so named PMaps use the PMap type
 			return t.pmapType(pm)
 		}
+		if plainChanNamed(x) {
+			return t.vType(x.Underlying()) // V has no chan aliases
+		}
 		if genericNonStructRecv(x) {
 			// V has no generic fn/map/slice aliases: spell the type out
 			return t.vType(x.Underlying())
@@ -853,4 +856,14 @@ func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
 		}
 	}
 	return p.anonOwners[st]
+}
+
+// plainChanNamed: a named channel type without methods. V allows no
+// aliases of chan types, so such types are spelled out at every use.
+func plainChanNamed(n *types.Named) bool {
+	if n.Obj().Pkg() == nil || n.NumMethods() > 0 {
+		return false
+	}
+	_, ok := n.Underlying().(*types.Chan)
+	return ok
 }

@@ -2064,3 +2064,9 @@ pub fn (v Value) seq() fn (fn (Value) bool) {
 		}
 	}
 }
+
+// make_func is not supported (no runtime code generation); it is reached
+// only when httptrace composes two hooks of the same ClientTrace field.
+pub fn make_func(typ Type, f fn ([]Value) []Value) Value {
+	panic('reflect.MakeFunc is not supported')
+}

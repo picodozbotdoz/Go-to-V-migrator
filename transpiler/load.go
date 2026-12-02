@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -59,6 +60,7 @@ var translateStd = map[string]bool{
 	"encoding/hex":          true,
 	"bufio":                 true,
 	"encoding/base64":       true,
+	"encoding/base32":       true,
 	"hash/fnv":              true,
 	"net/url":               true,
 	"internal/saferio":      true,
@@ -89,6 +91,8 @@ var translateStd = map[string]bool{
 	"database/sql/driver":   true,
 	"flag":                  true,
 	"compress/gzip":         true,
+	"compress/zlib":         true,
+	"encoding/xml":          true,
 	"archive/tar":           true,
 	"encoding/csv":          true,
 	"image/color":           true,
@@ -460,6 +464,7 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		}
 		if pk.Mode == modeTranslate {
 			dropBlankImports(f)
+			p.wrapJSONFuncValues(f)
 		}
 		pk.Files = append(pk.Files, f)
 	}
@@ -655,3 +660,98 @@ func Marshal(v any) ([]byte, error) { return std.Marshal(v) }
 func Unmarshal(data []byte, v any) error { return std.Unmarshal(data, v) }
 `,
 }
+
+// jsonFuncLits are encoding/json functions as closures: go2v lowers json
+// calls per call site, so a function value (resty's `JSONMarshal:
+// json.Marshal`) becomes a literal that calls it.
+var jsonFuncLits = map[string]string{
+	"Marshal":       "func(v any) ([]byte, error) { return %s.Marshal(v) }",
+	"Unmarshal":     "func(data []byte, v any) error { return %s.Unmarshal(data, v) }",
+	"MarshalIndent": "func(v any, prefix, indent string) ([]byte, error) { return %s.MarshalIndent(v, prefix, indent) }",
+}
+
+func (p *Program) wrapJSONFuncValues(f *ast.File) {
+	local := ""
+	for _, im := range f.Imports {
+		if strings.Trim(im.Path.Value, "\"`") == "encoding/json" {
+			local = "json"
+			if im.Name != nil {
+				local = im.Name.Name
+			}
+		}
+	}
+	if local == "" || local == "_" || local == "." {
+		return
+	}
+	callee := map[ast.Expr]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			callee[ast.Unparen(c.Fun)] = true
+		}
+		return true
+	})
+	repl := func(e ast.Expr) ast.Expr {
+		sel, ok := e.(*ast.SelectorExpr)
+		if !ok || callee[sel] {
+			return nil
+		}
+		x, ok := sel.X.(*ast.Ident)
+		if !ok || x.Name != local || jsonFuncLits[sel.Sel.Name] == "" {
+			return nil
+		}
+		lit, err := parser.ParseExprFrom(p.Fset, "go2v_jsonfn.go", fmt.Sprintf(jsonFuncLits[sel.Sel.Name], local), 0)
+		if err != nil {
+			return nil
+		}
+		return lit
+	}
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Ptr:
+			if !v.IsNil() && v.Elem().Kind() == reflect.Struct {
+				walk(v.Elem())
+			}
+		case reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Slice:
+			for i := 0; i < v.Len(); i++ {
+				el := v.Index(i)
+				if el.Type() == exprType && !el.IsNil() {
+					if r := repl(el.Interface().(ast.Expr)); r != nil {
+						el.Set(reflect.ValueOf(r))
+						continue
+					}
+				}
+				walk(el)
+			}
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				fv := v.Field(i)
+				if !fv.CanSet() {
+					continue
+				}
+				if fv.Type() == exprType && !fv.IsNil() {
+					if r := repl(fv.Interface().(ast.Expr)); r != nil {
+						fv.Set(reflect.ValueOf(r))
+						continue
+					}
+				}
+				if _, isObj := fv.Interface().(*ast.Object); isObj {
+					continue
+				}
+				if _, isScope := fv.Interface().(*ast.Scope); isScope {
+					continue
+				}
+				walk(fv)
+			}
+		}
+	}
+	for _, d := range f.Decls {
+		walk(reflect.ValueOf(d))
+	}
+}
+
+var exprType = reflect.TypeOf((*ast.Expr)(nil)).Elem()

@@ -1247,6 +1247,14 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 		}
 	default:
 		e := t.expr(errE)
+		if t.vType(t.typeOf(errE)) != "IError" {
+			// another interface (net.Error): nil check by data pointer
+			t.p("if %s {", t.nilCompare(errE, false))
+			t.p("\treturn %s", wrapErr(t.errExpr(errE)))
+			t.p("}")
+			t.p("%s", retVals)
+			return
+		}
 		t.p("if %s !is none {", e)
 		t.p("\treturn %s", wrapErr(e))
 		t.p("}")
@@ -1294,6 +1302,10 @@ func (t *pkgT) errKind(e ast.Expr) int {
 func (t *pkgT) errExpr(e ast.Expr) string {
 	if tv := t.info.Types[e]; tv.Type != nil && !types.IsInterface(tv.Type) {
 		return t.toError(t.expr(e), tv.Type)
+	}
+	if tv := t.info.Types[e]; tv.Type != nil && !isTypeParam(tv.Type) && !tv.IsNil() && t.vType(tv.Type) != "IError" && t.vType(tv.Type) != "go2v.Any" {
+		// another interface with Error (net.Error): V returns only IError
+		return "IError(" + t.expr(e) + ")"
 	}
 	return t.expr(e)
 }
@@ -1556,6 +1568,9 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	case *types.Basic:
 		if u.Info()&types.IsString != 0 {
 			if k == "_" {
+				if strings.HasPrefix(x, "*") {
+					x = "(" + x + ")"
+				}
 				t.p("%sfor %s in %s.runes() {", lbl, v, x)
 			} else {
 				t.ensureRuneHelper()
@@ -2867,4 +2882,9 @@ func containsDefer(body *ast.BlockStmt) bool {
 		return !found
 	})
 	return found
+}
+
+func isTypeParam(tt types.Type) bool {
+	_, ok := tt.(*types.TypeParam)
+	return ok
 }

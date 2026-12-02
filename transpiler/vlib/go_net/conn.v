@@ -224,6 +224,7 @@ pub fn dial_timeout(network string, address string, timeout go_time.Duration_) !
 	return dial(network, address)
 }
 
+@[heap]
 pub struct Dialer {
 pub mut:
 	timeout    go_time.Duration_
@@ -231,6 +232,7 @@ pub mut:
 	keep_alive go_time.Duration_
 	dual_stack bool
 	resolver   &Resolver = unsafe { nil }
+	local_addr Addr      = Addr(unsafe { nil }) // not honoured by the shim dialer
 }
 
 pub fn (d &Dialer) dial(network string, address string) !Conn {
@@ -421,4 +423,150 @@ pub fn (e &OpError) timeout() bool {
 
 pub fn (e &OpError) temporary() bool {
 	return false
+}
+
+// read_from is TCPConn.ReadFrom (a plain copy).
+pub fn (mut c TCPConn) read_from(mut r go_io.Reader) !i64 {
+	return go_io.copy_(go_io.Writer(c), r)
+}
+
+// Buffers is net.Buffers.
+pub type Buffers = [][]u8
+
+pub fn (mut v Buffers) write_to(mut w go_io.Writer) !i64 {
+	mut n := i64(0)
+	for b in v {
+		n += w.write(b)!
+	}
+	unsafe {
+		*v = Buffers([][]u8{})
+	}
+	return n
+}
+
+pub fn (mut v Buffers) read(mut p []u8) !int {
+	mut n := 0
+	for v.len > 0 && n < p.len {
+		k := copy(mut p[n..], v[0])
+		n += k
+		if k < v[0].len {
+			v[0] = v[0][k..]
+		} else {
+			unsafe {
+				*v = Buffers(v[1..])
+			}
+		}
+	}
+	if n == 0 && p.len > 0 {
+		return error('EOF')
+	}
+	return n
+}
+
+// SRV is net.SRV.
+pub struct SRV {
+pub mut:
+	target   string
+	port     u16
+	priority u16
+	weight   u16
+}
+
+// lookup_srv is net.LookupSRV: the shim has no SRV resolver.
+pub fn lookup_srv(service string, proto string, name string) !(string, []&SRV) {
+	return error('lookup ${name}: SRV lookup not supported')
+}
+
+// UDPAddr is net.UDPAddr.
+pub struct UDPAddr {
+pub mut:
+	ip   IP
+	port int
+	zone string
+}
+
+pub fn (a &UDPAddr) network() string {
+	return 'udp'
+}
+
+pub fn (a &UDPAddr) str() string {
+	if isnil(a) {
+		return '<nil>'
+	}
+	h := a.ip.str()
+	if h.contains(':') {
+		return '[${h}]:${a.port}'
+	}
+	return '${h}:${a.port}'
+}
+
+// resolve_udp_addr is net.ResolveUDPAddr (the first address of the host).
+pub fn resolve_udp_addr(network string, address string) !&UDPAddr {
+	i := address.last_index(':') or { return error('address ${address}: missing port in address') }
+	host := address[..i].trim('[]')
+	port := address[i + 1..].int()
+	mut ip := parse_ip(host)
+	if ip.len == 0 {
+		ips := lookup_ip(host)!
+		if ips.len == 0 {
+			return error('lookup ${host}: no such host')
+		}
+		ip = ips[0]
+	}
+	return &UDPAddr{
+		ip:   ip
+		port: port
+	}
+}
+
+// UDPConn is net.UDPConn over a V UDP socket (connected sockets only).
+@[heap]
+pub struct UDPConn {
+mut:
+	c      &vnet.UdpConn = unsafe { nil }
+	raddr  &UDPAddr      = unsafe { nil }
+	closed bool
+}
+
+pub fn dial_udp(network string, laddr &UDPAddr, raddr &UDPAddr) !&UDPConn {
+	c := vnet.dial_udp(raddr.str())!
+	return &UDPConn{
+		c:     c
+		raddr: raddr
+	}
+}
+
+pub fn (mut u UDPConn) read(mut b []u8) !int {
+	n, _ := u.c.read(mut b)!
+	return n
+}
+
+pub fn (mut u UDPConn) read_from_udp(mut b []u8) !(int, &UDPAddr) {
+	n, _ := u.c.read(mut b)!
+	return n, u.raddr
+}
+
+pub fn (mut u UDPConn) write(b []u8) !int {
+	return u.c.write(b)
+}
+
+pub fn (mut u UDPConn) close() ! {
+	if u.closed {
+		return
+	}
+	u.closed = true
+	u.c.close()!
+}
+
+pub fn (mut u UDPConn) remote_addr() Addr {
+	return Addr(u.raddr)
+}
+
+pub fn (mut u UDPConn) set_read_deadline(t go_time.Time_) ! {
+}
+
+pub fn (mut u UDPConn) set_write_deadline(t go_time.Time_) ! {
+}
+
+pub fn (mut u UDPConn) set_deadline(t go_time.Time_) ! {
 }

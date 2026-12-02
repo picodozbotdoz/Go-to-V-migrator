@@ -755,6 +755,16 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
 		isCallee := t.callFun == x
 		recv := t.expr(x.X)
+		if idx := sel.Index(); sel.Kind() == types.MethodVal && len(idx) > 1 && t.shadowedPromoted(sel) {
+			// a promoted method whose V name collides with a shallower
+			// one (Go copyTo vs CopyTo): call it through the embedding path
+			if pp := t.promotedPath(sel, idx); pp != "" {
+				if isIdentLike(recv) && !strings.Contains(recv, ".") {
+					recv = "(" + recv + ")"
+				}
+				recv += pp
+			}
+		}
 		if m, ok := sel.Obj().(*types.Func); ok && sel.Kind() == types.MethodVal && !isCallee && types.IsInterface(sel.Recv()) {
 			return t.ifaceMethodValue(recv, m, t.ifaceMethodMut(m), sel.Recv())
 		}
@@ -1596,6 +1606,13 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	a := t.expr(arg)
 	tu := to.Underlying()
 	fu := from.Underlying()
+	if id, ok := ast.Unparen(arg).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil && t.fn.sig.Variadic() {
+		// V cannot cast a variadic parameter: slice it into a plain array
+		ps := t.fn.sig.Params()
+		if t.info.Uses[id] == ps.At(ps.Len()-1) {
+			a += "[..]"
+		}
+	}
 	if _, tp := from.(*types.TypeParam); tp {
 		if sl, ok := tu.(*types.Slice); ok {
 			if b, ok := sl.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Int32 {
@@ -2491,7 +2508,7 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	gen := ""
 	// V treats closures inside generic functions as non-generic unless
 	// they list the type parameters they use: fn [caps] [T, U] (...)
-	tps := funcLitTypeParams(t.info, fl)
+	tps := t.enclosingTPs(funcLitTypeParams(t.info, fl))
 	if len(t.duckLetters) > 0 && len(tps) > 0 {
 		seenD := map[string]bool{}
 		for _, x := range tps {
@@ -3170,4 +3187,55 @@ func (t *pkgT) nilChan(tt types.Type) string {
 		t.addHelper(name, "struct "+name+" {\n\tc "+vt+"\n}\n")
 	}
 	return "unsafe { (&" + name + "(go2v.nil_chan_slot())).c }"
+}
+
+// shadowedPromoted reports whether a shallower method of the receiver has
+// the same V name as the promoted method sel selects.
+func (t *pkgT) shadowedPromoted(sel *types.Selection) bool {
+	base := derefType(sel.Recv())
+	if types.IsInterface(base) {
+		return false
+	}
+	name := t.objName(sel.Obj())
+	ms := types.NewMethodSet(types.NewPointer(base))
+	for i := 0; i < ms.Len(); i++ {
+		m := ms.At(i)
+		if m.Obj() != sel.Obj() && len(m.Index()) < len(sel.Index()) && t.objName(m.Obj()) == name {
+			return true
+		}
+	}
+	return false
+}
+
+// enclosingTPs keeps the type parameter names that the enclosing function
+// (or its receiver) declares: a closure in a non-generic function that
+// calls generic code (F[T] instantiated) mentions the callee's T in
+// recorded types but is not generic itself.
+func (t *pkgT) enclosingTPs(names []string) []string {
+	if len(names) == 0 {
+		return names
+	}
+	f := t.fn
+	for f != nil && f.parent != nil {
+		f = f.parent
+	}
+	allowed := map[string]bool{}
+	if f != nil && f.sig != nil {
+		for i := 0; i < f.sig.TypeParams().Len(); i++ {
+			allowed[tpName(f.sig.TypeParams().At(i))] = true
+		}
+		for i := 0; i < f.sig.RecvTypeParams().Len(); i++ {
+			allowed[tpName(f.sig.RecvTypeParams().At(i))] = true
+		}
+	}
+	for _, l := range t.duckLetters {
+		allowed[l] = true
+	}
+	var out []string
+	for _, n := range names {
+		if allowed[n] {
+			out = append(out, n)
+		}
+	}
+	return out
 }
