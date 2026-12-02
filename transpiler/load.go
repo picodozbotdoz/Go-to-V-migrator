@@ -225,6 +225,7 @@ type Program struct {
 	heapTypes      map[types.Object]bool
 	pruned         map[types.Object]bool // third-party declarations dropped by prune
 	anonOwners     map[*types.Struct]*types.Package
+	boxed          map[*types.TypeName]uint8 // boxedTypes: 1 value, 2 pointer converted to an interface
 	prunedSpecs    map[ast.Node]bool
 	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor

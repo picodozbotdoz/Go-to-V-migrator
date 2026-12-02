@@ -52,8 +52,14 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 				continue
 			}
 			if iface.Empty() {
-				ts, ptr = append(ts, named), append(ptr, false)
-				ts, ptr = append(ts, named), append(ptr, true)
+				// only the forms the program ever boxes (boxedTypes)
+				bx := t.prog.boxedTypes()[tn]
+				if bx&1 != 0 {
+					ts, ptr = append(ts, named), append(ptr, false)
+				}
+				if bx&2 != 0 {
+					ts, ptr = append(ts, named), append(ptr, true)
+				}
 				continue
 			}
 			if implementsV(named, iface) {

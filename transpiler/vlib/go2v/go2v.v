@@ -111,7 +111,7 @@ pub mut:
 // clone is maps.Clone on a PMap (a nil map stays nil).
 pub fn (m &PMap[K, V]) clone() &PMap[K, V] {
 	if isnil(m) {
-		return m
+		return unsafe { m }
 	}
 	return &PMap[K, V]{
 		keys: m.keys.clone()
