@@ -397,6 +397,10 @@ func (t *pkgT) expr(e ast.Expr) string {
 					// a missing key yields Go's nil, not V's zero interface
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
 				}
+				if _, isCh := mt.Elem().Underlying().(*types.Chan); isCh && !lv {
+					// a missing key yields the nil channel, not a fresh one
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.nilChan(mt.Elem()) + " })"
+				}
 			}
 		}
 		t.lvalue = lv
@@ -1086,14 +1090,13 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 		return "!isnil(" + s + ")"
 	}
 	if _, ok := tt.Underlying().(*types.Chan); ok {
-		// V channels are always allocated (no nil state)
-		if _, call := ast.Unparen(e).(*ast.CallExpr); call {
-			s = "voidptr(" + s + ")" // isnil needs an lvalue otherwise
-		}
+		// V channels are always allocated: nil is a shared sentinel
+		t.imports["go2v"] = true
+		test := "go2v.is_nil_chan(voidptr(" + s + "))"
 		if eq {
-			return "isnil(" + s + ")"
+			return test
 		}
-		return "!isnil(" + s + ")"
+		return "!" + test
 	}
 	switch tt.Underlying().(type) {
 	case *types.Slice, *types.Map:
@@ -3079,4 +3082,17 @@ func isStringOrBytes(tt types.Type) bool {
 		return ok && b.Kind() == types.Byte
 	}
 	return false
+}
+
+// nilChan renders Go's nil channel of type tt (see go2v.nil_chan_slot).
+func (t *pkgT) nilChan(tt types.Type) string {
+	t.imports["go2v"] = true
+	vt := t.vType(tt)
+	// a local wrapper struct: V parses neither Cell[chan &T] nor casts to
+	// chan types
+	name := "Go2vNilChan_" + mangle(vt)
+	if _, ok := t.helpers[name]; !ok {
+		t.addHelper(name, "struct "+name+" {\n\tc "+vt+"\n}\n")
+	}
+	return "unsafe { (&" + name + "(go2v.nil_chan_slot())).c }"
 }

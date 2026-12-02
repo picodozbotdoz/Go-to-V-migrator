@@ -686,6 +686,16 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 			}
 			return fmt_pad('map[' + parts.join(' ') + ']', width, minus, false)
 		}
+		if a is &PMap[string, Any] {
+			pm := a as &PMap[string, Any]
+			mut keys := pm.key_list()
+			keys.sort()
+			mut parts := []string{cap: keys.len}
+			for k in keys {
+				parts << k + ':' + fmt_arg(pm.get(k, Any(Nil{})), verb, plus, prec, 0, false, false)
+			}
+			return fmt_pad('map[' + parts.join(' ') + ']', width, minus, false)
+		}
 		if a.type_idx() == typeof[[]string]().idx {
 			return fmt_pad('[' + unbox2[Any, []string](a).join(' ') + ']', width, minus, false)
 		}
@@ -749,7 +759,7 @@ fn fmt_arg_type(a Any) string {
 	if a.type_idx() == typeof[[]Any]().idx {
 		return '[]interface {}'
 	}
-	if a.type_idx() == typeof[map[string]Any]().idx {
+	if a.type_idx() == typeof[map[string]Any]().idx || a is &PMap[string, Any] {
 		return 'map[string]interface {}'
 	}
 	return '?'
@@ -3771,4 +3781,21 @@ pub fn os_read_file(name string) ![]u8 {
 		}
 		return error('open ' + name + ': ' + err.msg())
 	}
+}
+
+// ---- nil channels ----
+// V channels are always allocated. A Go nil channel is one shared,
+// never-used unbuffered channel (element size is irrelevant: nothing is
+// ever transferred), so sends and receives on it block forever as in Go,
+// and `ch == nil` compares against it. Generated code reads it through
+// Cell[chan T] (V mangles generic `chan T` with pointer T).
+
+__global go2v_nil_chan_v = chan u8{}
+
+pub fn nil_chan_slot() voidptr {
+	return voidptr(&go2v_nil_chan_v)
+}
+
+pub fn is_nil_chan(p voidptr) bool {
+	return p == unsafe { *(&voidptr(nil_chan_slot())) }
 }

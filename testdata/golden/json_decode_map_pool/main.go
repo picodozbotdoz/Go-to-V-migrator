@@ -33,6 +33,12 @@ func (w W) Write(p []byte) (n int, err error) {
 		fmt.Fprintf(buf, "%s=%v(%T) ", k, evt[k], evt[k])
 	}
 	fmt.Println(w.prefix + buf.String())
+	if inner, ok := evt["m"].(map[string]interface{}); ok {
+		fmt.Println("inner", len(inner), inner["a"])
+	}
+	if l, ok := evt["l"].([]interface{}); ok {
+		fmt.Println("list", len(l), l)
+	}
 	return len(p), nil
 }
 
