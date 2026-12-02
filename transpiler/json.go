@@ -480,6 +480,9 @@ func (t *pkgT) embedFieldName(f *types.Var) string {
 	if _, isPtr := f.Type().(*types.Pointer); isPtr {
 		return t.objName(f)
 	}
+	if _, isSt := f.Type().Underlying().(*types.Struct); !isSt {
+		return t.objName(f) // only structs embed in V (any -> any_)
+	}
 	s := t.vType(f.Type())
 	if i := strings.LastIndex(s, "."); i >= 0 {
 		s = s[i+1:]

@@ -673,11 +673,22 @@ func (p *Program) collectFieldClashes() map[*types.Var]string {
 func (t *pkgT) importedVMods() map[string]bool {
 	if t.impVMods == nil {
 		t.impVMods = map[string]bool{}
-		for _, ip := range t.pkg.Imports() {
-			if pk := t.prog.pkgOf(ip); pk != nil {
-				t.impVMods[pk.VMod] = true
+		// transitive: V files import modules for types reached through deps too
+		seen := map[*types.Package]bool{}
+		var walk func(p *types.Package)
+		walk = func(p *types.Package) {
+			for _, ip := range p.Imports() {
+				if seen[ip] {
+					continue
+				}
+				seen[ip] = true
+				if pk := t.prog.pkgOf(ip); pk != nil {
+					t.impVMods[pk.VMod] = true
+				}
+				walk(ip)
 			}
 		}
+		walk(t.pkg)
 	}
 	return t.impVMods
 }

@@ -1117,7 +1117,7 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 		if _, isPtr := rt.(*types.Pointer); !isPtr {
 			rt = types.NewPointer(rt)
 		}
-		if types.Implements(rt, iface) {
+		if types.Implements(rt, iface) || genericImplementsByName(rt, iface) {
 			return true
 		}
 		// promoted into an implementer through embedding (forwarders keep
@@ -1128,6 +1128,30 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 		}
 	}
 	return false
+}
+
+// genericImplementsByName: a generic implementer (*RowIterImpl[T]) of a
+// generic interface (RowIter[T]) whose type parameters differ, so
+// types.Implements cannot tell; matching method names is enough here.
+func genericImplementsByName(rt types.Type, iface *types.Interface) bool {
+	n, ok := derefType(rt).(*types.Named)
+	if !ok || n.TypeParams().Len() == 0 || iface.NumMethods() == 0 {
+		return false
+	}
+	tp := false
+	for i := 0; i < iface.NumMethods(); i++ {
+		tp = tp || hasTypeParam(iface.Method(i).Type())
+	}
+	if !tp {
+		return false
+	}
+	ms := types.NewMethodSet(rt)
+	for i := 0; i < iface.NumMethods(); i++ {
+		if ms.Lookup(iface.Method(i).Pkg(), iface.Method(i).Name()) == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func sameSigNoRecv(a, b *types.Signature) bool {
@@ -1729,6 +1753,13 @@ func (t *pkgT) defineLine(obj types.Object, val string) string {
 			// is instantiated for each
 			t.imports["go2v"] = true
 			return "mut " + t.objName(obj) + " := go2v.new_cell[" + t.elemType(obj.Type()) + "](" + val + ")"
+		}
+		if sl, ok := obj.Type().Underlying().(*types.Slice); ok && val == "[]"+t.elemType(sl.Elem())+"{}" {
+			if _, isSig := sl.Elem().Underlying().(*types.Signature); isSig {
+				// V types the generic field as the unaliased []fn: leave
+				// the empty slice to the zero default
+				return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{}"
+			}
 		}
 		return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{v: " + val + "}"
 	}

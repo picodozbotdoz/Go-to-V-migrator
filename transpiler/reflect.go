@@ -409,6 +409,9 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 	if t.vType(st) == "rune" {
 		return "go2v.Any(i32(" + s + "))"
 	}
+	if _, isTP := st.(*types.TypeParam); !isTP && types.IsInterface(st) && isIdentLike(s) {
+		return "go2v.Any(" + s + ")" // see nilface: no generic pany for interfaces
+	}
 	return anyWrap(s)
 }
 

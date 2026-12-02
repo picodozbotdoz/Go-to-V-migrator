@@ -224,7 +224,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 	if st, ok := tt.(*types.Struct); ok {
 		// a struct field's anonymous type belongs to the field's package:
 		// one V type (core.Anon1), not a copy per user package
-		if opk := t.prog.anonStructOwner(st); opk != nil && opk != t.pkg {
+		if opk := t.prog.anonStructOwner(st); opk != nil && opk != t.pkg && t.reaches(opk) {
 			if ot := t.prog.pkgTOf(opk); ot != nil {
 				n := t.modRef(opk) + "." + ot.anonType(tt)
 				t.anon[key] = n
@@ -813,9 +813,36 @@ func (t *pkgT) arrayTermsLen(tp *types.TypeParam) (int, string) {
 func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
 	if p.anonOwners == nil {
 		p.anonOwners = map[*types.Struct]*types.Package{}
+		unwrap := func(ft types.Type) types.Type {
+			for {
+				switch x := ft.(type) {
+				case *types.Pointer:
+					ft = x.Elem()
+					continue
+				case *types.Slice:
+					ft = x.Elem()
+					continue
+				case *types.Array:
+					ft = x.Elem()
+					continue
+				case *types.Map:
+					ft = x.Elem()
+					continue
+				}
+				return ft
+			}
+		}
 		for _, pk := range p.Pkgs {
 			if pk.Mode != modeTranslate || pk.Types == nil {
 				continue
+			}
+			add := func(ft types.Type) {
+				if as, ok := unwrap(ft).(*types.Struct); ok && as.NumFields() > 0 {
+					if _, seen := p.anonOwners[as]; !seen {
+						p.anonOwners[as] = pk.Types
+						p.anonOwnerList = append(p.anonOwnerList, as)
+					}
+				}
 			}
 			sc := pk.Types.Scope()
 			for _, n := range sc.Names() {
@@ -825,37 +852,30 @@ func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
 				}
 				u, ok := tn.Type().Underlying().(*types.Struct)
 				if !ok {
+					// a named map/slice of an anonymous struct
+					// (event.OlmCiphertexts) owns its element type too
+					if _, isSt := tn.Type().Underlying().(*types.Struct); !isSt {
+						add(tn.Type().Underlying())
+					}
 					continue
 				}
 				for i := 0; i < u.NumFields(); i++ {
-					ft := u.Field(i).Type()
-					for {
-						switch x := ft.(type) {
-						case *types.Pointer:
-							ft = x.Elem()
-							continue
-						case *types.Slice:
-							ft = x.Elem()
-							continue
-						case *types.Array:
-							ft = x.Elem()
-							continue
-						case *types.Map:
-							ft = x.Elem()
-							continue
-						}
-						break
-					}
-					if as, ok := ft.(*types.Struct); ok && as.NumFields() > 0 {
-						if _, seen := p.anonOwners[as]; !seen {
-							p.anonOwners[as] = pk.Types
-						}
-					}
+					add(u.Field(i).Type())
 				}
 			}
 		}
 	}
-	return p.anonOwners[st]
+	if o, ok := p.anonOwners[st]; ok {
+		return o
+	}
+	// an identical literal spelled in another package (crypto's
+	// map[..]struct{...} for event.OlmCiphertexts) is the same Go type
+	for _, as := range p.anonOwnerList {
+		if types.Identical(as, st) {
+			return p.anonOwners[as] // callers check the import (cycles)
+		}
+	}
+	return nil
 }
 
 // plainChanNamed: a named channel type without methods. V allows no
@@ -884,5 +904,31 @@ func namedBasic(tt types.Type) bool {
 // mismatched when a variadic parameter uses a fn type alias of another
 // module (opt ...options.Option).
 func (t *pkgT) variadicElemV(el types.Type) string {
+	if n, ok := types.Unalias(el).(*types.Named); ok && n.TypeParams().Len() == 0 {
+		if _, isSig := n.Underlying().(*types.Signature); isSig {
+			return t.vType(n.Underlying())
+		}
+	}
 	return t.vType(el)
+}
+
+// reaches reports whether the package imports opk, directly or not.
+func (t *pkgT) reaches(opk *types.Package) bool {
+	seen := map[*types.Package]bool{}
+	var walk func(p *types.Package) bool
+	walk = func(p *types.Package) bool {
+		for _, ip := range p.Imports() {
+			if ip == opk {
+				return true
+			}
+			if !seen[ip] {
+				seen[ip] = true
+				if walk(ip) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(t.pkg)
 }

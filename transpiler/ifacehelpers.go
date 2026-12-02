@@ -198,7 +198,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			continue // not declared by the shim interface
 		}
 		if rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named); ok && rn.Obj().Pkg() != nil && rn.Obj().Pkg() != opk {
-			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
+			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped && fwdMappedBodies[t.stdMethodKey(m)] == "" {
 				continue // promoted from a template-mapped type (bytes.Buffer)
 			}
 		}

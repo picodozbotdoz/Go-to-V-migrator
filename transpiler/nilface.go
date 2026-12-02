@@ -105,7 +105,9 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			if isErrorType(from) {
 				return "go2v.err_any(" + v + ")" // a nil error is a nil any
 			}
-			return anyWrap(v)
+			// direct cast: an interface needs no copy, and two interface
+			// instances of the generic pany inside one generic fn confuse V
+			return "go2v.Any(" + v + ")"
 		}
 		return v
 	}

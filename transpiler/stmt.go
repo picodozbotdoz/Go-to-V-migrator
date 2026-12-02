@@ -2554,7 +2554,7 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 		}
 	}
 	if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil && t.fn.sig.Recv() != nil {
-		if _, isPtr := rt.(*types.Pointer); isPtr && t.info.Uses[id] == t.fn.sig.Recv() {
+		if _, isPtr := rt.(*types.Pointer); isPtr && (t.info.Uses[id] == t.fn.sig.Recv() || (t.isParamOf(t.info.Uses[id], t.fn.sig) && !t.mutParam[t.info.Uses[id]])) {
 			// V refuses returning a pointer receiver of a non-@[heap] type
 			return "unsafe { " + t.expr(id) + " }"
 		}
@@ -2915,4 +2915,14 @@ func containsDefer(body *ast.BlockStmt) bool {
 func isTypeParam(tt types.Type) bool {
 	_, ok := tt.(*types.TypeParam)
 	return ok
+}
+
+// isParamOf reports whether o is one of sig's parameters.
+func (t *pkgT) isParamOf(o types.Object, sig *types.Signature) bool {
+	for i := 0; o != nil && i < sig.Params().Len(); i++ {
+		if sig.Params().At(i) == o {
+			return true
+		}
+	}
+	return false
 }

@@ -211,6 +211,9 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 					isID = true
 				}
 			}
+			if isIdentLike(s) && s != "true" && s != "false" {
+				isID = true // a conversion rendered as its operand (string(m))
+			}
 			if isID {
 				if _, ptr := st.Underlying().(*types.Pointer); !ptr {
 					// boxing a mut local makes V heap-allocate it and
@@ -390,7 +393,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 				// generic instantiation f[T]
 				if t.callFun != x {
 					if sig, ok := t.typeOf(x).(*types.Signature); ok {
-						return t.fnValueClosure(t.explicitInst(x.X), sig, "")
+						return t.fnValueClosure(t.explicitInst(x.X), sig, "", t.funcOfExpr(x.X))
 					}
 				}
 				return t.explicitInst(x.X)
@@ -423,10 +426,6 @@ func (t *pkgT) expr(e ast.Expr) string {
 					// a missing key yields Go's nil, not V's zero interface
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
 				}
-				if _, isPtr := mt.Elem().Underlying().(*types.Pointer); isPtr && !lv {
-					// V wants an or-block for pointer map values outside unsafe
-					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.zeroValue(mt.Elem()) + " })"
-				}
 				if _, isCh := mt.Elem().Underlying().(*types.Chan); isCh && !lv {
 					// a missing key yields the nil channel, not a fresh one
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.nilChan(mt.Elem()) + " })"
@@ -457,7 +456,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if t.callFun != x {
 			if sig, ok := t.typeOf(x).(*types.Signature); ok {
 				// V cannot use an explicitly instantiated generic fn as a value
-				return t.fnValueClosure(t.explicitInst(x.X), sig, "")
+				return t.fnValueClosure(t.explicitInst(x.X), sig, "", t.funcOfExpr(x.X))
 			}
 		}
 		return t.explicitInst(x.X)
@@ -1606,6 +1605,13 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			s = "mut " + s
 		}
 		if c.Ellipsis.IsValid() && i == len(c.Args)-1 {
+			// spelled-out fn variadics (variadicElemV) do not accept a slice of
+			// a fn alias; re-type the elements
+			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() {
+				if sig, isSig := sl.Elem().Underlying().(*types.Signature); isSig && !hasTypeParam(sl.Elem()) {
+					s = "(" + s + ").map(fn (e " + t.elemType(sl.Elem()) + ") " + t.vType(sig) + " { return e })"
+				}
+			}
 			s = "..." + s
 		}
 		out = append(out, s)
@@ -3076,8 +3082,14 @@ func isUnsafePtr(tt types.Type) bool {
 
 // fnValueClosure wraps callee (a V expression naming a function) in a
 // closure of signature sig, capturing caps (V capture list, may be empty).
-func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) string {
-	var ps, as []string
+func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string, fobj *types.Func) string {
+	var ps, as, pre []string
+	var fsig *types.Signature
+	var owner *pkgT
+	if fobj != nil {
+		fsig, _ = fobj.Origin().Type().(*types.Signature)
+		owner = t.prog.pkgTOf(fobj.Pkg())
+	}
 	for i := 0; i < sig.Params().Len(); i++ {
 		pt := sig.Params().At(i).Type()
 		if sig.Variadic() && i == sig.Params().Len()-1 {
@@ -3086,7 +3098,15 @@ func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) 
 			continue
 		}
 		ps = append(ps, fmt.Sprintf("a%d_ %s", i, t.paramVType(pt)))
-		as = append(as, fmt.Sprintf("a%d_", i))
+		a := fmt.Sprintf("a%d_", i)
+		if owner != nil && fsig != nil && i < fsig.Params().Len() {
+			// the V function takes a `mut` param the fn type lacks
+			if pv := fsig.Params().At(i); owner.shimMutParm[pv] || (owner.mutParam[pv] && !owner.copyParm[pv]) {
+				pre = append(pre, "mut m"+a+" := "+a)
+				a = "mut m" + a
+			}
+		}
+		as = append(as, a)
 	}
 	call := callee + "(" + strings.Join(as, ", ") + ")"
 	res := t.resultString(sig)
@@ -3118,7 +3138,23 @@ func (t *pkgT) fnValueClosure(callee string, sig *types.Signature, caps string) 
 	if caps != "" {
 		caps += " "
 	}
+	if len(pre) > 0 {
+		body = strings.Join(pre, "\n") + "\n" + body
+	}
 	return "fn " + caps + gen + "(" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
+}
+
+// funcOfExpr is the function a call target expression names (f, pkg.F).
+func (t *pkgT) funcOfExpr(e ast.Expr) *types.Func {
+	switch x := e.(type) {
+	case *ast.Ident:
+		f, _ := t.info.Uses[x].(*types.Func)
+		return f
+	case *ast.SelectorExpr:
+		f, _ := t.info.Uses[x.Sel].(*types.Func)
+		return f
+	}
+	return nil
 }
 
 // typeArgLetters returns the single-letter type arguments of a rendered
