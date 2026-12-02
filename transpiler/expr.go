@@ -1607,7 +1607,7 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 		if c.Ellipsis.IsValid() && i == len(c.Args)-1 {
 			// spelled-out fn variadics (variadicElemV) do not accept a slice of
 			// a fn alias; re-type the elements
-			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() {
+			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() && !t.isVariadicParam(a) {
 				if sig, isSig := sl.Elem().Underlying().(*types.Signature); isSig && !hasTypeParam(sl.Elem()) {
 					s = "(" + s + ").map(fn (e " + t.elemType(sl.Elem()) + ") " + t.vType(sig) + " { return e })"
 				}
@@ -3370,4 +3370,15 @@ func (t *pkgT) boolMapLitIndex(x *ast.IndexExpr) (string, bool) {
 		vals[constant.BoolVal(tv.Value)] = t.valueExpr(kv.Value, m.Elem(), false)
 	}
 	return "(if " + t.cond(x.Index) + " { " + vals[true] + " } else { " + vals[false] + " })", true
+}
+
+// isVariadicParam: e names the enclosing function's variadic parameter
+// (already spelled out by variadicElemV).
+func (t *pkgT) isVariadicParam(e ast.Expr) bool {
+	id, ok := ast.Unparen(e).(*ast.Ident)
+	if !ok || t.fn == nil || t.fn.sig == nil || !t.fn.sig.Variadic() {
+		return false
+	}
+	ps := t.fn.sig.Params()
+	return t.info.Uses[id] == ps.At(ps.Len()-1)
 }

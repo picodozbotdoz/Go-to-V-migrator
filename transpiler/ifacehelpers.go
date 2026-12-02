@@ -197,13 +197,28 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if owner.shimIfaceLacks(m) {
 			continue // not declared by the shim interface
 		}
+		mappedPromo := false
 		if rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named); ok && rn.Obj().Pkg() != nil && rn.Obj().Pkg() != opk {
-			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped && fwdMappedBodies[t.stdMethodKey(m)] == "" {
-				continue // promoted from a template-mapped type (bytes.Buffer)
+			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
+				if fwdMappedBodies[t.stdMethodKey(m)] == "" {
+					continue // promoted from a template-mapped type (bytes.Buffer)
+				}
+				mappedPromo = true // the struct has a forwarder (fwdMappedBodies)
 			}
 		}
 		sig := m.Type().(*types.Signature)
 		params, args, pre, fok := owner.forwardParams(sig, "b", m)
+		if fok && mappedPromo {
+			ret := ""
+			if sig.Results().Len() > 0 {
+				ret = "return "
+			}
+			b.WriteString("fn (mut b " + stripMod(name) + gen + ") " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n" + strings.Join(pre, "\n") + "\n\t" + ret + "b.p." + owner.objName(m) + "(" + args + ")\n}\n")
+			if isStringMethod(m) {
+				b.WriteString("fn (b " + stripMod(name) + gen + ") go2v_stringer() {}\n")
+			}
+			continue
+		}
 		if !fok {
 			continue // method signatures referencing unmapped types
 		}
