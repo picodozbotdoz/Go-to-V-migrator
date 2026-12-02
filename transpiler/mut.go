@@ -771,6 +771,7 @@ func shimIfaceMethodMut(vmod, iface, method string) bool {
 	ms, ok := shimIfaceMut[key]
 	if !ok {
 		ms = map[string]bool{}
+		shimIfaceMut[key] = ms // (cycle guard; filled below)
 		ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
 		for _, e := range ents {
 			b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
@@ -790,6 +791,28 @@ func shimIfaceMethodMut(vmod, iface, method string) bool {
 					}
 					if tl == "mut:" {
 						inMut = true
+						continue
+					}
+					if c := strings.Index(tl, "//"); c >= 0 {
+						tl = strings.TrimSpace(tl[:c])
+					}
+					if tl != "" && !strings.ContainsAny(tl, "( ") {
+						// an embedded interface: its methods are ours too
+						emod, ename := vmod, tl
+						if d := strings.LastIndexByte(tl, '.'); d > 0 {
+							emod, ename = tl[:d], tl[d+1:]
+						}
+						shimIfaceMethodMut(emod, ename, "")
+						ekey := emod + "." + ename
+						for k, v := range shimIfaceMut[ekey] {
+							if _, have := ms[k]; !have {
+								ms[k] = v
+								if shimIfaceLines[key] == nil {
+									shimIfaceLines[key] = map[string]string{}
+								}
+								shimIfaceLines[key][k] = shimIfaceLines[ekey][k]
+							}
+						}
 						continue
 					}
 					if j := strings.Index(tl, "("); j > 0 {

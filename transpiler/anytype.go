@@ -215,6 +215,10 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		t.imports["go2v"] = true
 		return "go2v.unbox_from[" + cv + "](" + subj + ")"
 	}
+	if strings.HasPrefix(cv, "fn ") && strings.HasSuffix(cv, ")") {
+		// `[A, fn (T)]`: V wants a return type before `]`
+		cv = t.elemType(ct)
+	}
 	if strings.HasPrefix(cv, "&") {
 		// a reference type (&go2v.PMap...) is held by its pointer
 		return "go2v.unref2[" + sv + ", " + cv[1:] + "](" + subj + ")"

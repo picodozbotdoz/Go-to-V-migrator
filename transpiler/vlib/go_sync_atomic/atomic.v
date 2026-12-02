@@ -590,3 +590,27 @@ pub fn compare_and_swap_uintptr(addr &usize, old usize, new usize) bool {
 	}
 	return false
 }
+
+pub fn swap_uint32(addr &u32, new u32) u32 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		old := *addr
+		*addr = new
+		return old
+	}
+}
+
+pub fn swap_uint64(addr &u64, new u64) u64 {
+	atomic_mu.lock()
+	defer {
+		atomic_mu.unlock()
+	}
+	unsafe {
+		old := *addr
+		*addr = new
+		return old
+	}
+}

@@ -614,7 +614,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if st, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
 				if _, isPtr := t.typeOf(st.X).Underlying().(*types.Pointer); isPtr && s.Tok != token.AND_NOT_ASSIGN {
 					// *p op= v: V modifies through a pointer only in unsafe
-					t.p("unsafe { %s %s %s }", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					t.p("unsafe { %s %s %s }", stripUnsafe(t.expr(s.Lhs[0])), s.Tok.String(), stripUnsafe(t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)))
 					return
 				}
 			}
@@ -1407,6 +1407,10 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost && lbl == "" {
 		// V's for-init must declare; hoist a plain assignment
 		t.p("%s", init)
+		init = ""
+	}
+	if _, ok := s.Init.(*ast.ExprStmt); ok && simpleInit && simplePost && lbl == "" {
+		t.p("%s", init) // for f(); cond; post: V's for-init must declare
 		init = ""
 	}
 	if simpleInit && simplePost {
@@ -2312,6 +2316,11 @@ func (t *pkgT) capturesOfObjs(n ast.Node) ([]string, []types.Object) {
 // ---- select ----
 
 func (t *pkgT) emitSelect(s *ast.SelectStmt) {
+	if len(s.Body.List) == 0 {
+		// select {}: block forever
+		t.p("go2v.block_forever()")
+		return
+	}
 	if selectNeedsPoll(s) {
 		t.emitPollSelect(s)
 		return

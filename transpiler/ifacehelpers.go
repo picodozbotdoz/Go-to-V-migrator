@@ -165,10 +165,21 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	// through embedded fields, so the wrapper satisfies every interface
 	// *W satisfies
 	ms := types.NewMethodSet(types.NewPointer(nt))
+	// Go's Unpack and a promoted unpack are one V name: keep the shallowest
+	minDepth := map[string]int{}
+	for i := 0; i < ms.Len(); i++ {
+		vn := owner.objName(ms.At(i).Obj())
+		if d, ok := minDepth[vn]; !ok || len(ms.At(i).Index()) < d {
+			minDepth[vn] = len(ms.At(i).Index())
+		}
+	}
 	for i := 0; i < ms.Len(); i++ {
 		sel := ms.At(i)
 		m, ok := sel.Obj().(*types.Func)
 		if !ok {
+			continue
+		}
+		if len(sel.Index()) > minDepth[owner.objName(m)] {
 			continue
 		}
 		if inRequester && !m.Exported() {

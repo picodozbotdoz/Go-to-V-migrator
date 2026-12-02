@@ -24,6 +24,15 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	if !ok {
 		return nil, false
 	}
+	if n, ok := types.Unalias(tt).(*types.Named); ok && n.Obj().Pkg() != nil {
+		if pk := t.prog.byPath[n.Obj().Pkg().Path()]; pk != nil && pk.Mode != modeTranslate {
+			return nil, false // a shim's map type (http.Header) keeps its V map
+		}
+		if n.Obj().Pkg().Path() == "net/url" && n.Obj().Name() == "Values" {
+			return nil, false // the go_net_http shim indexes url.Values as a V map
+		}
+
+	}
 	if _, tp := m.Key().(*types.TypeParam); tp {
 		// generic map[K]V: K is a type parameter (its underlying constraint
 		// interface fools the interface-key check). V keeps these abstract,
@@ -462,7 +471,7 @@ func (t *pkgT) pmapMethodFunc(m *types.Func) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, ok := t.isPMap(named); !ok {
+	if _, ok := t.isPMap(named); !ok && !genericNonStructRecv(named) {
 		return "", false
 	}
 	return snake(named.Obj().Name()) + "_" + t.objName(m), true
@@ -480,6 +489,13 @@ func (t *pkgT) pmapMethodCall(c *ast.CallExpr, sel *ast.SelectorExpr, s *types.S
 	}
 	if m.Pkg() != t.pkg {
 		fname = t.modRef(m.Pkg()) + "." + fname
+	}
+	if rn, ok := derefType(t.typeOf(sel.X)).(*types.Named); ok && genericNonStructRecv(rn) && rn.TypeArgs().Len() > 0 {
+		var ta []string
+		for i := 0; i < rn.TypeArgs().Len(); i++ {
+			ta = append(ta, t.vType(rn.TypeArgs().At(i)))
+		}
+		fname += "[" + strings.Join(ta, ", ") + "]"
 	}
 	recv := t.expr(sel.X)
 	if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
@@ -720,4 +736,16 @@ var anyWord = regexp.MustCompile(`(^|[^.\w])any\b`)
 // type but print differently (types.Alias).
 func refMapKey(m types.Type) string {
 	return anyWord.ReplaceAllString(types.TypeString(m, nil), "${1}interface{}")
+}
+
+// genericNonStructRecv: V has no methods on (or generic aliases of) fn
+// types (type Conv[T] = fn (int) !T): the type is spelled out and its
+// methods become free functions too. (Generic maps and slices would need
+// reference receivers: not supported.)
+func genericNonStructRecv(n *types.Named) bool {
+	if n.Origin().TypeParams().Len() == 0 || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() == "iter" {
+		return false // (iter.Seq is lowered to a slice)
+	}
+	_, ok := n.Underlying().(*types.Signature)
+	return ok
 }

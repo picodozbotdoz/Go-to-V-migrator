@@ -373,3 +373,52 @@ pub fn (r &Resolver) lookup_ip(ctx go_context.Context, network string, host stri
 pub fn (r &Resolver) lookup_host(ctx go_context.Context, host string) ![]string {
 	return lookup_host(host)
 }
+
+// OpError is net.OpError.
+pub struct OpError {
+pub mut:
+	op     string
+	net    string
+	source Addr
+	addr   Addr
+	err_   IError
+}
+
+pub fn (e &OpError) msg() string {
+	if isnil(e) {
+		return '<nil>'
+	}
+	mut s := e.op
+	if e.net != '' {
+		s += ' ' + e.net
+	}
+	if !isnil(e.source) {
+		s += ' ' + e.source.str()
+	}
+	if !isnil(e.addr) {
+		if !isnil(e.source) {
+			s += '->'
+		} else {
+			s += ' '
+		}
+		s += e.addr.str()
+	}
+	s += ': ' + if isnil(e.err_) { '<nil>' } else { e.err_.msg() }
+	return s
+}
+
+pub fn (e &OpError) code() int {
+	return 0
+}
+
+pub fn (e &OpError) unwrap() IError {
+	return e.err_
+}
+
+pub fn (e &OpError) timeout() bool {
+	return false
+}
+
+pub fn (e &OpError) temporary() bool {
+	return false
+}

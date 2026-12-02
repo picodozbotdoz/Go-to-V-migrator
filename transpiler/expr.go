@@ -337,6 +337,13 @@ func (t *pkgT) expr(e ast.Expr) string {
 					if _, named := pt.Elem().(*types.Named); named {
 						// through the plain slice: the named type may
 						// declare its own Clone method (fnv.Sum128)
+						if vt := t.vType(pt.Elem()); strings.Contains(vt, ".") {
+							// mod.Alias([]E(..)) trips V's parser (see
+							// zeroValue): convert implicitly in a helper
+							fn := "go2v_aclone_" + mangle(vt)
+							t.addHelper(fn, "fn "+fn+"(x &"+vt+") "+vt+" {\n\treturn unsafe { []"+t.vType(at.Elem())+"(*x).clone() }\n}\n")
+							return fn + "(" + t.expr(x.X) + ")"
+						}
 						return t.vType(pt.Elem()) + "([]" + t.vType(at.Elem()) + "((*" + t.expr(x.X) + ")).clone())"
 					}
 					return "(*" + t.expr(x.X) + ").clone()"
@@ -2148,7 +2155,7 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 		return "[" + strings.Join(parts, ", ") + "]"
 	case *types.Array:
 		if len(cl.Elts) == 0 {
-			return t.vType(ty) + "{}"
+			return t.zeroValue(ty) // (lowered arrays need len; nested ones init)
 		}
 		if t.loweredArray(u) && !hasKeys(cl) {
 			var parts []string

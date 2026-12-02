@@ -2568,8 +2568,9 @@ pub:
 	name string
 }
 
-pub fn func_for_pc(pc u64) &RuntimeFunc {
-	return unsafe { nil }
+pub fn func_for_pc(pc usize) &RuntimeFunc {
+	// no PC tables: an unnamed func (Go callers read .Name() unchecked)
+	return &RuntimeFunc{}
 }
 
 pub fn getwd() !string {
@@ -3798,4 +3799,58 @@ pub fn nil_chan_slot() voidptr {
 
 pub fn is_nil_chan(p voidptr) bool {
 	return p == unsafe { *(&voidptr(nil_chan_slot())) }
+}
+
+// block_forever implements Go's empty `select {}`.
+pub fn block_forever() {
+	for {
+		time.sleep(time.hour)
+	}
+}
+
+// SortInterface is sort.Interface.
+pub interface SortInterface {
+	len() int
+	less(i int, j int) bool
+mut:
+	swap(i int, j int)
+}
+
+// set_finalizer: runtime.SetFinalizer (finalizers never run under V's GC).
+pub fn set_finalizer() {}
+
+// BuildModule / BuildInfo: runtime/debug.Module and BuildInfo.
+pub struct BuildModule {
+pub mut:
+	path    string
+	version string
+	sum     string
+	replace &BuildModule = unsafe { nil }
+}
+
+pub struct BuildSetting {
+pub mut:
+	key   string
+	value string
+}
+
+pub struct BuildInfo {
+pub mut:
+	go_version string
+	path       string
+	main       BuildModule
+	deps       []&BuildModule
+	settings   []BuildSetting
+}
+
+// read_build_info: no module build info is embedded in V binaries.
+pub fn read_build_info() (&BuildInfo, bool) {
+	return unsafe { nil }, false
+}
+
+fn C.pthread_exit(retval voidptr)
+
+// goexit: runtime.Goexit (V threads cannot be unwound: the thread exits).
+pub fn goexit() {
+	C.pthread_exit(unsafe { nil })
 }

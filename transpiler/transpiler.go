@@ -821,6 +821,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 	if t.fn == nil && skipFuncs[t.pkg.Path()+"."+ts.Name.Name] {
 		return
 	}
+	if n, ok := obj.Type().(*types.Named); ok && genericNonStructRecv(n) {
+		return // spelled out at every use (see vType)
+	}
 	name := t.objName(obj)
 	pub := "pub " // all types are pub (function-local ones too): generic go2v helpers must be able to name them
 	tparams := ""
@@ -884,15 +887,30 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		}
 		t.p("%sinterface %s%s {", pub, name, tparams)
 		t.ind++
+		var own []*types.Func
+		seenM := map[string]bool{}
+		for i := 0; i < u.NumExplicitMethods(); i++ {
+			own = append(own, u.ExplicitMethod(i))
+			seenM[u.ExplicitMethod(i).Name()] = true
+		}
 		for i := 0; i < u.NumEmbeddeds(); i++ {
+			if eu, ok := t.unmappedStdIface(u.EmbeddedType(i)); ok {
+				// no V declaration (io/fs.ReadFileFS): repeat its methods
+				for j := 0; j < eu.NumMethods(); j++ {
+					if m := eu.Method(j); !seenM[m.Name()] {
+						seenM[m.Name()] = true
+						own = append(own, m)
+					}
+				}
+				continue
+			}
 			t.p("%s", t.vType(u.EmbeddedType(i)))
 		}
 		for _, e := range t.shimIOEmbeds(u) {
 			t.p("%s", e)
 		}
 		var mutMs, plain []string
-		for i := 0; i < u.NumExplicitMethods(); i++ {
-			m := u.ExplicitMethod(i)
+		for _, m := range own {
 			t.sigMut0 = t.shimIfaceMutParam(m, 0)
 			t.ifaceSig = true
 			line := t.objName(m) + t.sigString(m.Type().(*types.Signature), false)
@@ -904,7 +922,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 				plain = append(plain, line)
 			}
 		}
-		if u.NumExplicitMethods() == 0 && u.NumEmbeddeds() > 0 && !u.Empty() {
+		if len(own) == 0 && u.NumEmbeddeds() > 0 && !u.Empty() {
 			// V treats an interface without own methods as empty: every
 			// struct of the program implements it (huge C, OOM). Repeat
 			// one embedded method.
@@ -990,7 +1008,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("")
 		}
 	}
-	if _, isFn := obj.Type().Underlying().(*types.Signature); isFn && named != nil && named.NumMethods() > 0 {
+	if _, isFn := obj.Type().Underlying().(*types.Signature); isFn && named != nil && named.NumMethods() > 0 && named.TypeParams().Len() == 0 {
 		// V function types cannot implement interfaces; box them.
 		box := name + "IBox"
 		t.p("%sstruct %s {", pub, box)
@@ -1004,8 +1022,8 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			var args []string
 			for j := 0; j < msig.Params().Len(); j++ {
 				a := safeIdent(snake(msig.Params().At(j).Name()))
-				if a == "" || a == "x_" || msig.Params().At(j).Name() == "_" {
-					a = fmt.Sprintf("a%d", j)
+				if a == "" || a == "x_" || a == "b" || msig.Params().At(j).Name() == "_" {
+					a = fmt.Sprintf("a%d", j) // (b is the receiver)
 				}
 				args = append(args, a)
 			}
@@ -1821,7 +1839,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		_, isPtr := rt.(*types.Pointer)
 		base := t.vType(derefType(rt))
 		// generic receiver type params
-		if named, ok := derefType(rt).(*types.Named); ok && named.TypeParams().Len() > 0 {
+		if named, ok := derefType(rt).(*types.Named); ok && named.TypeParams().Len() > 0 && !genericNonStructRecv(named) {
 			var ps []string
 			for i := 0; i < named.TypeParams().Len(); i++ {
 				ps = append(ps, tpName(named.TypeParams().At(i)))
@@ -1902,7 +1920,17 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			// V cannot attach methods to a PMap alias; emit a free function
 			r := strings.TrimSuffix(strings.TrimPrefix(recv, "("), ") ")
 			r = strings.TrimPrefix(r, "mut ")
-			if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+			rn, _ := derefType(sig.Recv().Type()).(*types.Named)
+			if rn != nil && genericNonStructRecv(rn) {
+				var tps []string
+				for i := 0; i < rn.TypeParams().Len(); i++ {
+					tps = append(tps, tpName(rn.TypeParams().At(i)))
+				}
+				tparams = "[" + strings.Join(tps, ", ") + "]"
+			}
+			if _, isFnT := sig.Recv().Type().Underlying().(*types.Signature); isFnT {
+				// a func value is read only: no receiver copy
+			} else if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
 				// *M receivers may replace the map (*s = make(M)): the caller's
 				// variable is passed as a mut param
 				// variable is passed by address and written back on return
@@ -2189,7 +2217,43 @@ func (t *pkgT) skippedStdMethod(m *types.Func) bool {
 	if !ok || named.Obj().Pkg() == nil {
 		return false
 	}
-	return skipFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()]
+	if skipFuncs[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()] {
+		return true
+	}
+	// a shim struct type without the method (go_time.Time_.append_binary)
+	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim && !types.IsInterface(named) {
+		if _, mapped := stdTypes[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; !mapped {
+			return !shimHasMethod(pk.VMod, stripMod(t.vType(named)), t.objName(m))
+		}
+	}
+	return false
+}
+
+var shimMethodCache = map[string]map[string]bool{}
+
+// shimHasMethod reports whether hand-written shim module vmod declares
+// method name on type tn.
+func shimHasMethod(vmod, tn, name string) bool {
+	ms, ok := shimMethodCache[vmod]
+	if !ok {
+		ms = map[string]bool{}
+		re := regexp.MustCompile(`(?m)^pub fn \((?:mut )?\w+ &?(\w+)\) (\w+)\(`)
+		ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
+		for _, e := range ents {
+			b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name())
+			if err != nil {
+				continue
+			}
+			for _, m := range re.FindAllStringSubmatch(string(b), -1) {
+				ms[m[1]+"."+m[2]] = true
+			}
+		}
+		shimMethodCache[vmod] = ms
+	}
+	if len(ms) == 0 {
+		return true // unknown layout: assume present
+	}
+	return ms[tn+"."+name]
 }
 
 func (t *pkgT) aliasIfRef(v string, ty types.Type) string {
@@ -2291,7 +2355,9 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 	for i := 0; i < sig.Params().Len() && !named; i++ {
 		// V cannot parse an unnamed `&T` parameter after the first one
 		pt := t.vType(sig.Params().At(i).Type())
-		if i > 0 && strings.HasPrefix(pt, "&") {
+		// nor (in some contexts) `fn (T, U)` where T is declared later or
+		// is IError: name every parameter of multi-parameter fn types
+		if i > 0 {
 			named = true
 		}
 		// V reads `fn (map[K]V)` as a parameter named map
@@ -2877,4 +2943,22 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 		out = append(out, lines[k]...)
 	}
 	return out
+}
+
+// unmappedStdIface reports an interface type of a mapped std package that
+// has no V declaration (and no stdTypes spelling).
+func (t *pkgT) unmappedStdIface(tt types.Type) (*types.Interface, bool) {
+	n, ok := tt.(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return nil, false
+	}
+	if _, mapped := stdTypes[n.Obj().Pkg().Path()+"."+n.Obj().Name()]; mapped {
+		return nil, false
+	}
+	pk := t.prog.byPath[n.Obj().Pkg().Path()]
+	if pk == nil || pk.Mode != modeMapped {
+		return nil, false
+	}
+	iu, ok := n.Underlying().(*types.Interface)
+	return iu, ok
 }

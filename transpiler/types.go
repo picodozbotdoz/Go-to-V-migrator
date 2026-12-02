@@ -20,23 +20,27 @@ var stdTypes = map[string]string{
 	// go:embed: valid in packages that declare an embed.FS variable, whose
 	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
 	// FileInfo and DirEntry are plain structs in the go2v module.
-	"embed.FS":          "Go2vEmbedFS",
-	"io/fs.FS":          "Go2vEmbedFS",
-	"io/fs.DirEntry":    "go2v.DirEntry",
-	"io/fs.FileInfo":    "go2v.FileInfo",
-	"io/fs.File":        "go2v.FsFile",
-	"io/fs.FileMode":    "u32",
-	"os.File":           "go2v.File",
-	"os.Root":           "go2v.Root",
-	"log.Logger":        "go_io.GoLogger",
-	"os.Process":        "go2v.OsProcess",
-	"os.Signal":         "go2v.OsSignal",
-	"sort.StringSlice":  "[]string",
-	"sort.IntSlice":     "[]int",
-	"sort.Float64Slice": "[]f64",
-	"fmt.Stringer":      "go2v.Stringer",
-	"runtime.Func":      "go2v.RuntimeFunc",
-	"runtime.Cleanup":   "go2v.RuntimeCleanup",
+	"embed.FS":                   "Go2vEmbedFS",
+	"io/fs.FS":                   "Go2vEmbedFS",
+	"io/fs.DirEntry":             "go2v.DirEntry",
+	"io/fs.FileInfo":             "go2v.FileInfo",
+	"io/fs.File":                 "go2v.FsFile",
+	"io/fs.FileMode":             "u32",
+	"os.File":                    "go2v.File",
+	"os.Root":                    "go2v.Root",
+	"log.Logger":                 "go_io.GoLogger",
+	"os.Process":                 "go2v.OsProcess",
+	"os.Signal":                  "go2v.OsSignal",
+	"sort.StringSlice":           "[]string",
+	"sort.IntSlice":              "[]int",
+	"sort.Float64Slice":          "[]f64",
+	"fmt.Stringer":               "go2v.Stringer",
+	"runtime.Func":               "go2v.RuntimeFunc",
+	"runtime.Cleanup":            "go2v.RuntimeCleanup",
+	"sort.Interface":             "go2v.SortInterface",
+	"runtime/debug.BuildInfo":    "go2v.BuildInfo",
+	"runtime/debug.Module":       "go2v.BuildModule",
+	"runtime/debug.BuildSetting": "go2v.BuildSetting",
 	// same method set as hash.Hash; V cannot convert between the two
 	"crypto/internal/fips140.Hash": "go_hash.Hash",
 }
@@ -55,6 +59,10 @@ func (t *pkgT) vType(tt types.Type) string {
 			// V passes an alias of a reference type by address to methods
 			// of the referenced struct, so named PMaps use the PMap type
 			return t.pmapType(pm)
+		}
+		if genericNonStructRecv(x) {
+			// V has no generic fn/map/slice aliases: spell the type out
+			return t.vType(x.Underlying())
 		}
 		obj := x.Obj()
 		if obj.Pkg() == nil {
@@ -448,6 +456,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		if _, isPtr := u.Elem().Underlying().(*types.Pointer); isPtr && t.loweredArray(u) {
 			init = "init: unsafe { nil }" // see fieldDefault
 		}
+		if ea, ok := u.Elem().Underlying().(*types.Array); ok && ea.Len() > 0 && t.loweredArray(ea) {
+			init = "init: " + t.zeroValue(u.Elem()) // [N][M]T: each element is its own []T
+		}
 		if t.loweredArray(u) && u.Len() == 0 {
 			// a [0]T value is never nil: slicing it must give a non-nil slice
 			t.imports["go2v"] = true
@@ -460,7 +471,14 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 			z := "[]" + t.elemType(u.Elem()) + fmt.Sprintf("{len: %d%s}", u.Len(), init)
 			if _, named := types.Unalias(tt).(*types.Named); named {
 				// keep the named type: its methods are not on []T
-				z = t.vType(tt) + "(" + z + ")"
+				vt := t.vType(tt)
+				if strings.Contains(vt, ".") {
+					// mod.Alias([]E{..}) trips V's parser: a helper converts
+					fn := "go2v_zero_" + mangle(vt)
+					t.addHelper(fn, "fn "+fn+"() "+vt+" {\n\treturn "+z+"\n}\n")
+					return fn + "()"
+				}
+				z = vt + "(" + z + ")"
 			}
 			return z
 		}

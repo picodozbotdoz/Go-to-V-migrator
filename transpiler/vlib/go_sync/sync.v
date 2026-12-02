@@ -43,6 +43,14 @@ pub fn (mut m RWMutex) r_unlock() {
 	m.m.runlock()
 }
 
+pub fn (mut m RWMutex) try_lock() bool {
+	return m.m.try_wlock()
+}
+
+pub fn (mut m RWMutex) try_r_lock() bool {
+	return m.m.try_rlock()
+}
+
 // RLocker: a Locker whose lock_/unlock take the read lock.
 pub struct RLockerT {
 mut:
