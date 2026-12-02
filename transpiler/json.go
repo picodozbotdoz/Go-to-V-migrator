@@ -649,6 +649,14 @@ func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
 	t.jsonHelpers[key] = fn
 	t.addHelper(key, "")
 	vt := t.vType(tt)
+	if _, anon := tt.(*types.Struct); anon {
+		// an anonymous struct is hoisted per package (core.Anon1 and
+		// v1.Anon1 are one Go type): take any of them
+		fn0 := fn
+		fn = fn0 + "[T]"
+		defer func() { t.jsonHelpers[key] = fn0 }()
+		vt = "T"
+	}
 	body := &jw{t: t, ind: 1}
 	if kind == "jenc" {
 		t.jEncUnder(body, "v", tt)
@@ -657,7 +665,7 @@ func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
 		t.jDecUnder(body, "v", tt, "j")
 		t.helpers[key] = fmt.Sprintf("fn %s(mut v %s, j %s.JVal, mut st %s.DecState) {\n%s}\n", fn, vt, jmod, jmod, body.b.String())
 	}
-	return fn, true
+	return strings.TrimSuffix(fn, "[T]"), true
 }
 
 // jEncUnder encodes x by the rules of tt itself (marshalers, special

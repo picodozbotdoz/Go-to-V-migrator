@@ -672,7 +672,7 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.String":                    "$r.bytestr()",
 	"bytes.Buffer.Len":                       "$r.len",
 	"bytes.Buffer.WriteRune":                 "$r.write_rune($0)",
-	"bytes.Buffer.Write":                     "$r.write($0)",
+	"bytes.Buffer.Write":                     "$r.write($0) or { 0 }",
 	"bytes.Buffer.Next":                      "go_bytes.builder_next(mut $v, $0)",
 	"bytes.Buffer.Truncate":                  "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":                     "$v[0..$v.len]",
@@ -840,7 +840,7 @@ var stdResultFuncs = map[string]bool{
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
-	"bytes.Buffer.Write": true, "bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "bytes.Buffer.ReadString": true, "bytes.Buffer.ReadBytes": true, "bytes.Buffer.Read": true, "bytes.Buffer.ReadByte": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
+	"bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "bytes.Buffer.ReadString": true, "bytes.Buffer.ReadBytes": true, "bytes.Buffer.Read": true, "bytes.Buffer.ReadByte": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)

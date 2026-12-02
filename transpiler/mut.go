@@ -637,7 +637,12 @@ func (t *pkgT) stdMethodMut(m *types.Func) bool {
 		if pk == nil || pk.Mode != modeShim {
 			return stdMutMethods[named.Obj().Pkg().Path()+"."+named.Obj().Name()+"."+m.Name()] // mapped (io/fs.File)
 		}
-		return shimIfaceMethodMut(pk.VMod, named.Obj().Name(), t.objName(m))
+		iname := named.Obj().Name()
+		shimIfaceMethodMut(pk.VMod, iname, "")
+		if len(shimIfaceMut[pk.VMod+"."+iname]) == 0 {
+			iname = t.objName(named.Obj()) // net.Error is go_net.Error_
+		}
+		return shimIfaceMethodMut(pk.VMod, iname, t.objName(m))
 	}
 	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
 		_, isPtr := sig.Recv().Type().(*types.Pointer)

@@ -638,16 +638,19 @@ pub fn logger_panic(l &GoLogger, s string) {
 	panic(s)
 }
 
-pub fn (mut l GoLogger) set_output(w Writer) {
-	l.w = w
+pub fn (l &GoLogger) set_output(w Writer) {
+	mut ml := unsafe { l }
+	ml.w = w
 }
 
-pub fn (mut l GoLogger) set_prefix(p string) {
-	l.prefix = p
+pub fn (l &GoLogger) set_prefix(p string) {
+	mut ml := unsafe { l }
+	ml.prefix = p
 }
 
-pub fn (mut l GoLogger) set_flags(f int) {
-	l.flag = f
+pub fn (l &GoLogger) set_flags(f int) {
+	mut ml := unsafe { l }
+	ml.flag = f
 }
 
 pub fn (l &GoLogger) writer() Writer {

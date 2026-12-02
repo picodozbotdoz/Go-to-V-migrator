@@ -805,7 +805,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				msig := m.Type().(*types.Signature)
 				anyMut := false
 				for i := 0; i < msig.Params().Len(); i++ {
-					anyMut = anyMut || owner.shimMutParm[msig.Params().At(i)]
+					anyMut = anyMut || owner.shimMutParm[msig.Params().At(i)] || (owner.mutParam[msig.Params().At(i)] && !owner.copyParm[msig.Params().At(i)])
 				}
 				if sig, ok := t.typeOf(x).(*types.Signature); ok && anyMut && !msig.Variadic() {
 					// the V method takes `mut` params the fn type lacks:
@@ -816,7 +816,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 					for i := 0; i < sig.Params().Len(); i++ {
 						a := fmt.Sprintf("a%d_", i)
 						ps = append(ps, a+" "+t.paramVType(sig.Params().At(i).Type()))
-						if owner.shimMutParm[msig.Params().At(i)] {
+						if pv := msig.Params().At(i); owner.shimMutParm[pv] || (owner.mutParam[pv] && !owner.copyParm[pv]) {
 							pre = append(pre, "mut m"+a+" := "+a)
 							a = "mut m" + a
 						}
@@ -1417,8 +1417,15 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				call = t.expr(c.Args[0])
 			}
 			var names, out []string
+			// a std template that swallows the error (buf.Write → `or { 0 }`)
+			swallowed := !resCall && isErrorType(tu.At(tu.Len()-1).Type()) && strings.HasSuffix(call, " or { 0 }")
 			for i := 0; i < tu.Len(); i++ {
 				nm := t.tmp("mv")
+				if swallowed && i == tu.Len()-1 {
+					t.pre = append(t.pre, "mut "+nm+" := IError(none)")
+					out = append(out, nm)
+					continue
+				}
 				if resCall && i == tu.Len()-1 {
 					// the error result: set from the or block
 					t.pre = append(t.pre, "mut "+nm+" := IError(none)")
