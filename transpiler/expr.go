@@ -1374,7 +1374,7 @@ func (t *pkgT) ifaceMethodValue(recv string, m *types.Func, mut bool, recvT type
 		}
 		ty := t.vType(sig.Params().At(i).Type())
 		if sig.Variadic() && i == sig.Params().Len()-1 {
-			ty = "..." + t.variadicElemV(sig.Params().At(i).Type().(*types.Slice).Elem())
+			ty = "..." + t.variadicElemV(sig.Params().At(i).Type().(*types.Slice).Elem(), sig.Recv() != nil)
 		}
 		fmt.Fprintf(&params, "p%d_ %s", i, ty)
 	}
@@ -1604,10 +1604,14 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 			s = "mut " + s
 		}
+		if t.erasedTPArg(c, i) {
+			t.imports["go2v"] = true
+			s = "go2v.dup(" + strings.TrimPrefix(s, "mut ") + ")"
+		}
 		if c.Ellipsis.IsValid() && i == len(c.Args)-1 {
 			// spelled-out fn variadics (variadicElemV) do not accept a slice of
 			// a fn alias; re-type the elements
-			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() && !t.isVariadicParam(a) {
+			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() && isMethodCall(t.info, c) && !(t.isVariadicParam(a) && t.fn.sig.Recv() != nil) {
 				if sig, isSig := sl.Elem().Underlying().(*types.Signature); isSig && !hasTypeParam(sl.Elem()) {
 					s = "(" + s + ").map(fn (e " + t.elemType(sl.Elem()) + ") " + t.vType(sig) + " { return e })"
 				}
@@ -3381,4 +3385,10 @@ func (t *pkgT) isVariadicParam(e ast.Expr) bool {
 	}
 	ps := t.fn.sig.Params()
 	return t.info.Uses[id] == ps.At(ps.Len()-1)
+}
+
+// isMethodCall: c calls a method (concrete or interface).
+func isMethodCall(info *types.Info, c *ast.CallExpr) bool {
+	f := calleeFunc(info, c)
+	return f != nil && f.Type().(*types.Signature).Recv() != nil
 }

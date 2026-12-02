@@ -3411,6 +3411,12 @@ pub fn dup[T](x T) voidptr {
 	return unsafe { memdup(voidptr(&c), int(sizeof(T))) }
 }
 
+// load_as reads back a value go2v.dup stored behind p; the second argument
+// only names the type (generic interface parameters erased to voidptr).
+pub fn load_as[X](p voidptr, _ X) X {
+	return unsafe { *(&X(p)) }
+}
+
 // raw_zero is an all-zero-bytes T, for temps that are overwritten before
 // use (V cannot render a generic struct's `= none` field default).
 pub fn raw_zero[T]() T {

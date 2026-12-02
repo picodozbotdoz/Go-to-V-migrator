@@ -59,6 +59,10 @@ func (t *pkgT) nilIfaceValue(tt types.Type) string {
 // sentinel: struct and methods carry the same parameter list.
 func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 	nm := "Go2vNil" + name + interfaceTParams(u)
+	if interfaceTParams(u) != "" {
+		t.eraseTP = true
+		defer func() { t.eraseTP = false }()
+	}
 	t.p("%sstruct %s {}", pub, nm)
 	t.p("")
 	for i := 0; i < u.NumMethods(); i++ {

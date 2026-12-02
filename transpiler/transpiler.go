@@ -55,6 +55,7 @@ type pkgT struct {
 	fwdLastPtr      bool                    // fwdCall: the embedded field reached is a pointer
 	derefStructCopy bool                    // emitting the RHS of *p = *q
 	impVMods        map[string]bool         // V module names of the imports (importedVMods)
+	eraseTP         bool                    // render type-param params as voidptr (erasedTPParam)
 	retAddr         map[*ast.UnaryExpr]bool // `return &f` in closures (emitReturn)
 	derefCopy       bool                    // rendering x := *recv (see StarExpr)
 	structNames     map[string]bool         // "mod.Name" of every emitted struct (inlineCells)
@@ -900,6 +901,10 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		}
 		t.p("%sinterface %s%s {", pub, name, tparams)
 		t.ind++
+		if tparams != "" {
+			t.eraseTP = true
+			defer func() { t.eraseTP = false }()
+		}
 		var own []*types.Func
 		seenM := map[string]bool{}
 		for i := 0; i < u.NumExplicitMethods(); i++ {
@@ -2126,7 +2131,7 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 			typ = t.paramVType(ty)
 		}
 		if sig.Variadic() && i == ps.Len()-1 {
-			typ = "..." + t.variadicElemV(ty.(*types.Slice).Elem())
+			typ = "..." + t.variadicElemV(ty.(*types.Slice).Elem(), sig.Recv() != nil)
 		}
 		if isDuckParam(v) {
 			// V cannot check generic interfaces: the parameter becomes an
@@ -2414,6 +2419,9 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 	mut0 := t.sigMut0
 	t.sigMut0 = false // nested fn types render plainly
 	defer func() { t.sigMut0 = mut0 }()
+	erase := t.eraseTP
+	t.eraseTP = false // nested fn types keep their types
+	defer func() { t.eraseTP = erase }()
 	var ps []string
 	for i := 0; i < sig.Params().Len() && !named; i++ {
 		// V cannot parse an unnamed `&T` parameter after the first one
@@ -2432,7 +2440,10 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 		v := sig.Params().At(i)
 		ty := t.paramVType(v.Type())
 		if sig.Variadic() && i == sig.Params().Len()-1 {
-			ty = "..." + t.variadicElemV(v.Type().(*types.Slice).Elem())
+			ty = "..." + t.variadicElemV(v.Type().(*types.Slice).Elem(), sig.Recv() != nil || t.ifaceSig)
+		}
+		if erase && erasableTP(v.Type()) && !(sig.Variadic() && i == sig.Params().Len()-1) {
+			ty = "voidptr" // see erasedTPParam
 		}
 		if i == 0 && mut0 {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param
