@@ -1532,6 +1532,13 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			if at := t.typeOf(a); types.IsInterface(pt) && (!types.IsInterface(at) || (!types.Identical(at, pt) && t.vType(at) != t.vType(pt))) {
 				// a concrete value for an interface mut param: the variable
 				// must have the interface type
+				if types.IsInterface(at) && !isEmptyIface(at) && !isErrorType(at) && !isErrorType(pt) {
+					if it, ok := pt.Underlying().(*types.Interface); ok && !it.Empty() && strings.TrimSpace(full) == strings.TrimSpace(t.expr(a)) {
+						// interface to a different interface: V converts
+						// only along embedding, so go through the implementers
+						full = t.ifaceHelper(at, pt, it) + "_to(" + full + ")"
+					}
+				}
 				tmp := t.tmp("marg")
 				t.pre = append(t.pre, "mut "+tmp+" := "+full)
 				out = append(out, "mut "+tmp)

@@ -672,7 +672,8 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.String":                    "$r.bytestr()",
 	"bytes.Buffer.Len":                       "$r.len",
 	"bytes.Buffer.WriteRune":                 "$r.write_rune($0)",
-	"bytes.Buffer.Write":                     "$r.write($0) or { 0 }",
+	"bytes.Buffer.Write":                     "$r.write($0)",
+	"bytes.Buffer.Next":                      "go_bytes.builder_next(mut $v, $0)",
 	"bytes.Buffer.Truncate":                  "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":                     "$v[0..$v.len]",
 	"bytes.Buffer.Reset":                     "$r.clear()",
@@ -761,6 +762,30 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 		}
 	}
 	key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + m.Name()
+	if named.Obj().Pkg().Path() == "log" && named.Obj().Name() == "Logger" && len(s.Index()) == 1 {
+		// (*log.Logger).Printf & co: format here, print through the logger
+		recv := t.expr(sel.X)
+		var msg string
+		switch m.Name() {
+		case "Printf", "Fatalf", "Panicf":
+			msg = t.sprintf(c, c.Args[0], c.Args[1:])
+		case "Println", "Fatalln", "Panicln":
+			msg = t.sprintC(c, c.Args, true)
+		case "Print", "Fatal", "Panic":
+			msg = t.sprintC(c, c.Args, false)
+		}
+		if msg != "" {
+			switch {
+			case strings.HasPrefix(m.Name(), "Fatal"):
+				t.imports["go_io"] = true
+				return "go_io.logger_fatal(" + recv + ", " + msg + ")", true
+			case strings.HasPrefix(m.Name(), "Panic"):
+				t.imports["go_io"] = true
+				return "go_io.logger_panic(" + recv + ", " + msg + ")", true
+			}
+			return recv + ".print(" + msg + ")", true
+		}
+	}
 	tmpl, ok := stdMethods[key]
 	if !ok {
 		if t.isMapped(named.Obj().Pkg().Path()) {
@@ -815,7 +840,7 @@ var stdResultFuncs = map[string]bool{
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
 	"os.ReadFile": true, "os.WriteFile": true, "os.Remove": true, "os.MkdirAll": true,
-	"bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "bytes.Buffer.ReadString": true, "bytes.Buffer.ReadBytes": true, "bytes.Buffer.Read": true, "bytes.Buffer.ReadByte": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
+	"bytes.Buffer.Write": true, "bytes.Buffer.WriteTo": true, "bytes.Buffer.ReadFrom": true, "bytes.Buffer.ReadString": true, "bytes.Buffer.ReadBytes": true, "bytes.Buffer.Read": true, "bytes.Buffer.ReadByte": true, "crypto/rand.Read": true, "strconv.UnquoteChar": true, "strings.Reader.ReadByte": true, "strings.Reader.UnreadByte": true,
 	"strings.Reader.ReadRune": true, "strings.Reader.UnreadRune": true,
 	"os.Mkdir": true, "os.Chdir": true, "os.Getwd": true, "os.ReadDir": true,
 	// go:embed support (mapped to Go2vEmbedFS methods)
@@ -1057,7 +1082,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		// pointer-to-struct field, or slice/array element (&sl[i]).
 		target := ast.Unparen(ptr.X)
 		switch target.(type) {
-		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr:
+		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.CompositeLit:
 		default:
 			t.warn(c, "errors.As target must be a variable, field or index expression")
 			return "", false
@@ -1065,6 +1090,14 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		tt := t.typeOf(target)
 		if tt == nil {
 			return "", false
+		}
+		tgtS := ""
+		if _, lit := target.(*ast.CompositeLit); lit {
+			// errors.As(err, &T{}): a type test into a throwaway value
+			tgtS = t.tmp("ast")
+			t.pre = append(t.pre, "mut "+tgtS+" := "+t.expr(target))
+		} else {
+			tgtS = t.expr(target)
 		}
 		v := t.tmp("asv")
 		okv := t.tmp("asok")
@@ -1076,7 +1109,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 					"mut "+okv+" := false",
 					"for "+nd+" in go_errors.tree("+errArg(0)+") {",
 					"\tif "+t.ifaceTest(nd, errNamedType, tt)+" {",
-					"\t\t"+t.expr(target)+" = "+t.ifaceExtract(nd, errNamedType, tt),
+					"\t\t"+tgtS+" = "+t.ifaceExtract(nd, errNamedType, tt),
 					"\t\t"+okv+" = true",
 					"\t\tbreak",
 					"\t}",
@@ -1090,7 +1123,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 				v+" := "+errArg(0),
 				okv+" := "+v+" !is none",
 				"if "+okv+" {",
-				t.expr(target)+" = "+v,
+				tgtS+" = "+v,
 				"}",
 			)
 			return okv, true
@@ -1106,7 +1139,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 				v+" := go_errors.as_["+box+"]("+errArg(0)+")",
 				okv+" := "+v+" != none",
 				"if "+okv+" {",
-				t.expr(target)+" = ("+v+" or { "+box+"{} }).v",
+				tgtS+" = ("+v+" or { "+box+"{} }).v",
 				"}",
 			)
 			return okv, true
@@ -1115,7 +1148,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		t.pre = append(t.pre,
 			v+" := go_errors.as_["+t.vType(tt)+"]("+errArg(0)+")",
 			okv+" := "+v+" != none",
-			t.expr(target)+" = "+v+" or { "+t.expr(target)+" }",
+			tgtS+" = "+v+" or { "+tgtS+" }",
 		)
 		return okv, true
 	}

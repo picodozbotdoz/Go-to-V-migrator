@@ -1083,6 +1083,15 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 	var iface *types.Interface
 	if r := m.Type().(*types.Signature).Recv(); r != nil {
 		iface, _ = r.Type().Underlying().(*types.Interface)
+		if n, ok := r.Type().(*types.Named); ok && iface != nil && n.Obj().Pkg() != nil {
+			// a hand-written shim interface fixes its methods' receivers
+			if pk := t.prog.pkgOf(n.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
+				shimIfaceMethodMut(pk.VMod, t.objName(n.Obj()), "")
+				if mut, found := shimIfaceMut[pk.VMod+"."+t.objName(n.Obj())][t.objName(m)]; found {
+					return mut
+				}
+			}
+		}
 	}
 	for obj := range t.mutRecvMethods {
 		if obj.Name() != m.Name() {

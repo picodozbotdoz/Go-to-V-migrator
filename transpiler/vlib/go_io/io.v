@@ -624,8 +624,18 @@ pub fn (l &GoLogger) output(calldepth int, s string) ! {
 	w.write(line.bytes())!
 }
 
-pub fn (mut l GoLogger) print(s string) {
+pub fn (l &GoLogger) print(s string) {
 	l.output(2, s) or {}
+}
+
+pub fn logger_fatal(l &GoLogger, s string) {
+	l.output(2, s) or {}
+	exit(1)
+}
+
+pub fn logger_panic(l &GoLogger, s string) {
+	l.output(2, s) or {}
+	panic(s)
 }
 
 pub fn (mut l GoLogger) set_output(w Writer) {
