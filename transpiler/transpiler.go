@@ -51,6 +51,7 @@ type pkgT struct {
 	helperNm     []string
 	hoisted      []string        // hoisted local type declarations
 	rtFnN        int             // lifted descriptor fns (liftRTFn)
+	rtFields     []string        // descriptor field of each lifted fn
 	derefCopy    bool            // rendering x := *recv (see StarExpr)
 	structNames  map[string]bool // "mod.Name" of every emitted struct (inlineCells)
 	gcloN        int             // hoisted generic closure bodies
@@ -531,6 +532,9 @@ func (t *pkgT) assemble() *Result {
 		res.Files["0_go2v_generic_types.v"] = hdr.String() + body
 	}
 	// helpers file
+	if t.rtFnN > 0 {
+		t.hoisted = append(t.hoisted, t.rtDispatcher())
+	}
 	if len(t.helperNm) > 0 || len(t.hoisted) > 0 {
 		var b bytes.Buffer
 		for _, h := range t.hoisted {

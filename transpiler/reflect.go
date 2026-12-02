@@ -430,6 +430,7 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 	vt := t.vType(tt)
 	var b strings.Builder
 	kind := reflectKind(tt)
+	n0 := t.rtFnN
 	f := func(format string, a ...any) {
 		b.WriteString("\t\t" + t.liftRTFn(fmt.Sprintf(format, a...)) + "\n")
 	}
@@ -597,6 +598,9 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 			f("to_any: fn (p voidptr) go2v.Any { v := go_reflect.load[%s](p)\n\t\t\treturn %s }", vt, unsafeWrap(t.anyFrom("v", tt)))
 			f("from_any: fn (a go2v.Any, p voidptr) { go_reflect.store[%s](p, %s) }", vt, t.ifaceExtract("a", anyT, tt))
 		}
+	}
+	if t.rtFnN > n0 {
+		b.WriteString("\t\trtd: go2v_rtd\n")
 	}
 	b.WriteString("\t})")
 	t.imports["go_reflect"] = true
@@ -789,8 +793,53 @@ func (t *pkgT) liftRTFn(line string) string {
 	if bc != len(line)-1 {
 		return line
 	}
+	field := line[:k]
+	if _, ok := rtDispArgs[field]; !ok {
+		return line
+	}
 	t.rtFnN++
 	name := fmt.Sprintf("go2v_rt%d", t.rtFnN)
 	t.hoisted = append(t.hoisted, "fn "+name+line[po:])
-	return line[:k] + ": " + name
+	t.rtFields = append(t.rtFields, field)
+	return fmt.Sprintf("%s_id: %d", field, t.rtFnN)
+}
+
+// rtDispArgs maps a descriptor fn field to the call of its lifted function
+// inside the module dispatcher and how the result is boxed in RtRes.
+var rtDispArgs = map[string][2]string{
+	"zero_fn":   {"p", ""},
+	"to_any":    {"p", "any"},
+	"from_any":  {"a, p", ""},
+	"map_len":   {"p", "n"},
+	"map_get":   {"p, q, r", "b"},
+	"map_set":   {"p, q, r", ""},
+	"map_del":   {"p, q", ""},
+	"map_keys":  {"p", "ptrs"},
+	"map_new":   {"p", ""},
+	"iface_get": {"p", "any"},
+	"iface_set": {"p, a", "b"},
+	"call0":     {"p, s", "call"},
+}
+
+// rtDispatcher is the module's single descriptor dispatcher. Referencing a
+// named V function as a value also registers a fn type per function, so
+// descriptors carry ids and one dispatcher per module; go_reflect.register
+// builds the per-field closures from it.
+func (t *pkgT) rtDispatcher() string {
+	var b strings.Builder
+	b.WriteString("fn go2v_rtd(id int, p voidptr, q voidptr, r voidptr, a go2v.Any, s string) go_reflect.RtRes {\n\tmatch id {\n")
+	for i, f := range t.rtFields {
+		d := rtDispArgs[f]
+		call := fmt.Sprintf("go2v_rt%d(%s)", i+1, d[0])
+		switch d[1] {
+		case "":
+			fmt.Fprintf(&b, "\t\t%d { %s }\n", i+1, call)
+		case "call":
+			fmt.Fprintf(&b, "\t\t%d { if x := %s { return go_reflect.RtRes{anys: x, ok: true} } }\n", i+1, call)
+		default:
+			fmt.Fprintf(&b, "\t\t%d { return go_reflect.RtRes{%s: %s} }\n", i+1, d[1], call)
+		}
+	}
+	b.WriteString("\t\telse {}\n\t}\n\treturn go_reflect.RtRes{}\n}\n")
+	return b.String()
 }
