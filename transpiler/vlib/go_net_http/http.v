@@ -1444,3 +1444,22 @@ pub fn read_response(br &go_bufio.Reader, req &Request) !&Response {
 	}
 	return resp
 }
+
+// serve_content is http.ServeContent without ranges or conditional
+// requests: the whole content with a sniffed Content-Type.
+pub fn serve_content(w ResponseWriter, req &Request, name string, modtime go_time.Time_, content go_io.ReadSeeker) {
+	mut ww := w
+	data := go_io.read_all(go_io.Reader(content)) or {
+		ww.write_header(500)
+		return
+	}
+	mut h := ww.header()
+	if h.get('Content-Type') == '' {
+		h.set('Content-Type', detect_content_type(data))
+	}
+	h.set('Content-Length', data.len.str())
+	ww.write_header(200)
+	if req.method != 'HEAD' {
+		ww.write(data) or {}
+	}
+}

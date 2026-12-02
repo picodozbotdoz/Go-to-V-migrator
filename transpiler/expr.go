@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"sort"
@@ -271,7 +272,7 @@ func (t *pkgT) nilFor(target types.Type) string {
 	case *types.Slice, *types.Map:
 		return t.zeroValue(target)
 	case *types.Pointer:
-		if _, tp := types.Unalias(target.Underlying().(*types.Pointer).Elem()).(*types.TypeParam); tp {
+		if el := types.Unalias(target.Underlying().(*types.Pointer).Elem()); isTypeParam(el) || namedBasic(el) {
 			return "go2v.zero[" + t.vType(target) + "]()" // V refuses &T(nil) when T is a string alias
 		}
 		return t.vType(target) + "(unsafe { nil })"
@@ -318,6 +319,12 @@ func (t *pkgT) expr(e ast.Expr) string {
 		return t.selector(x)
 	case *ast.StarExpr:
 		if t.derefdIdent(x.X) {
+			if pt, ok := t.typeOf(x.X).(*types.Pointer); ok && !t.lvalue && t.derefStructCopy {
+				if _, st := pt.Elem().Underlying().(*types.Struct); st {
+					// *p = *q with q a `mut q T` param: V types q as &T
+					return t.vType(pt.Elem()) + "{\n\t\t..." + t.expr(x.X) + "\n\t}"
+				}
+			}
 			if pt, ok := t.typeOf(x.X).(*types.Pointer); ok && !t.lvalue && t.derefCopy {
 				if _, named := pt.Elem().(*types.Named); named {
 					if _, sl := pt.Elem().Underlying().(*types.Slice); sl {
@@ -375,6 +382,9 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.CallExpr:
 		return t.call(x)
 	case *ast.IndexExpr:
+		if s, ok := t.boolMapLitIndex(x); ok {
+			return s
+		}
 		if tv := t.info.Types[x.X]; tv.Type != nil {
 			if _, isSig := tv.Type.(*types.Signature); isSig {
 				// generic instantiation f[T]
@@ -777,7 +787,9 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 			if _, isTP := sel.Recv().(*types.TypeParam); isTP {
 				mutM = true // the instantiation's method may take a mut receiver
 			}
-			if _, isConv := t.info.Types[rx]; mutM && isConv && (!t.addressable(rx) || strings.HasPrefix(recv, "go2v.ptr_from[")) && !t.info.Types[rx].IsType() {
+			_, recvPtr := t.typeOf(rx).Underlying().(*types.Pointer)
+			accessor := recvPtr && strings.Contains(recv, ".go2v_g_") && strings.HasSuffix(recv, "()")
+			if _, isConv := t.info.Types[rx]; mutM && isConv && (!t.addressable(rx) || accessor || strings.HasPrefix(recv, "go2v.ptr_from[")) && !t.info.Types[rx].IsType() {
 				tmp := t.tmp("recv")
 				t.pre = append(t.pre, "mut "+tmp+" := "+recv)
 				recv = tmp
@@ -3238,4 +3250,33 @@ func (t *pkgT) enclosingTPs(names []string) []string {
 		}
 	}
 	return out
+}
+
+// boolMapLitIndex renders map[bool]T{true: a, false: b}[c] as an if
+// expression (V maps have no bool keys).
+func (t *pkgT) boolMapLitIndex(x *ast.IndexExpr) (string, bool) {
+	cl, ok := ast.Unparen(x.X).(*ast.CompositeLit)
+	if !ok {
+		return "", false
+	}
+	m, ok := t.typeOf(cl).Underlying().(*types.Map)
+	if !ok {
+		return "", false
+	}
+	if b, ok := m.Key().Underlying().(*types.Basic); !ok || b.Kind() != types.Bool {
+		return "", false
+	}
+	vals := map[bool]string{true: t.zeroValue(m.Elem()), false: t.zeroValue(m.Elem())}
+	for _, e := range cl.Elts {
+		kv, ok := e.(*ast.KeyValueExpr)
+		if !ok {
+			return "", false
+		}
+		tv := t.info.Types[kv.Key]
+		if tv.Value == nil {
+			return "", false
+		}
+		vals[constant.BoolVal(tv.Value)] = t.valueExpr(kv.Value, m.Elem(), false)
+	}
+	return "(if " + t.cond(x.Index) + " { " + vals[true] + " } else { " + vals[false] + " })", true
 }

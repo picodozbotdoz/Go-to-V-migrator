@@ -46,21 +46,24 @@ type pkgT struct {
 	errVar   map[types.Object]bool // error locals that need a real V variable
 	consumed map[ast.Node]bool     // statements folded into error patterns
 
-	imports      map[string]bool // V imports of the current file
-	helpers      map[string]string
-	helperNm     []string
-	hoisted      []string        // hoisted local type declarations
-	rtFnN        int             // lifted descriptor fns (liftRTFn)
-	rtFields     []string        // descriptor field of each lifted fn
-	derefCopy    bool            // rendering x := *recv (see StarExpr)
-	structNames  map[string]bool // "mod.Name" of every emitted struct (inlineCells)
-	gcloN        int             // hoisted generic closure bodies
-	skippedSpans []posSpan       // dropped top-level specs and funcs: their expressions need no helpers
-	spansSorted  bool
-	duckLetters  map[types.Object]string   // duck params -> their type parameter (isDuckParam)
-	genTypes     []string                  // generic type declarations (emitted in a file V parses first)
-	globalInit   map[types.Object][]string // init statements of __global vars
-	initFns      []string                  // translated Go init functions, in order
+	imports         map[string]bool // V imports of the current file
+	helpers         map[string]string
+	helperNm        []string
+	hoisted         []string        // hoisted local type declarations
+	rtFnN           int             // lifted descriptor fns (liftRTFn)
+	rtFields        []string        // descriptor field of each lifted fn
+	fwdLastPtr      bool            // fwdCall: the embedded field reached is a pointer
+	derefStructCopy bool            // emitting the RHS of *p = *q
+	impVMods        map[string]bool // V module names of the imports (importedVMods)
+	derefCopy       bool            // rendering x := *recv (see StarExpr)
+	structNames     map[string]bool // "mod.Name" of every emitted struct (inlineCells)
+	gcloN           int             // hoisted generic closure bodies
+	skippedSpans    []posSpan       // dropped top-level specs and funcs: their expressions need no helpers
+	spansSorted     bool
+	duckLetters     map[types.Object]string   // duck params -> their type parameter (isDuckParam)
+	genTypes        []string                  // generic type declarations (emitted in a file V parses first)
+	globalInit      map[types.Object][]string // init statements of __global vars
+	initFns         []string                  // translated Go init functions, in order
 
 	embedData map[string]string // go:embed files, embed.FS-relative name -> content
 	embedRoot string            // output directory the embedded tree is written to

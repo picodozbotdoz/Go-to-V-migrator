@@ -440,7 +440,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return vt + "(" + z + ")"
 	case *types.Pointer:
-		if _, tp := types.Unalias(tt.Underlying().(*types.Pointer).Elem()).(*types.TypeParam); tp {
+		if el := types.Unalias(tt.Underlying().(*types.Pointer).Elem()); isTypeParam(el) || namedBasic(el) {
 			return "go2v.zero[" + t.vType(tt) + "]()" // V refuses &T(nil) when T is a string alias
 		}
 		return t.vType(tt) + "(unsafe { nil })"
@@ -865,5 +865,16 @@ func plainChanNamed(n *types.Named) bool {
 		return false
 	}
 	_, ok := n.Underlying().(*types.Chan)
+	return ok
+}
+
+// namedBasic: a named type over a basic type (V refuses &Alias(nil) for
+// those, e.g. a named string).
+func namedBasic(tt types.Type) bool {
+	n, ok := tt.(*types.Named)
+	if !ok {
+		return false
+	}
+	_, ok = n.Underlying().(*types.Basic)
 	return ok
 }

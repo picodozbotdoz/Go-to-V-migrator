@@ -541,8 +541,9 @@ pub fn (mut u UDPConn) read(mut b []u8) !int {
 	return n
 }
 
-pub fn (mut u UDPConn) read_from_udp(mut b []u8) !(int, &UDPAddr) {
-	n, _ := u.c.read(mut b)!
+pub fn (mut u UDPConn) read_from_udp(b []u8) !(int, &UDPAddr) {
+	mut bb := unsafe { b }
+	n, _ := u.c.read(mut bb)!
 	return n, u.raddr
 }
 

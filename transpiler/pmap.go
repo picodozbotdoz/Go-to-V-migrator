@@ -442,7 +442,15 @@ func (t *pkgT) pmapStore(l ast.Expr, val string) bool {
 			return true
 		}
 	}
-	t.p("%s.set(%s, %s)", t.expr(ix.X), t.valueExpr(ix.Index, m.Key(), false), val)
+	recv := t.expr(ix.X)
+	if _, isCall := ast.Unparen(ix.X).(*ast.CallExpr); isCall || strings.HasSuffix(recv, "()") {
+		// a call result (or another module's global through its
+		// accessor): V rejects a mut method call on it, bind it first
+		tmp := t.tmp("pm")
+		t.p("mut %s := %s", tmp, recv)
+		recv = tmp
+	}
+	t.p("%s.set(%s, %s)", recv, t.valueExpr(ix.Index, m.Key(), false), val)
 	return true
 }
 

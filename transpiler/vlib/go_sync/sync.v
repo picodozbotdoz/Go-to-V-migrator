@@ -121,6 +121,16 @@ pub fn (mut w WaitGroup) done() {
 	}
 }
 
+// go_ is WaitGroup.Go (Go 1.25).
+pub fn (mut w WaitGroup) go_(f fn ()) {
+	w.add(1)
+	mut wg := w.wg
+	spawn fn [f, mut wg] () {
+		f()
+		wg.done()
+	}()
+}
+
 pub fn (mut w WaitGroup) wait() {
 	if !isnil(w.wg) {
 		w.wg.wait()

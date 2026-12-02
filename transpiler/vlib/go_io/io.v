@@ -160,8 +160,7 @@ mut:
 }
 
 pub interface ReadSeekCloser {
-	Reader
-	Seeker
+	ReadSeeker // embedded whole so a ReadSeekCloser converts to io.ReadSeeker in V
 	Closer
 	// own method: V treats method-less interfaces as empty (implemented
 	// by every type in the program)
@@ -179,9 +178,8 @@ mut:
 }
 
 pub interface ReadWriteSeeker {
-	Reader
+	ReadSeeker // converts to io.ReadSeeker in V
 	Writer
-	Seeker
 	// own method: V treats method-less interfaces as empty (implemented
 	// by every type in the program)
 mut:
@@ -630,8 +628,28 @@ pub fn (l &GoLogger) print(s string) {
 
 // printf lets *log.Logger satisfy user interfaces with Printf (direct
 // calls are lowered to print by go2v).
-pub fn (mut l GoLogger) printf(format string, args ...go2v.Any) {
+pub fn (l &GoLogger) printf(format string, args ...go2v.Any) {
 	l.output(2, go2v.sprintf(format, args)) or {}
+}
+
+fn sprint_args(args []go2v.Any, ln bool) string {
+	mut out := ''
+	for i, a in args {
+		is_str := a is string
+		if i > 0 && (ln || (!is_str && !(args[i - 1] is string))) {
+			out += ' '
+		}
+		out += go2v.sprintf('%v', [a])
+	}
+	return out
+}
+
+pub fn (l &GoLogger) print_(args ...go2v.Any) {
+	l.output(2, sprint_args(args, false)) or {}
+}
+
+pub fn (l &GoLogger) println_(args ...go2v.Any) {
+	l.output(2, sprint_args(args, true)) or {}
 }
 
 pub fn logger_fatal(l &GoLogger, s string) {

@@ -25,6 +25,7 @@ var vKeywords = map[string]bool{
 	"int": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
 	"i8": true, "i16": true, "i32": true, "i64": true, "u8": true, "u16": true, "u32": true,
 	"u64": true, "f32": true, "f64": true, "usize": true, "isize": true, "any": true,
+	"thread": true,
 }
 
 // vReservedFuncs are V builtins / module names a Go identifier must not shadow.
@@ -461,6 +462,13 @@ func (t *pkgT) objName(obj types.Object) string {
 			t.nm.names[obj] = n
 			return n
 		}
+		if o.Pkg() == t.pkg && o.Parent() != nil && o.Parent() != t.pkg.Scope() {
+			// a local named like an imported module (media) would hide it
+			if n := safeIdent(snake(o.Name())); t.importedVMods()[n] {
+				t.nm.names[obj] = n + "_"
+				return n + "_"
+			}
+		}
 	case *types.Func:
 		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
 			if sig.Params().Len() == 0 && sig.Results().Len() == 1 && types.Identical(sig.Results().At(0).Type(), types.Typ[types.String]) {
@@ -656,4 +664,17 @@ func (p *Program) collectFieldClashes() map[*types.Var]string {
 		}
 	}
 	return out
+}
+
+// importedVMods are the V module names of the package's imports.
+func (t *pkgT) importedVMods() map[string]bool {
+	if t.impVMods == nil {
+		t.impVMods = map[string]bool{}
+		for _, ip := range t.pkg.Imports() {
+			if pk := t.prog.pkgOf(ip); pk != nil {
+				t.impVMods[pk.VMod] = true
+			}
+		}
+	}
+	return t.impVMods
 }

@@ -83,6 +83,13 @@ func (t *pkgT) analyzeMut() {
 							t.globals[obj] = true
 						}
 					}
+					if u, isAddr := ast.Unparen(v).(*ast.UnaryExpr); isAddr && u.Op == token.AND && i < len(vs.Names) && vs.Names[i].IsExported() {
+						// an exported pointer (websocket.DefaultDialer): other
+						// packages may write through it, which a V const forbids
+						if obj := t.info.Defs[vs.Names[i]]; obj != nil {
+							t.globals[obj] = true
+						}
+					}
 					arrOfSliced := false
 					if i < len(vs.Names) {
 						if obj := t.info.Defs[vs.Names[i]]; obj != nil {

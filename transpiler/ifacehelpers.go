@@ -795,6 +795,7 @@ func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int)
 	}
 	// the embedding path to the promoted method, re-checked defensively
 	path := []string{fwdRecv}
+	lastPtr := false
 	var cur types.Type = nt
 	for _, d := range idx[:len(idx)-1] {
 		st2, ok2 := cur.Underlying().(*types.Struct)
@@ -804,11 +805,15 @@ func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int)
 		f := st2.Field(d)
 		path = append(path, t.objName(f))
 		cur = f.Type()
+		lastPtr = false
 		if p, okp := cur.(*types.Pointer); okp {
 			cur = p.Elem()
+			lastPtr = true
 		}
 	}
+	t.fwdLastPtr = lastPtr
 	call := t.fwdCall(path, m, args)
+	t.fwdLastPtr = false
 	ret := ""
 	if sig.Results().Len() > 0 {
 		ret = "return "
@@ -926,6 +931,20 @@ func (t *pkgT) emitShimMarkerForwarders(nt *types.Named) {
 func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
 	fname, isPM := t.pmapMethodFunc(m)
 	if !isPM {
+		if tpl := t.stdMethodTemplate(m); tpl != "" {
+			val := strings.Join(path, ".")
+			if t.fwdLastPtr {
+				val = "(*" + val + ")"
+			}
+			out := strings.ReplaceAll(strings.ReplaceAll(tpl, "$r", strings.Join(path, ".")), "$v", val)
+			as := splitArgs(args)
+			for i := len(as) - 1; i >= 0; i-- {
+				out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), as[i])
+			}
+			if !strings.Contains(out, "$") {
+				return out
+			}
+		}
 		return strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
 	}
 	if m.Pkg() != t.pkg {
@@ -939,4 +958,40 @@ func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
 		r += ", " + args
 	}
 	return fname + "(" + r + ")"
+}
+
+// stdMethodTemplate returns the stdMethods template of a std method m.
+func (t *pkgT) stdMethodTemplate(m *types.Func) string {
+	sig, ok := m.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || m.Pkg() == nil {
+		return ""
+	}
+	n, ok := derefType(sig.Recv().Type()).(*types.Named)
+	if !ok {
+		return ""
+	}
+	return stdMethods[m.Pkg().Path()+"."+n.Obj().Name()+"."+m.Name()]
+}
+
+// splitArgs splits a rendered argument list at top-level commas.
+func splitArgs(args string) []string {
+	if strings.TrimSpace(args) == "" {
+		return nil
+	}
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(args[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	return append(out, strings.TrimSpace(args[start:]))
 }

@@ -369,6 +369,14 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		return
 	}
 	define := s.Tok == token.DEFINE
+	if s.Tok == token.ASSIGN && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
+		_, ls := ast.Unparen(s.Lhs[0]).(*ast.StarExpr)
+		_, rs := ast.Unparen(s.Rhs[0]).(*ast.StarExpr)
+		if ls && rs {
+			t.derefStructCopy = true
+			defer func() { t.derefStructCopy = false }()
+		}
+	}
 	if define && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
 		if _, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
 			t.derefCopy = true
@@ -1427,7 +1435,9 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 		t.p("%s", init)
 		init = ""
 	}
-	if _, ok := s.Init.(*ast.ExprStmt); ok && simpleInit && simplePost && lbl == "" {
+	_, isExprInit := s.Init.(*ast.ExprStmt)
+	_, isIncInit := s.Init.(*ast.IncDecStmt)
+	if (isExprInit || isIncInit) && simpleInit && simplePost && lbl == "" {
 		t.p("%s", init) // for f(); cond; post: V's for-init must declare
 		init = ""
 	}

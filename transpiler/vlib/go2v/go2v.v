@@ -108,6 +108,17 @@ pub mut:
 	vals map[string]V
 }
 
+// clone is maps.Clone on a PMap (a nil map stays nil).
+pub fn (m &PMap[K, V]) clone() &PMap[K, V] {
+	if isnil(m) {
+		return m
+	}
+	return &PMap[K, V]{
+		keys: m.keys.clone()
+		vals: m.vals.clone()
+	}
+}
+
 pub fn new_pmap[K, V]() &PMap[K, V] {
 	return &PMap[K, V]{}
 }

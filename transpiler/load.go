@@ -92,7 +92,9 @@ var translateStd = map[string]bool{
 	"flag":                  true,
 	"compress/gzip":         true,
 	"compress/zlib":         true,
+	"hash/adler32":          true,
 	"encoding/xml":          true,
+	"net/mail":              true,
 	"archive/tar":           true,
 	"encoding/csv":          true,
 	"image/color":           true,
@@ -620,7 +622,9 @@ import (
 
 type RawMessage = json.RawMessage
 
-var ParserPoll = &fastjson.ParserPool{}
+var ParserPoll *fastjson.ParserPool
+
+func init() { ParserPoll = &fastjson.ParserPool{} }
 
 var (
 	Marshal   func(v any) ([]byte, error) = func(v any) ([]byte, error) { return json.Marshal(v) }
