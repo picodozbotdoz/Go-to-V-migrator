@@ -1614,7 +1614,7 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			if sl, ok := t.typeOf(a).Underlying().(*types.Slice); ok && !strings.HasPrefix(s, "mut ") && !t.info.Types[a].IsNil() && !hasTypeParam(sl.Elem()) {
 				if sig, isSig := sl.Elem().Underlying().(*types.Signature); isSig {
 					_, named := types.Unalias(sl.Elem()).(*types.Named)
-					srcSpelled := t.isVariadicParam(a) && t.fn.sig.Recv() != nil
+					srcSpelled := false // method variadics are re-typed on entry (paramList)
 					dstSpelled := isMethodCall(t.info, c)
 					from, to := t.elemType(sl.Elem()), t.vType(sig)
 					if named && srcSpelled {

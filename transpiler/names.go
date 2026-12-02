@@ -414,9 +414,14 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 		if t.importedVMods()[base] {
 			base += "_" // a local named like an imported module would hide it
 		}
+		if _, isFn := obj.Type().Underlying().(*types.Signature); isFn && t.calledMethodNames()[base] {
+			// V resolves `x.stop()` to a local fn variable `stop` declared
+			// anywhere in the function ("unknown function: stop")
+			base += "_fn"
+		}
 		v := base
 		for i := 2; used[v] || pkgUsed[v]; i++ {
-			v = fmt.Sprintf("%s_%d", base, i)
+			v = fmt.Sprintf("%s_%d", strings.TrimSuffix(base, "_"), i) // `media__2` is a module prefix in V
 		}
 		used[v] = true
 		t.nm.names[obj] = v
@@ -691,4 +696,17 @@ func (t *pkgT) importedVMods() map[string]bool {
 		walk(t.pkg)
 	}
 	return t.impVMods
+}
+
+// calledMethodNames are the V names of methods the package calls.
+func (t *pkgT) calledMethodNames() map[string]bool {
+	if t.callMNames == nil {
+		t.callMNames = map[string]bool{}
+		for _, sel := range t.info.Selections {
+			if sel.Kind() == types.MethodVal {
+				t.callMNames[safeIdent(snake(sel.Obj().Name()))] = true
+			}
+		}
+	}
+	return t.callMNames
 }

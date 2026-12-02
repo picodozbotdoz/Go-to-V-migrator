@@ -55,6 +55,7 @@ type pkgT struct {
 	fwdLastPtr      bool                    // fwdCall: the embedded field reached is a pointer
 	derefStructCopy bool                    // emitting the RHS of *p = *q
 	impVMods        map[string]bool         // V module names of the imports (importedVMods)
+	callMNames      map[string]bool         // calledMethodNames
 	eraseTP         bool                    // render type-param params as voidptr (erasedTPParam)
 	retAddr         map[*ast.UnaryExpr]bool // `return &f` in closures (emitReturn)
 	derefCopy       bool                    // rendering x := *recv (see StarExpr)
@@ -1097,6 +1098,7 @@ func (t *pkgT) implementsError(named *types.Named) bool {
 // ifaceMethodMut reports whether any implementer in this package uses a
 // mutable receiver for this method.
 func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
+	m = m.Origin() // a generic interface instance's method: decide on the declaration
 	var iface *types.Interface
 	if r := m.Type().(*types.Signature).Recv(); r != nil {
 		iface, _ = r.Type().Underlying().(*types.Interface)
@@ -2133,6 +2135,19 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 		if sig.Variadic() && i == ps.Len()-1 {
 			typ = "..." + t.variadicElemV(ty.(*types.Slice).Elem(), sig.Recv() != nil)
 		}
+		if sig.Recv() != nil && sig.Variadic() && i == ps.Len()-1 && !t.shimMutParm[v] {
+			el := ty.(*types.Slice).Elem()
+			if n, ok := types.Unalias(el).(*types.Named); ok && n.TypeParams().Len() == 0 {
+				if fs, isSig := n.Underlying().(*types.Signature); isSig {
+					// spelled-out variadic (variadicElemV): the body works
+					// on the alias-typed slice like everywhere else
+					cp := t.copyName(name)
+					parts = append(parts, cp+" "+typ)
+					copies = append(copies, fmt.Sprintf("%s%s := %s.map(fn (e %s) %s { return e })", t.mutKw(v), name, cp, t.vType(fs), t.vType(el)))
+					continue
+				}
+			}
+		}
 		if isDuckParam(v) {
 			// V cannot check generic interfaces: the parameter becomes an
 			// extra type parameter (duck-typed method calls)
@@ -3007,6 +3022,16 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 				call := "ka." + t.objName(m) + "()"
 				switch {
 				case sig.Params().Len() > 0 || sig.Variadic():
+					// a call with zero arguments: a method value of a generic
+					// instance breaks V's inference in generic closures of
+					// other methods (exsync.Set.Iter)
+					if args, ok := t.zeroArgs(nt.Method(i), m); ok {
+						call = "ka." + t.objName(m) + "(" + args + ")"
+						if isResultSig(sig) {
+							call += " or { panic(err) }"
+						}
+						break
+					}
 					ls = append(ls, "\t\t_ = unsafe { ka."+t.objName(m)+" }")
 					continue
 				case isResultSig(sig):
@@ -3070,4 +3095,27 @@ func modPrefixed(ty, mod string) bool {
 		}
 		i = j + 1
 	}
+}
+
+// zeroArgs renders zero-value arguments for instance method im (origin m),
+// or false when a parameter cannot take one (mut, variadic only skipped).
+func (t *pkgT) zeroArgs(im, m *types.Func) (string, bool) {
+	sig := im.Type().(*types.Signature)
+	osig := m.Type().(*types.Signature)
+	var as []string
+	for j := 0; j < sig.Params().Len(); j++ {
+		if sig.Variadic() && j == sig.Params().Len()-1 {
+			break
+		}
+		pv := osig.Params().At(j)
+		if t.mutParam[pv] || t.shimMutParm[pv] || isDuckParam(pv) {
+			return "", false
+		}
+		pt := sig.Params().At(j).Type()
+		if _, isSig := pt.Underlying().(*types.Signature); isSig || types.IsInterface(pt) || hasTypeParam(pt) {
+			return "", false
+		}
+		as = append(as, t.zeroValue(pt))
+	}
+	return strings.Join(as, ", "), true
 }
