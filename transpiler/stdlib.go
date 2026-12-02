@@ -734,7 +734,7 @@ var stdMethods = map[string]string{
 	"io/fs.FileInfo.IsDir":         "$r.is_dir()",
 	"io/fs.FileInfo.Size":          "$r.size",
 	"strings.Replacer.Replace":     "$r.replace($0)",
-	"strings.Replacer.WriteString": "go_io.write_string($0, $r.replace($1))",
+	"strings.Replacer.WriteString": "go_io.write_string($0, $r.replace($1)) or { 0 }",
 	"os.File.Name":                 "$r.name()",
 	"os.File.Fd":                   "$r.fd()",
 	"os.File.Close":                "$r.close()",

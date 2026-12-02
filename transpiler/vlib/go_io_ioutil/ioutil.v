@@ -28,3 +28,5 @@ pub fn temp_dir(dir string, pattern string) !string {
 pub fn nop_closer(r go_io.Reader) go_io.ReadCloser {
 	return go_io.nop_closer(r)
 }
+
+pub const discard = go_io.discard

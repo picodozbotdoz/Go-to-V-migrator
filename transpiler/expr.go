@@ -801,6 +801,40 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 					return "fn [mut " + tmp + "] (" + strings.Join(ps, ", ") + ")" + res + " { " + body + " }"
 				}
 			}
+			if owner := t.prog.pkgTOf(m.Pkg()); owner != nil {
+				msig := m.Type().(*types.Signature)
+				anyMut := false
+				for i := 0; i < msig.Params().Len(); i++ {
+					anyMut = anyMut || owner.shimMutParm[msig.Params().At(i)]
+				}
+				if sig, ok := t.typeOf(x).(*types.Signature); ok && anyMut && !msig.Variadic() {
+					// the V method takes `mut` params the fn type lacks:
+					// adapt through a closure
+					tmp := t.tmp("mrecv")
+					t.pre = append(t.pre, "mut "+tmp+" := "+recv)
+					var ps, as, pre []string
+					for i := 0; i < sig.Params().Len(); i++ {
+						a := fmt.Sprintf("a%d_", i)
+						ps = append(ps, a+" "+t.paramVType(sig.Params().At(i).Type()))
+						if owner.shimMutParm[msig.Params().At(i)] {
+							pre = append(pre, "mut m"+a+" := "+a)
+							a = "mut m" + a
+						}
+						as = append(as, a)
+					}
+					call := tmp + "." + t.objName(m) + "(" + strings.Join(as, ", ") + ")"
+					res := t.resultString(sig)
+					body := "return " + call
+					if r := strings.TrimSpace(res); r == "" {
+						body = call
+					} else if r == "!" {
+						body = call + "!"
+					} else if strings.HasPrefix(r, "!") {
+						body = "return " + call + "!"
+					}
+					return "fn [mut " + tmp + "] (" + strings.Join(ps, ", ") + ")" + res + " { " + strings.Join(append(pre, body), "\n") + " }"
+				}
+			}
 		}
 		return recv + "." + t.objName(sel.Obj())
 	}
@@ -1147,7 +1181,8 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 				// not `x is N`: V would treat that as a smart cast of a mut x
 				return "!(" + s + " !is " + n + ")"
 			}
-			return s + " !is " + n
+			// (== true: a bare `x !is N` smart-casts a mut x to N in else)
+			return "(" + s + " !is " + n + ") == true"
 		}
 		// shim/mapped interfaces have no sentinel struct: a nil one holds
 		// a nil object pointer (isnil() of the interface itself is false)

@@ -638,7 +638,7 @@ func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
 	if isNamedFrom(tt, "time", "Time") || isNamedFrom(tt, jsonPkg, "RawMessage") || isNamedFrom(tt, jsonPkg, "Number") {
 		return "", false // tiny special cases, kept inline
 	}
-	key := kind + ":" + types.TypeString(tt, nil)
+	key := kind + ":" + types.TypeString(tt, nil) + "|" + t.vType(tt) // (local types print alike)
 	if t.jsonHelpers == nil {
 		t.jsonHelpers = map[string]string{}
 	}
@@ -679,7 +679,7 @@ func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
 		if m, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("raw")
-			if _, ptrRecv := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); !ptrRecv && t.mutRecvMethods[m] {
+			if _, ptrRecv := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); ptrRecv || t.mutRecvMethods[m] {
 				// a value receiver V declares mut (it writes its copy)
 				mc := w.tmp("mrecv")
 				w.p("mut %s := %s", mc, x)

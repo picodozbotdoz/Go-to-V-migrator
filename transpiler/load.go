@@ -35,67 +35,66 @@ var vlib embed.FS
 // translateStd lists standard-library packages translated from source.
 // Everything outside the standard library is always translated.
 var translateStd = map[string]bool{
-	"go/token":                true,
-	"go/scanner":              true,
-	"unicode/utf8":            true,
-	"go/ast":                  true,
-	"go/parser":               true,
-	"go/build/constraint":     true,
-	"go/constant":             true,
-	"math/bits":               true,
-	"internal/byteorder":      true,
-	"math/big":                true,
-	"go/types":                true,
-	"go/version":              true,
-	"html":                    true,
-	"internal/gover":          true,
-	"internal/types/errors":   true,
-	"internal/goversion":      true,
-	"container/list":          true,
-	"text/tabwriter":          true,
-	"text/scanner":            true,
-	"path":                    true,
-	"container/ring":          true,
-	"encoding/hex":            true,
-	"bufio":                   true,
-	"encoding/base64":         true,
-	"hash/fnv":                true,
-	"net/url":                 true,
-	"internal/saferio":        true,
-	"archive/zip":             true,
-	"go/doc":                  true,
-	"internal/lazyregexp":     true,
-	"go/doc/comment":          true,
-	"mime":                    true,
-	"mime/multipart":          true,
-	"mime/quotedprintable":    true,
-	"net/textproto":           true,
-	"hash/maphash":            true,
-	"compress/flate":          true,
-	"hash/crc32":              true,
-	"regexp":                  true,
-	"regexp/syntax":           true,
-	"unicode":                 true,
-	"strconv":                 true,
-	"encoding":                true,
-	"encoding/asn1":           true,
-	"unicode/utf16":           true,
-	"math/rand/v2":            true,
-	"math/rand":               true,
-	"encoding/pem":            true,
-	"encoding/binary":         true,
-	"internal/chacha8rand":    true,
-	"database/sql":            true,
-	"database/sql/driver":     true,
-	"flag":                    true,
-	"compress/gzip":           true,
-	"archive/tar":             true,
-	"encoding/csv":            true,
-	"image/color":             true,
-	"net/http/httptrace":      true,
-	"internal/nettrace":       true,
-	"net/http/cookiejar":      true,
-	"net/http/internal/ascii": true,
+	"go/token":              true,
+	"go/scanner":            true,
+	"unicode/utf8":          true,
+	"go/ast":                true,
+	"go/parser":             true,
+	"go/build/constraint":   true,
+	"go/constant":           true,
+	"math/bits":             true,
+	"internal/byteorder":    true,
+	"math/big":              true,
+	"go/types":              true,
+	"go/version":            true,
+	"html":                  true,
+	"internal/gover":        true,
+	"internal/types/errors": true,
+	"internal/goversion":    true,
+	"container/list":        true,
+	"text/tabwriter":        true,
+	"text/scanner":          true,
+	"path":                  true,
+	"container/ring":        true,
+	"encoding/hex":          true,
+	"bufio":                 true,
+	"encoding/base64":       true,
+	"hash/fnv":              true,
+	"net/url":               true,
+	"internal/saferio":      true,
+	"archive/zip":           true,
+	"go/doc":                true,
+	"internal/lazyregexp":   true,
+	"go/doc/comment":        true,
+	"mime":                  true,
+	"mime/multipart":        true,
+	"mime/quotedprintable":  true,
+	"net/textproto":         true,
+	"hash/maphash":          true,
+	"compress/flate":        true,
+	"hash/crc32":            true,
+	"regexp":                true,
+	"regexp/syntax":         true,
+	"unicode":               true,
+	"strconv":               true,
+	"encoding":              true,
+	"encoding/asn1":         true,
+	"unicode/utf16":         true,
+	"math/rand/v2":          true,
+	"math/rand":             true,
+	"encoding/pem":          true,
+	"encoding/binary":       true,
+	"internal/chacha8rand":  true,
+	"database/sql":          true,
+	"database/sql/driver":   true,
+	"flag":                  true,
+	"compress/gzip":         true,
+	"archive/tar":           true,
+	"encoding/csv":          true,
+	"image/color":           true,
+	"net/http/httptrace":    true,
+	"internal/nettrace":     true,
+	"net/http/cookiejar":    true,
 }
 
 // translateStdTree reports std packages translated from Go source as a
@@ -571,6 +570,38 @@ var overlayFiles = map[string]string{
 }
 
 var srcOverlays = map[string]string{
+	// a jar that stores nothing: the go_net_http shim client never
+	// consults Client.Jar
+	"net/http/cookiejar": `package cookiejar
+
+import (
+	"net/http"
+	"net/url"
+)
+
+type PublicSuffixList interface {
+	PublicSuffix(domain string) string
+	String() string
+}
+
+type Options struct {
+	PublicSuffixList PublicSuffixList
+}
+
+type Jar struct{ psList PublicSuffixList }
+
+func New(o *Options) (*Jar, error) {
+	j := &Jar{}
+	if o != nil {
+		j.psList = o.PublicSuffixList
+	}
+	return j, nil
+}
+
+func (j *Jar) Cookies(u *url.URL) []*http.Cookie { return nil }
+
+func (j *Jar) SetCookies(u *url.URL, cookies []*http.Cookie) {}
+`,
 	// telego's json switch: function variables set from json.Marshal in an
 	// init; go2v lowers json.Marshal per call site, so wrap the calls
 	"github.com/mymmrac/telego/internal/json": `package json

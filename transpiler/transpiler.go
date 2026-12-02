@@ -988,7 +988,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		for i := 0; i < named.NumMethods(); i++ {
 			m := named.Method(i)
 			fn, ok := t.pmapMethodFunc(m)
-			if !ok {
+			if !ok || t.prog.pruned[m] {
 				continue
 			}
 			msig := m.Type().(*types.Signature)

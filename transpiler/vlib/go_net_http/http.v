@@ -1262,3 +1262,29 @@ pub fn parse_time(text string) !go_time.Time_ {
 	}
 	return go_time.parse(time_format, text)
 }
+
+pub type SameSite = int
+
+// Cookie is http.Cookie (data only: the shim client does not manage
+// cookies).
+pub struct Cookie {
+pub mut:
+	name        string
+	value       string
+	quoted      bool
+	path        string
+	domain      string
+	expires     go_time.Time_
+	raw_expires string
+	max_age     int
+	secure      bool
+	http_only   bool
+	same_site   SameSite
+	partitioned bool
+	raw         string
+	unparsed    []string
+}
+
+pub fn (c &Cookie) str() string {
+	return c.name + '=' + c.value
+}
