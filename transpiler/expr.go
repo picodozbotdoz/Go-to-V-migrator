@@ -423,6 +423,10 @@ func (t *pkgT) expr(e ast.Expr) string {
 					// a missing key yields Go's nil, not V's zero interface
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
 				}
+				if _, isPtr := mt.Elem().Underlying().(*types.Pointer); isPtr && !lv {
+					// V wants an or-block for pointer map values outside unsafe
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.zeroValue(mt.Elem()) + " })"
+				}
 				if _, isCh := mt.Elem().Underlying().(*types.Chan); isCh && !lv {
 					// a missing key yields the nil channel, not a fresh one
 					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.nilChan(mt.Elem()) + " })"

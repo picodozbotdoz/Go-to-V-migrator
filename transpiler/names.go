@@ -411,6 +411,9 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			return true
 		}
 		base := safeIdent(snake(id.Name))
+		if t.importedVMods()[base] {
+			base += "_" // a local named like an imported module would hide it
+		}
 		v := base
 		for i := 2; used[v] || pkgUsed[v]; i++ {
 			v = fmt.Sprintf("%s_%d", base, i)
