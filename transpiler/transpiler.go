@@ -3037,6 +3037,9 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 				// cannot name the instance, so keep it alive here
 				continue
 			}
+			if nt.Obj().Pkg() != t.pkg {
+				t.modRef(nt.Obj().Pkg())
+			}
 			if _, st := nt.Underlying().(*types.Struct); !st || !nameable(nt) {
 				continue
 			}
