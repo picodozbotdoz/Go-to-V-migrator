@@ -907,11 +907,75 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 			b.write_u8(`]`)
 		}
 		else {
+			if go_reflect.known_idx(v.type_idx()) {
+				return enc_reflect(mut b, go_reflect.value_of(v), mut st)
+			}
 			return IError(&UnsupportedTypeError{
 				type_: 'go2v: dynamic value without JSON support (' + v.type_name() + ')'
 			})
 		}
 	}
+}
+
+// enc_reflect encodes slices, arrays, pointers and string-keyed maps of
+// JSON-capable elements (e.g. []T of a struct T boxed in any) through their
+// reflect descriptors.
+fn enc_reflect(mut b strings.Builder, rv go_reflect.Value, mut st EncState) ! {
+	k := rv.kind()
+	if k == go_reflect.Kind(23) || k == go_reflect.Kind(17) {
+		if k == go_reflect.Kind(23) && rv.is_nil() {
+			b.write_string('null')
+			return
+		}
+		b.write_u8(`[`)
+		for i in 0 .. rv.len() {
+			if i > 0 {
+				b.write_u8(`,`)
+			}
+			enc_any(mut b, rv.index(i).interface_(), mut st)!
+		}
+		b.write_u8(`]`)
+		return
+	}
+	if k == go_reflect.Kind(22) {
+		if rv.is_nil() {
+			b.write_string('null')
+			return
+		}
+		return enc_any(mut b, rv.elem().interface_(), mut st)
+	}
+	if k == go_reflect.Kind(21) {
+		if rv.is_nil() {
+			b.write_string('null')
+			return
+		}
+		mut keys := map[string]go_reflect.Value{}
+		for kv in rv.map_keys() {
+			ka := kv.interface_()
+			if ka !is string {
+				return IError(&UnsupportedTypeError{
+					type_: 'go2v: map key without JSON support'
+				})
+			}
+			keys[ka as string] = kv
+		}
+		mut names := keys.keys()
+		names.sort()
+		b.write_u8(`{`)
+		for i, n in names {
+			if i > 0 {
+				b.write_u8(`,`)
+			}
+			write_str(mut b, n, st.html)
+			b.write_u8(`:`)
+			enc_any(mut b, rv.map_index(keys[n] or { go_reflect.Value{} }).interface_(), mut st)!
+		}
+		b.write_u8(`}`)
+		return
+	}
+	return IError(&UnsupportedTypeError{
+		type_: 'go2v: dynamic value without JSON support (' + rv.type_().str() + ')'
+	})
 }
 
 // to_any converts a parsed value into Go's generic representation:

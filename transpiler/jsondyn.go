@@ -124,7 +124,8 @@ func (p *Program) jsonDynTargets() []types.Type {
 	// type arguments of generic function instances, per type parameter
 	tpArgs := map[*types.TypeParam][]types.Type{}
 	for _, pk := range pkgs {
-		for id, in := range pk.Info.Instances {
+		for _, id := range sortedInstanceIDs(pk.Info) {
+			in := pk.Info.Instances[id]
 			fn, ok := pk.Info.Uses[id].(*types.Func)
 			if !ok {
 				continue

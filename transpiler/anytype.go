@@ -239,6 +239,22 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 	return "go2v.unbox2[" + sv + ", " + cv + "](" + subj + ")"
 }
 
+// shimIfaceAs: interface conversions a shim answers for its unexported
+// implementers ("srcPath.Name>dstPath.Name" -> V function returning a 0/1
+// element array).
+var shimIfaceAs = map[string]string{
+	"net/http.ResponseWriter>net/http.Hijacker": "go_net_http.shim_as_hijacker",
+	"net/http.ResponseWriter>net/http.Flusher":  "go_net_http.shim_as_flusher",
+}
+
+// typeKey names a named type as "pkgPath.Name" ("" otherwise).
+func typeKey(tt types.Type) string {
+	if n, ok := types.Unalias(tt).(*types.Named); ok && n.Obj().Pkg() != nil {
+		return n.Obj().Pkg().Path() + "." + n.Obj().Name()
+	}
+	return ""
+}
+
 // ifaceHelper generates helpers testing/converting a value of interface st
 // to interface ct by enumerating ct's implementers.
 func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
@@ -250,6 +266,12 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 	t.addHelper(name, "")
 	ts, ptr := t.implementerTypes(it)
 	var isBody, conv strings.Builder
+	if f, ok := shimIfaceAs[typeKey(st)+">"+typeKey(ct)]; ok {
+		// the shim's own (unexported) implementer
+		t.imports[strings.Split(f, ".")[0]] = true
+		isBody.WriteString("\tif " + f + "(x).len > 0 {\n\t\treturn true\n\t}\n")
+		conv.WriteString("\tr0 := " + f + "(x)\n\tif r0.len > 0 {\n\t\treturn r0[0]\n\t}\n")
+	}
 	for i, nt := range ts {
 		var c types.Type = nt
 		if ptr[i] {
@@ -308,8 +330,8 @@ type ifaceHook struct {
 // one (so it cannot name their types) and implement it. Reports whether
 // any were queued.
 func (t *pkgT) registerIfaceHooks(name string, st, ct types.Type, it *types.Interface) bool {
-	if _, named := ct.(*types.Named); !named {
-		return false // anonymous interfaces render per module
+	if _, named := ct.(*types.Named); !named && interfaceTParams(it) != "" {
+		return false // generic anonymous interfaces render per module
 	}
 	if _, named := st.(*types.Named); !named && !isEmptyIface(st) {
 		return false
@@ -363,6 +385,10 @@ func (t *pkgT) ifaceHookInits() []string {
 	var lines []string
 	for i, h := range t.ifaceHooks {
 		sv, iv := t.vType(h.st), t.vType(h.ct)
+		if _, named := h.ct.(*types.Named); !named {
+			// an anonymous interface is the owner module's AnonN
+			iv = t.modRef(h.owner.pkg) + "." + h.owner.vType(h.ct)
+		}
 		fn := fmt.Sprintf("go2v_iface_hook_%d", i+1)
 		var body strings.Builder
 		for _, c := range t.implementersIn(t.vpkg, h.it) {

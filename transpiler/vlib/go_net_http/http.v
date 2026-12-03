@@ -611,6 +611,36 @@ mut:
 	chunked     bool
 	head        bool
 	failed      bool
+	hijacked    bool
+}
+
+// hijack hands the connection to the handler (websocket upgrades); the
+// server then neither writes a response nor closes it.
+fn (mut w RespWriter) hijack() !(go_net.Conn, &go_bufio.ReadWriter) {
+	if w.hijacked {
+		return error('http: connection has already been hijacked')
+	}
+	w.hijacked = true
+	br := go_bufio.new_reader(go_io.Reader(w.conn))
+	bw := go_bufio.new_writer(go_io.Writer(w.conn))
+	return w.conn, go_bufio.new_read_writer(br, bw)
+}
+
+// shim_as_hijacker / shim_as_flusher: the interface conversions of
+// translated code (w.(http.Hijacker)) consult these for the shim server's
+// own writer (0/1-element results).
+pub fn shim_as_hijacker(w ResponseWriter) []Hijacker {
+	if w is RespWriter {
+		return [Hijacker(w)]
+	}
+	return []
+}
+
+pub fn shim_as_flusher(w ResponseWriter) []Flusher {
+	if w is RespWriter {
+		return [Flusher(w)]
+	}
+	return []
 }
 
 fn (mut w RespWriter) header() &Header {
@@ -805,11 +835,9 @@ fn read_request(mut c go_net.Conn) !&Request {
 
 fn (mut s Server) serve_conn(c_ go_net.Conn) {
 	mut c := c_
-	defer {
-		c.close() or {}
-	}
 	mut req := read_request(mut c) or {
 		c.write('HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request'.bytes()) or {}
+		c.close() or {}
 		return
 	}
 	mut rw := &RespWriter{
@@ -819,7 +847,11 @@ fn (mut s Server) serve_conn(c_ go_net.Conn) {
 	mut w := ResponseWriter(rw)
 	mut h := s.handler or { Handler(default_serve_mux) }
 	h.serve_http(mut w, req)
+	if rw.hijacked {
+		return
+	}
 	rw.finish()
+	c.close() or {}
 }
 
 pub fn (mut s Server) serve(l go_net.Listener) ! {
