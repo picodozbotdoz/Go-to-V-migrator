@@ -3028,7 +3028,13 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 		}
 		for _, in := range pk.Info.Instances {
 			nt, ok := in.Type.(*types.Named)
-			if !ok || nt.Obj().Pkg() != t.pkg || nt.Obj().Parent() != t.pkg.Scope() || nt.Origin().NumMethods() == 0 {
+			if !ok || nt.Obj().Pkg() == nil || nt.Obj().Parent() != nt.Obj().Pkg().Scope() || nt.Origin().NumMethods() == 0 {
+				continue
+			}
+			if nt.Obj().Pkg() != t.pkg && !(pk.Types == t.pkg && nt.Obj().Exported() && t.mentionsOwnType(nt)) {
+				// a foreign generic type instantiated with this package's
+				// types (param.Opt[ToolChoiceOptions]): its own package
+				// cannot name the instance, so keep it alive here
 				continue
 			}
 			if _, st := nt.Underlying().(*types.Struct); !st || !nameable(nt) {
@@ -3048,7 +3054,7 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 			ls := []string{"{", "\tmut ka := &" + vt + "{}", "\tif ka == unsafe { nil } {"}
 			for i := 0; i < nt.Origin().NumMethods(); i++ {
 				m := nt.Origin().Method(i)
-				if skipFuncs[t.pkg.Path()+"."+nt.Obj().Name()+"."+m.Name()] {
+				if skipFuncs[nt.Obj().Pkg().Path()+"."+nt.Obj().Name()+"."+m.Name()] {
 					continue
 				}
 				sig := m.Type().(*types.Signature)
@@ -3170,4 +3176,37 @@ func fixedOfDyn(ty types.Type) bool {
 		}
 		return false
 	}
+}
+
+// mentionsOwnType reports whether a type argument of nt names a type
+// declared in this package.
+func (t *pkgT) mentionsOwnType(nt *types.Named) bool {
+	found := false
+	var walk func(tt types.Type, d int)
+	walk = func(tt types.Type, d int) {
+		if found || d > 6 {
+			return
+		}
+		switch x := tt.(type) {
+		case *types.Pointer:
+			walk(x.Elem(), d+1)
+		case *types.Slice:
+			walk(x.Elem(), d+1)
+		case *types.Map:
+			walk(x.Key(), d+1)
+			walk(x.Elem(), d+1)
+		case *types.Named:
+			if x.Obj().Pkg() == t.pkg {
+				found = true
+				return
+			}
+			for i := 0; i < x.TypeArgs().Len(); i++ {
+				walk(x.TypeArgs().At(i), d+1)
+			}
+		}
+	}
+	for i := 0; i < nt.TypeArgs().Len(); i++ {
+		walk(nt.TypeArgs().At(i), 0)
+	}
+	return found
 }
