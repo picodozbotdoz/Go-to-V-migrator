@@ -255,6 +255,11 @@ pub fn by_idx(idx int) &RType {
 	panic('reflect: no type information for V type index ${idx} (go2v did not register it)')
 }
 
+// known_idx: go2v registered type information for V type index idx.
+pub fn known_idx(idx int) bool {
+	return idx in type_registry
+}
+
 fn opt_idx(idx int) ?&RType {
 	if d := type_registry[idx] {
 		return d

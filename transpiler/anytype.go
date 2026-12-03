@@ -330,8 +330,8 @@ type ifaceHook struct {
 // one (so it cannot name their types) and implement it. Reports whether
 // any were queued.
 func (t *pkgT) registerIfaceHooks(name string, st, ct types.Type, it *types.Interface) bool {
-	if _, named := ct.(*types.Named); !named {
-		return false // anonymous interfaces render per module
+	if _, named := ct.(*types.Named); !named && interfaceTParams(it) != "" {
+		return false // generic anonymous interfaces render per module
 	}
 	if _, named := st.(*types.Named); !named && !isEmptyIface(st) {
 		return false
@@ -385,6 +385,10 @@ func (t *pkgT) ifaceHookInits() []string {
 	var lines []string
 	for i, h := range t.ifaceHooks {
 		sv, iv := t.vType(h.st), t.vType(h.ct)
+		if _, named := h.ct.(*types.Named); !named {
+			// an anonymous interface is the owner module's AnonN
+			iv = t.modRef(h.owner.pkg) + "." + h.owner.vType(h.ct)
+		}
 		fn := fmt.Sprintf("go2v_iface_hook_%d", i+1)
 		var body strings.Builder
 		for _, c := range t.implementersIn(t.vpkg, h.it) {

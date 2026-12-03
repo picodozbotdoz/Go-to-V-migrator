@@ -12,7 +12,8 @@ const next = () => {
 const arm = () => { clearTimeout(idle); idle = setTimeout(next, 3000); };
 ws.onopen = () => { console.log('open'); next(); arm(); };
 ws.onmessage = (e) => {
-  const o = JSON.parse(e.data);
+  let o;
+  try { o = JSON.parse(e.data); } catch (_) { console.log('<<< raw ' + JSON.stringify(String(e.data))); arm(); return; }
   delete o.id; delete o.timestamp;
   if (o.payload) { delete o.payload.message_id; }
   console.log('<<< ' + JSON.stringify(o));
