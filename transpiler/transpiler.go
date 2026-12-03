@@ -1673,7 +1673,9 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 				t.p("}")
 				t.p("")
 			}
-		} else if len(t.pre) > 0 {
+		} else if len(t.pre) > 0 || fixedOfDyn(obj.Type()) {
+			// (V emits a fixed-array const of slices as a static C
+			// initializer with calls, which C rejects)
 			// the initializer needs statements first (e.g. a mut receiver
 			// temp): compute it in a helper the const calls
 			fn := "go2v_init_" + t.objName(obj)
@@ -3118,4 +3120,16 @@ func (t *pkgT) zeroArgs(im, m *types.Func) (string, bool) {
 		as = append(as, t.zeroValue(pt))
 	}
 	return strings.Join(as, ", "), true
+}
+
+// fixedOfDyn reports whether ty is a fixed array: V puts fixed-array consts
+// in a static C initializer, which rejects slices, maps and other consts.
+func fixedOfDyn(ty types.Type) bool {
+	a, ok := ty.Underlying().(*types.Array)
+	if !ok {
+		return false
+	}
+	// (elements naming other consts are not C constants either)
+	_ = a
+	return true
 }

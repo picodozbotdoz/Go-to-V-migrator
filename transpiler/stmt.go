@@ -527,7 +527,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs)) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs)) {
 			// V rejects derefs in parallel assignment, foreign globals must
 			// store through their setters, and call results cannot be
 			// assigned twice: go through temps
@@ -1221,6 +1221,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 			return
 		}
 		if len(results) == 1 && sig.Results().Len() > 1 {
+			if t.emitTupleReturnConv(results[0], sig, sig.Results().Len(), "") {
+				return
+			}
 			t.p("return %s", t.expr(results[0]))
 			return
 		}
@@ -1233,6 +1236,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	}
 	// result function
 	if len(results) == 1 && sig.Results().Len() > 1 {
+		if t.emitTupleReturnConv(results[0], sig, sig.Results().Len()-1, "!") {
+			return
+		}
 		// return f() where f returns the same tuple
 		t.p("return %s!", t.stripTemplateOr(t.rawExpr(results[0])))
 		return
@@ -2921,6 +2927,56 @@ func isTypeParam(tt types.Type) bool {
 func (t *pkgT) isParamOf(o types.Object, sig *types.Signature) bool {
 	for i := 0; o != nil && i < sig.Params().Len(); i++ {
 		if sig.Params().At(i) == o {
+			return true
+		}
+	}
+	return false
+}
+
+// emitTupleReturnConv renders `return f()` whose tuple types differ from
+// the result types (*T into an interface): V returns the tuple unconverted,
+// so destructure into temps and convert each. n counts the non-error slots.
+func (t *pkgT) emitTupleReturnConv(call ast.Expr, sig *types.Signature, n int, bang string) bool {
+	tu, ok := t.typeOf(call).(*types.Tuple)
+	if !ok || tu.Len() < n {
+		return false
+	}
+	same := true
+	for i := 0; i < n; i++ {
+		if !types.Identical(tu.At(i).Type(), sig.Results().At(i).Type()) {
+			same = false
+		}
+	}
+	if same {
+		return false
+	}
+	var names, vs []string
+	for i := 0; i < n; i++ {
+		nm := t.tmp("rt")
+		names = append(names, nm)
+		id := ast.NewIdent(nm)
+		v := types.NewVar(call.Pos(), t.pkg, nm, tu.At(i).Type())
+		t.info.Uses[id] = v
+		t.info.Types[id] = types.TypeAndValue{Type: v.Type()}
+		t.nm.names[v] = nm
+		vs = append(vs, t.retValue(id, sig.Results().At(i).Type(), n > 1))
+	}
+	rhs := t.expr(call)
+	if bang != "" {
+		rhs = t.stripTemplateOr(t.rawExpr(call)) + bang
+	}
+	t.p("%s := %s", strings.Join(names, ", "), rhs)
+	t.p("return %s", strings.Join(vs, ", "))
+	return true
+}
+
+// anyFixedArray reports whether a target holds a V fixed array (C cannot
+// assign arrays in V's parallel-assignment temps).
+func (t *pkgT) anyFixedArray(lhs []ast.Expr) bool {
+	for _, l := range lhs {
+		if ty := t.typeOf(l); ty == nil {
+			continue
+		} else if at, ok := ty.Underlying().(*types.Array); ok && !t.loweredArray(at) {
 			return true
 		}
 	}

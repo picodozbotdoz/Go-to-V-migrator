@@ -376,6 +376,10 @@ func (t *pkgT) expr(e ast.Expr) string {
 				}
 				return tmp
 			}
+			if !t.lvalue && types.Identical(pt.Elem(), types.Typ[types.String]) {
+				// V's string concat chains emit **p for a bare *p
+				return "string(*" + t.expr(x.X) + ")"
+			}
 		}
 		return "*" + t.expr(x.X)
 	case *ast.UnaryExpr:
@@ -983,6 +987,12 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 				// a helper call (cross-module named array zero): no &call()
 				t.imports["go2v"] = true
 				return "go2v.new_val[" + t.vType(t.typeOf(cl)) + "](" + lit + ")"
+			}
+			if n, isNamed := t.typeOf(cl).(*types.Named); isNamed && isMapOrSlice(n) || isNamed && isLoweredArr(t, n) {
+				// &Elt([]u8{len: 32}) in a multi-assign: V takes the
+				// address of the cast rvalue without heap-allocating it
+				t.imports["go2v"] = true
+				return "go2v.new_val[" + t.vType(n) + "](" + lit + ")"
 			}
 			return "&" + lit
 		}
@@ -1632,7 +1642,28 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 		}
 		out = append(out, s)
 	}
+	if sig != nil && sig.Variadic() && !c.Ellipsis.IsValid() && len(out) == len(c.Args) && len(out)-(sig.Params().Len()-1) >= 2 && t.isFieldCall(c) {
+		// V passes 2+ variadic args of a struct fn field call as
+		// separate C args: pass them as one explicit array
+		n := sig.Params().Len() - 1
+		el := sig.Params().At(n).Type().(*types.Slice).Elem()
+		first := out[n]
+		if types.IsInterface(el) && !strings.HasPrefix(first, t.vType(el)+"(") {
+			first = t.vType(el) + "(" + first + ")"
+		}
+		out = append(out[:n:n], "...["+strings.Join(append([]string{first}, out[n+1:]...), ", ")+"]")
+	}
 	return strings.Join(out, ", ")
+}
+
+// isFieldCall reports whether c calls a struct field of func type.
+func (t *pkgT) isFieldCall(c *ast.CallExpr) bool {
+	se, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	sel := t.info.Selections[se]
+	return sel != nil && sel.Kind() == types.FieldVal
 }
 
 func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
@@ -1761,6 +1792,9 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	if b, ok := tu.(*types.Basic); ok && b.Kind() == types.UnsafePointer {
 		if fp, ok := fu.(*types.Pointer); ok {
 			if at, ok := fp.Elem().Underlying().(*types.Array); ok && t.loweredArray(at) {
+				if id := strings.TrimPrefix(a, "&"); id != a && isIdentLike(id) {
+					a = id // (&k).data: V emits (&k)->data on a slice it holds by pointer
+				}
 				return "voidptr((" + a + ").data)" // the elements, not the V slice header
 			}
 		}
@@ -3261,6 +3295,30 @@ func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []str
 		}
 		hps = append(hps, params)
 	}
+	// V registers a generic struct instance created inside a hoisted fn
+	// that only a generic closure calls for its first instance only:
+	// instantiate the Cells here, in the enclosing generic fn
+	seen := map[string]bool{}
+	for rest := body; ; {
+		i := strings.Index(rest, "go2v.new_cell[")
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len("go2v.new_cell["):]
+		depth, j := 1, 0
+		for ; j < len(rest) && depth > 0; j++ {
+			switch rest[j] {
+			case '[':
+				depth++
+			case ']':
+				depth--
+			}
+		}
+		if ta := rest[:j-1]; depth == 0 && !seen[ta] {
+			seen[ta] = true
+			t.pre = append(t.pre, "_ = go2v.new_cell["+ta+"](go2v.raw_zero["+ta+"]())")
+		}
+	}
 	t.gcloN++
 	name := fmt.Sprintf("go2v_gclo_%d", t.gcloN)
 	gen := "[" + strings.Join(tps, ", ") + "]"
@@ -3403,4 +3461,9 @@ func (t *pkgT) isVariadicParam(e ast.Expr) bool {
 func isMethodCall(info *types.Info, c *ast.CallExpr) bool {
 	f := calleeFunc(info, c)
 	return f != nil && f.Type().(*types.Signature).Recv() != nil
+}
+
+func isLoweredArr(t *pkgT, n *types.Named) bool {
+	a, ok := n.Underlying().(*types.Array)
+	return ok && t.loweredArray(a)
 }

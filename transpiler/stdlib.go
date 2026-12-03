@@ -326,13 +326,13 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return t.sprintf(c, c.Args[0], c.Args[1:]), true
 	case "fmt.Appendf":
 		t.imports["go2v"] = true
-		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintf(c, c.Args[1], c.Args[2:]) + ")", true
+		return "go2v.append_str(" + t.valueExpr(c.Args[0], types.NewSlice(types.Typ[types.Byte]), false) + ", " + t.sprintf(c, c.Args[1], c.Args[2:]) + ")", true
 	case "fmt.Append":
 		t.imports["go2v"] = true
-		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintC(c, c.Args[1:], false) + ")", true
+		return "go2v.append_str(" + t.valueExpr(c.Args[0], types.NewSlice(types.Typ[types.Byte]), false) + ", " + t.sprintC(c, c.Args[1:], false) + ")", true
 	case "fmt.Appendln":
 		t.imports["go2v"] = true
-		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintC(c, c.Args[1:], true) + " + '\\n')", true
+		return "go2v.append_str(" + t.valueExpr(c.Args[0], types.NewSlice(types.Typ[types.Byte]), false) + ", " + t.sprintC(c, c.Args[1:], true) + " + '\\n')", true
 	case "log.Printf", "log.Fatalf", "log.Panicf":
 		return t.logCall(key, t.sprintf(c, c.Args[0], c.Args[1:])), true
 	case "log.Println", "log.Fatalln", "log.Panicln":

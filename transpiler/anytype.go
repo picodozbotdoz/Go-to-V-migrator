@@ -372,7 +372,12 @@ func (t *pkgT) ifaceHookInits() []string {
 					extract = "unsafe { " + bn + "{p: " + extract + "} }"
 				}
 			}
-			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn [%s(%s)]\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
+			conv := iv + "(" + extract + ")"
+			if _, isPtr := c.(*types.Pointer); isErrorType(h.ct) && !isPtr {
+				// non-struct error types live in IError through their ErrBox
+				conv = t.toError(extract, c)
+			}
+			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn [%s]\n\t}\n", t.ifaceTest("x", h.st, c), conv))
 		}
 		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) []%s {\n%s\treturn []%s{}\n}\n", fn, sv, iv, body.String(), iv))
 		lines = append(lines, h.owner.vpkg.VMod+"."+h.helper+"_register("+fn+")")

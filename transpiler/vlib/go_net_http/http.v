@@ -90,7 +90,7 @@ pub fn (h Header) values(key string) []string {
 	return h[canonical_header_key(key)] or { []string{} }
 }
 
-pub fn (h Header) clone() Header {
+pub fn (h Header) clone_() Header {
 	return header_clone(h)
 }
 
