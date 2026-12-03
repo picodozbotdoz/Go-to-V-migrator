@@ -55,7 +55,7 @@ type pkgT struct {
 	fwdLastPtr      bool                    // fwdCall: the embedded field reached is a pointer
 	derefStructCopy bool                    // emitting the RHS of *p = *q
 	impVMods        map[string]bool         // V module names of the imports (importedVMods)
-	inlineConsts bool // render named constants as literals (fixed-array globals)
+	inlineConsts    bool                    // render named constants as literals (fixed-array globals)
 	callMNames      map[string]bool         // calledMethodNames
 	eraseTP         bool                    // render type-param params as voidptr (erasedTPParam)
 	retAddr         map[*ast.UnaryExpr]bool // `return &f` in closures (emitReturn)

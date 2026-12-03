@@ -3435,7 +3435,7 @@ func (t *pkgT) boolMapLitIndex(x *ast.IndexExpr) (string, bool) {
 	if b, ok := m.Key().Underlying().(*types.Basic); !ok || b.Kind() != types.Bool {
 		return "", false
 	}
-	vals := map[bool]string{true: t.zeroValue(m.Elem()), false: t.zeroValue(m.Elem())}
+	valT, valF := t.zeroValue(m.Elem()), t.zeroValue(m.Elem())
 	for _, e := range cl.Elts {
 		kv, ok := e.(*ast.KeyValueExpr)
 		if !ok {
@@ -3445,9 +3445,13 @@ func (t *pkgT) boolMapLitIndex(x *ast.IndexExpr) (string, bool) {
 		if tv.Value == nil {
 			return "", false
 		}
-		vals[constant.BoolVal(tv.Value)] = t.valueExpr(kv.Value, m.Elem(), false)
+		if constant.BoolVal(tv.Value) {
+			valT = t.valueExpr(kv.Value, m.Elem(), false)
+		} else {
+			valF = t.valueExpr(kv.Value, m.Elem(), false)
+		}
 	}
-	return "(if " + t.cond(x.Index) + " { " + vals[true] + " } else { " + vals[false] + " })", true
+	return "(if " + t.cond(x.Index) + " { " + valT + " } else { " + valF + " })", true
 }
 
 // isVariadicParam: e names the enclosing function's variadic parameter

@@ -815,22 +815,23 @@ func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
 		p.anonOwners = map[*types.Struct]*types.Package{}
 		unwrap := func(ft types.Type) types.Type {
 			for {
+				var next types.Type
 				switch x := ft.(type) {
 				case *types.Pointer:
-					ft = x.Elem()
-					continue
+					next = x.Elem()
 				case *types.Slice:
-					ft = x.Elem()
-					continue
+					next = x.Elem()
 				case *types.Array:
-					ft = x.Elem()
-					continue
+					next = x.Elem()
 				case *types.Map:
-					ft = x.Elem()
-					continue
+					next = x.Elem()
 				}
-				return ft
+				if next == nil {
+					break
+				}
+				ft = next
 			}
+			return ft
 		}
 		for _, pk := range p.Pkgs {
 			if pk.Mode != modeTranslate || pk.Types == nil {
