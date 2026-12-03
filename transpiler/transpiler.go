@@ -3038,6 +3038,9 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 				continue
 			}
 			if nt.Obj().Pkg() != t.pkg {
+				if t.prog.mentionsPruned(nt) {
+					continue
+				}
 				t.modRef(nt.Obj().Pkg())
 			}
 			if _, st := nt.Underlying().(*types.Struct); !st || !nameable(nt) {
