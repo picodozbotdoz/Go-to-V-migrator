@@ -18,13 +18,15 @@ func (p *Program) ifaceFlow() map[string]bool {
 	p.flow = map[string]bool{}
 	// concrete types converted only to non-empty interfaces count when one
 	// of those interfaces itself reaches any (directly or through others)
-	toIface := map[string]map[string]bool{}
-	edges := map[string]map[string]bool{}
+	// (one walker owns both maps: a V map copied into a struct field does
+	// not alias the local it came from)
+	w := &flowWalker{set: p.flow, toIface: map[string]map[string]bool{}, ifaceEdges: map[string]map[string]bool{}}
 	for _, pk := range p.Pkgs {
 		if pk.Mode != modeTranslate || pk.Info == nil {
 			continue
 		}
-		w := &flowWalker{info: pk.Info, set: p.flow, toIface: toIface, ifaceEdges: edges}
+		w.info = pk.Info
+		w.sigs = nil
 		for _, inst := range pk.Info.Instances {
 			if inst.TypeArgs == nil {
 				continue
@@ -41,7 +43,7 @@ func (p *Program) ifaceFlow() map[string]bool {
 	reach := map[string]bool{"interface{}": true, "any": true}
 	for changed := true; changed; {
 		changed = false
-		for src, dsts := range edges {
+		for src, dsts := range w.ifaceEdges {
 			if reach[src] {
 				continue
 			}
@@ -54,7 +56,7 @@ func (p *Program) ifaceFlow() map[string]bool {
 			}
 		}
 	}
-	for src, dsts := range toIface {
+	for src, dsts := range w.toIface {
 		if p.flow[src] {
 			continue
 		}
