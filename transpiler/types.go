@@ -408,6 +408,10 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		// composite `U{}` is the idiom (a go2v.Nil cast only fits interface
 		// type params). Covers map reads with comma-ok inside generics.
 		t.imports["go2v"] = true
+		if n, elem, z := t.instArrayLen(tp); n >= 0 {
+			// every instance passes the same array length
+			return t.vType(tp) + "([]" + elem + "{len: " + strconv.Itoa(n) + ", init: " + z + "})"
+		}
 		if n, elem := t.arrayTermsLen(tp); n > 0 {
 			// array type arguments are lowered to slices, so every
 			// instance shares one V type: size the zero for the longest
@@ -805,6 +809,51 @@ func (t *pkgT) arrayTermsLen(tp *types.TypeParam) (int, string) {
 		}
 	}
 	return n, elem
+}
+
+// instArrayLen: tp's constraint has only array terms and every concrete
+// instance of its declaration passes a lowered array of one length n
+// (n = -1 otherwise). Lowered array type arguments share one V type, so
+// the length cannot come from the instance itself.
+func (t *pkgT) instArrayLen(tp *types.TypeParam) (int, string, string) {
+	iface, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok || iface.NumEmbeddeds() == 0 {
+		return -1, "", ""
+	}
+	for i := 0; i < iface.NumEmbeddeds(); i++ {
+		u, ok := iface.EmbeddedType(i).(*types.Union)
+		if !ok {
+			return -1, "", ""
+		}
+		for j := 0; j < u.Len(); j++ {
+			if _, ok := u.Term(j).Type().Underlying().(*types.Array); !ok {
+				return -1, "", ""
+			}
+		}
+	}
+	m := t.prog.monoIdx()
+	owner := m.owner[tp]
+	if owner == nil {
+		return -1, "", ""
+	}
+	n, elem, z := -1, "", ""
+	for _, args := range m.insts[owner] {
+		if tp.Index() >= len(args) {
+			return -1, "", ""
+		}
+		at, ok := args[tp.Index()].Underlying().(*types.Array)
+		if !ok {
+			if _, isTP := args[tp.Index()].(*types.TypeParam); isTP {
+				continue // instance made inside other generic code
+			}
+			return -1, "", ""
+		}
+		if !t.loweredArray(at) || (n >= 0 && int(at.Len()) != n) {
+			return -1, "", ""
+		}
+		n, elem, z = int(at.Len()), t.elemType(at.Elem()), t.zeroValue(at.Elem())
+	}
+	return n, elem, z
 }
 
 // anonStructOwner returns the translated package declaring a named struct
