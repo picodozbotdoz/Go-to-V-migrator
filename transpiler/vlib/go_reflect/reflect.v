@@ -1661,6 +1661,7 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 	unsafe {
 		match d.kind {
 			k_bool { *(&bool(p)) = go2v.unbox[bool](a) }
+			k_func { *(&go2v.FnVal(p)) = go2v.unbox[go2v.FnVal](a) }
 			k_int { *(&int(p)) = go2v.unbox[int](a) }
 			k_int8 { *(&i8(p)) = go2v.unbox[i8](a) }
 			k_int16 { *(&i16(p)) = go2v.unbox[i16](a) }

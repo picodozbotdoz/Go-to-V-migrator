@@ -146,10 +146,14 @@ func sortHeaders(hs [][2]string) {
 
 var ifaceType = reflect.TypeOf((*interface{})(nil)).Elem()
 
+func encodeHook() int { return 1 }
+
+var hookPtr = reflect.ValueOf(encodeHook).Pointer()
+
 var errType = reflect.TypeOf((*error)(nil)).Elem()
 
 func main() {
-	fmt.Println(ifaceType.Kind(), errType.Kind(), errType.Name())
+	fmt.Println(ifaceType.Kind(), errType.Kind(), errType.Name(), hookPtr != 0)
 	fmt.Println(execute(true), execute(false) == nil)
 	fmt.Println(readAll(strings.NewReader("gzip")))
 	fm := CloneMap(FeatMap{"x": 1})
