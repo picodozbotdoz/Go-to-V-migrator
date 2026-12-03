@@ -72,19 +72,21 @@ pub fn (e &SyntaxError) msg() string {
 pub struct UnmarshalTypeError {
 	Error
 pub:
-	value   string
-	type_   string
-	offset  i64
+	value     string
+	type_name string // set by go2v's decoders
+	type_     go_reflect.Type = go_reflect.Type(unsafe { nil }) // set by translated code
+	offset    i64
 	struct_ string
 	field   string
 }
 
 pub fn (e &UnmarshalTypeError) msg() string {
+	tn := if e.type_name != '' || go2v.ikey(e.type_) == unsafe { nil } { e.type_name } else { e.type_.str() }
 	if e.struct_ != '' || e.field != '' {
 		return 'json: cannot unmarshal ' + e.value + ' into Go struct field ' + e.struct_ + '.' +
-			e.field + ' of type ' + e.type_
+			e.field + ' of type ' + tn
 	}
-	return 'json: cannot unmarshal ' + e.value + ' into Go value of type ' + e.type_
+	return 'json: cannot unmarshal ' + e.value + ' into Go value of type ' + tn
 }
 
 pub struct UnsupportedValueError {
@@ -1008,8 +1010,8 @@ pub fn (mut st DecState) type_err(j JVal, type_ string) {
 		return
 	}
 	st.err = IError(&UnmarshalTypeError{
-		value:   value_desc(j)
-		type_:   type_
+		value:     value_desc(j)
+		type_name: type_
 		struct_: st.struct_
 		field:   st.path.join('.')
 	})
@@ -1020,8 +1022,8 @@ pub fn (mut st DecState) num_err(j JVal, type_ string) {
 		return
 	}
 	st.err = IError(&UnmarshalTypeError{
-		value:   'number ' + j.s
-		type_:   type_
+		value:     'number ' + j.s
+		type_name: type_
 		struct_: st.struct_
 		field:   st.path.join('.')
 	})

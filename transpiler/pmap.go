@@ -1,9 +1,11 @@
 package transpiler
 
 import (
+	"fmt"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"os"
 	"regexp"
 	"sort"
 	"strings"
@@ -23,6 +25,15 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	m, ok := tt.Underlying().(*types.Map)
 	if !ok {
 		return nil, false
+	}
+	if n, ok := types.Unalias(tt).(*types.Named); ok && n.Obj().Pkg() != nil {
+		if pk := t.prog.byPath[n.Obj().Pkg().Path()]; pk != nil && pk.Mode != modeTranslate {
+			return nil, false // a shim's map type (http.Header) keeps its V map
+		}
+		if fixedVMap(n) {
+			return nil, false // the go_net_http shim indexes url.Values as a V map
+		}
+
 	}
 	if _, tp := m.Key().(*types.TypeParam); tp {
 		// generic map[K]V: K is a type parameter (its underlying constraint
@@ -62,7 +73,10 @@ func (p *Program) markRefMaps() {
 		seen[tt] = true
 		switch x := tt.(type) {
 		case *types.Map:
-			if inner, ok := x.Elem().Underlying().(*types.Map); ok {
+			if inner, ok := x.Elem().Underlying().(*types.Map); ok && !fixedVMap(x.Elem()) {
+				if os.Getenv("GO2V_DEBUG_REFMAPS") != "" && !p.refMaps[refMapKey(inner)] {
+					fmt.Fprintf(os.Stderr, "refmap %s via %s\n", refMapKey(inner), x)
+				}
 				p.refMaps[refMapKey(inner)] = true
 			}
 			walk(x.Key())
@@ -428,7 +442,15 @@ func (t *pkgT) pmapStore(l ast.Expr, val string) bool {
 			return true
 		}
 	}
-	t.p("%s.set(%s, %s)", t.expr(ix.X), t.valueExpr(ix.Index, m.Key(), false), val)
+	recv := t.expr(ix.X)
+	if _, isCall := ast.Unparen(ix.X).(*ast.CallExpr); isCall || strings.HasSuffix(recv, "()") {
+		// a call result (or another module's global through its
+		// accessor): V rejects a mut method call on it, bind it first
+		tmp := t.tmp("pm")
+		t.p("mut %s := %s", tmp, recv)
+		recv = tmp
+	}
+	t.p("%s.set(%s, %s)", recv, t.valueExpr(ix.Index, m.Key(), false), val)
 	return true
 }
 
@@ -462,7 +484,7 @@ func (t *pkgT) pmapMethodFunc(m *types.Func) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, ok := t.isPMap(named); !ok {
+	if _, ok := t.isPMap(named); !ok && !genericNonStructRecv(named) {
 		return "", false
 	}
 	return snake(named.Obj().Name()) + "_" + t.objName(m), true
@@ -480,6 +502,13 @@ func (t *pkgT) pmapMethodCall(c *ast.CallExpr, sel *ast.SelectorExpr, s *types.S
 	}
 	if m.Pkg() != t.pkg {
 		fname = t.modRef(m.Pkg()) + "." + fname
+	}
+	if rn, ok := derefType(t.typeOf(sel.X)).(*types.Named); ok && genericNonStructRecv(rn) && rn.TypeArgs().Len() > 0 {
+		var ta []string
+		for i := 0; i < rn.TypeArgs().Len(); i++ {
+			ta = append(ta, t.vType(rn.TypeArgs().At(i)))
+		}
+		fname += "[" + strings.Join(ta, ", ") + "]"
 	}
 	recv := t.expr(sel.X)
 	if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
@@ -694,7 +723,7 @@ func (p *Program) markLazyMaps(pk *Package) {
 				return true
 			}
 			m, ok := obj.Type().Underlying().(*types.Map)
-			if !ok {
+			if !ok || fixedVMap(obj.Type()) {
 				return true
 			}
 			for _, st := range is.Body.List {
@@ -720,4 +749,30 @@ var anyWord = regexp.MustCompile(`(^|[^.\w])any\b`)
 // type but print differently (types.Alias).
 func refMapKey(m types.Type) string {
 	return anyWord.ReplaceAllString(types.TypeString(m, nil), "${1}interface{}")
+}
+
+// genericNonStructRecv: V has no methods on (or generic aliases of) fn
+// types (type Conv[T] = fn (int) !T): the type is spelled out and its
+// methods become free functions too. (Generic maps and slices would need
+// reference receivers: not supported.)
+func genericNonStructRecv(n *types.Named) bool {
+	if n.Origin().TypeParams().Len() == 0 || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() == "iter" {
+		return false // (iter.Seq is lowered to a slice)
+	}
+	_, ok := n.Underlying().(*types.Signature)
+	return ok
+}
+
+// fixedVMap: translated map types that hand-written shims use as plain V
+// maps (go_net_http reads url.Values and textproto.MIMEHeader).
+func fixedVMap(tt types.Type) bool {
+	n, ok := types.Unalias(tt).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return false
+	}
+	switch n.Obj().Pkg().Path() + "." + n.Obj().Name() {
+	case "net/url.Values", "net/textproto.MIMEHeader", "net/http.Header":
+		return true
+	}
+	return false
 }

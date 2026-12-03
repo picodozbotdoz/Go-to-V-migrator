@@ -369,6 +369,20 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		return
 	}
 	define := s.Tok == token.DEFINE
+	if s.Tok == token.ASSIGN && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
+		_, ls := ast.Unparen(s.Lhs[0]).(*ast.StarExpr)
+		_, rs := ast.Unparen(s.Rhs[0]).(*ast.StarExpr)
+		if ls && rs {
+			t.derefStructCopy = true
+			defer func() { t.derefStructCopy = false }()
+		}
+	}
+	if define && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
+		if _, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
+			t.derefCopy = true
+			defer func() { t.derefCopy = false }()
+		}
+	}
 	if len(s.Rhs) == 1 && t.allBlankIdents(s.Lhs) {
 		if c, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
 			if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
@@ -513,7 +527,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs)) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs)) {
 			// V rejects derefs in parallel assignment, foreign globals must
 			// store through their setters, and call results cannot be
 			// assigned twice: go through temps
@@ -614,7 +628,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if st, isStar := ast.Unparen(s.Lhs[0]).(*ast.StarExpr); isStar {
 				if _, isPtr := t.typeOf(st.X).Underlying().(*types.Pointer); isPtr && s.Tok != token.AND_NOT_ASSIGN {
 					// *p op= v: V modifies through a pointer only in unsafe
-					t.p("unsafe { %s %s %s }", t.expr(s.Lhs[0]), s.Tok.String(), t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false))
+					t.p("unsafe { %s %s %s }", stripUnsafe(t.expr(s.Lhs[0])), s.Tok.String(), stripUnsafe(t.valueExpr(s.Rhs[0], t.typeOf(s.Lhs[0]), false)))
 					return
 				}
 			}
@@ -985,6 +999,9 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		t.emitTupleAssignErrV(vals, c+orBlock, define, pos)
 		return
 	}
+	if t.ifaceResultStore(vals, call, c+orBlock, define) {
+		return
+	}
 	t.emitTupleAssign(vals, c+orBlock, define)
 }
 
@@ -1127,13 +1144,57 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 			define = false
 		}
 	}
+	if t.ifaceResultStore(vals, call, rhs, define) {
+		return
+	}
 	t.emitTupleAssign(vals, rhs, define)
+}
+
+// ifaceResultStore renders x, err = f() storing f's concrete result into an
+// interface x: converted through a temp (pointers go in their box), or V
+// stores the raw pointer and lists it among the interface's variants.
+func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, define bool) bool {
+	tu, ok := t.typeOf(call).(*types.Tuple)
+	if len(vals) != 1 || !ok || tu.Len() != 2 || define && t.isNewDef(vals[0]) {
+		return false
+	}
+	lt, rt := t.typeOf(vals[0]), tu.At(0).Type()
+	if lt == nil || !types.IsInterface(lt) || types.IsInterface(rt) {
+		return false
+	}
+	tmp := t.tmp("cr")
+	t.p("%s := %s", tmp, rhs)
+	id := ast.NewIdent(tmp)
+	v := types.NewVar(call.Pos(), t.pkg, tmp, rt)
+	t.info.Uses[id] = v
+	t.info.Types[id] = types.TypeAndValue{Type: rt}
+	t.nm.names[v] = tmp
+	t.emitStore(vals[0], t.valueExpr(id, lt, false))
+	return true
 }
 
 // ---- return ----
 
 func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	ctx := t.fn
+	if ctx != nil && ctx.parent != nil {
+		// `return &f` of a closure-local struct: V refuses the address of
+		// a closure's stack value; f is dead after return, so copy it
+		for _, r := range s.Results {
+			if u, ok := ast.Unparen(r).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				if id, ok := ast.Unparen(u.X).(*ast.Ident); ok {
+					if v, ok := t.info.Uses[id].(*types.Var); ok && v.Parent() != nil && v.Parent() != t.pkg.Scope() {
+						if _, st := v.Type().Underlying().(*types.Struct); st && !t.boxed[v] {
+							if t.retAddr == nil {
+								t.retAddr = map[*ast.UnaryExpr]bool{}
+							}
+							t.retAddr[u] = true
+						}
+					}
+				}
+			}
+		}
+	}
 	if ctx.defersBeforeReturn && !ctx.inDeferReturn {
 		// Go evaluates results, runs defers (which may modify named results),
 		// then returns the named results.
@@ -1189,6 +1250,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 			return
 		}
 		if len(results) == 1 && sig.Results().Len() > 1 {
+			if t.emitTupleReturnConv(results[0], sig, sig.Results().Len(), "") {
+				return
+			}
 			t.p("return %s", t.expr(results[0]))
 			return
 		}
@@ -1201,6 +1265,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	}
 	// result function
 	if len(results) == 1 && sig.Results().Len() > 1 {
+		if t.emitTupleReturnConv(results[0], sig, sig.Results().Len()-1, "!") {
+			return
+		}
 		// return f() where f returns the same tuple
 		t.p("return %s!", t.stripTemplateOr(t.rawExpr(results[0])))
 		return
@@ -1241,6 +1308,14 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 		}
 	default:
 		e := t.expr(errE)
+		if t.vType(t.typeOf(errE)) != "IError" {
+			// another interface (net.Error): nil check by data pointer
+			t.p("if %s {", t.nilCompare(errE, false))
+			t.p("\treturn %s", wrapErr(t.errExpr(errE)))
+			t.p("}")
+			t.p("%s", retVals)
+			return
+		}
 		t.p("if %s !is none {", e)
 		t.p("\treturn %s", wrapErr(e))
 		t.p("}")
@@ -1288,6 +1363,10 @@ func (t *pkgT) errKind(e ast.Expr) int {
 func (t *pkgT) errExpr(e ast.Expr) string {
 	if tv := t.info.Types[e]; tv.Type != nil && !types.IsInterface(tv.Type) {
 		return t.toError(t.expr(e), tv.Type)
+	}
+	if tv := t.info.Types[e]; tv.Type != nil && !isTypeParam(tv.Type) && !tv.IsNil() && t.vType(tv.Type) != "IError" && t.vType(tv.Type) != "go2v.Any" {
+		// another interface with Error (net.Error): V returns only IError
+		return "IError(" + t.expr(e) + ")"
 	}
 	return t.expr(e)
 }
@@ -1407,6 +1486,12 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost && lbl == "" {
 		// V's for-init must declare; hoist a plain assignment
 		t.p("%s", init)
+		init = ""
+	}
+	_, isExprInit := s.Init.(*ast.ExprStmt)
+	_, isIncInit := s.Init.(*ast.IncDecStmt)
+	if (isExprInit || isIncInit) && simpleInit && simplePost && lbl == "" {
+		t.p("%s", init) // for f(); cond; post: V's for-init must declare
 		init = ""
 	}
 	if simpleInit && simplePost {
@@ -1546,6 +1631,9 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 	case *types.Basic:
 		if u.Info()&types.IsString != 0 {
 			if k == "_" {
+				if strings.HasPrefix(x, "*") {
+					x = "(" + x + ")"
+				}
 				t.p("%sfor %s in %s.runes() {", lbl, v, x)
 			} else {
 				t.ensureRuneHelper()
@@ -2312,6 +2400,11 @@ func (t *pkgT) capturesOfObjs(n ast.Node) ([]string, []types.Object) {
 // ---- select ----
 
 func (t *pkgT) emitSelect(s *ast.SelectStmt) {
+	if len(s.Body.List) == 0 {
+		// select {}: block forever
+		t.p("go2v.block_forever()")
+		return
+	}
 	if selectNeedsPoll(s) {
 		t.emitPollSelect(s)
 		return
@@ -2496,7 +2589,7 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 		}
 	}
 	if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil && t.fn.sig.Recv() != nil {
-		if _, isPtr := rt.(*types.Pointer); isPtr && t.info.Uses[id] == t.fn.sig.Recv() {
+		if _, isPtr := rt.(*types.Pointer); isPtr && (t.info.Uses[id] == t.fn.sig.Recv() || (t.isParamOf(t.info.Uses[id], t.fn.sig) && !t.mutParam[t.info.Uses[id]])) {
 			// V refuses returning a pointer receiver of a non-@[heap] type
 			return "unsafe { " + t.expr(id) + " }"
 		}
@@ -2852,4 +2945,69 @@ func containsDefer(body *ast.BlockStmt) bool {
 		return !found
 	})
 	return found
+}
+
+func isTypeParam(tt types.Type) bool {
+	_, ok := tt.(*types.TypeParam)
+	return ok
+}
+
+// isParamOf reports whether o is one of sig's parameters.
+func (t *pkgT) isParamOf(o types.Object, sig *types.Signature) bool {
+	for i := 0; o != nil && i < sig.Params().Len(); i++ {
+		if sig.Params().At(i) == o {
+			return true
+		}
+	}
+	return false
+}
+
+// emitTupleReturnConv renders `return f()` whose tuple types differ from
+// the result types (*T into an interface): V returns the tuple unconverted,
+// so destructure into temps and convert each. n counts the non-error slots.
+func (t *pkgT) emitTupleReturnConv(call ast.Expr, sig *types.Signature, n int, bang string) bool {
+	tu, ok := t.typeOf(call).(*types.Tuple)
+	if !ok || tu.Len() < n {
+		return false
+	}
+	same := true
+	for i := 0; i < n; i++ {
+		if !types.Identical(tu.At(i).Type(), sig.Results().At(i).Type()) {
+			same = false
+		}
+	}
+	if same {
+		return false
+	}
+	var names, vs []string
+	for i := 0; i < n; i++ {
+		nm := t.tmp("rt")
+		names = append(names, nm)
+		id := ast.NewIdent(nm)
+		v := types.NewVar(call.Pos(), t.pkg, nm, tu.At(i).Type())
+		t.info.Uses[id] = v
+		t.info.Types[id] = types.TypeAndValue{Type: v.Type()}
+		t.nm.names[v] = nm
+		vs = append(vs, t.retValue(id, sig.Results().At(i).Type(), n > 1))
+	}
+	rhs := t.expr(call)
+	if bang != "" {
+		rhs = t.stripTemplateOr(t.rawExpr(call)) + bang
+	}
+	t.p("%s := %s", strings.Join(names, ", "), rhs)
+	t.p("return %s", strings.Join(vs, ", "))
+	return true
+}
+
+// anyFixedArray reports whether a target holds a V fixed array (C cannot
+// assign arrays in V's parallel-assignment temps).
+func (t *pkgT) anyFixedArray(lhs []ast.Expr) bool {
+	for _, l := range lhs {
+		if ty := t.typeOf(l); ty == nil {
+			continue
+		} else if at, ok := ty.Underlying().(*types.Array); ok && !t.loweredArray(at) {
+			return true
+		}
+	}
+	return false
 }

@@ -43,6 +43,14 @@ pub fn (mut m RWMutex) r_unlock() {
 	m.m.runlock()
 }
 
+pub fn (mut m RWMutex) try_lock() bool {
+	return m.m.try_wlock()
+}
+
+pub fn (mut m RWMutex) try_r_lock() bool {
+	return m.m.try_rlock()
+}
+
 // RLocker: a Locker whose lock_/unlock take the read lock.
 pub struct RLockerT {
 mut:
@@ -111,6 +119,16 @@ pub fn (mut w WaitGroup) done() {
 	if !isnil(w.wg) {
 		w.wg.done()
 	}
+}
+
+// go_ is WaitGroup.Go (Go 1.25).
+pub fn (mut w WaitGroup) go_(f fn ()) {
+	w.add(1)
+	mut wg := w.wg
+	spawn fn [f, mut wg] () {
+		f()
+		wg.done()
+	}()
 }
 
 pub fn (mut w WaitGroup) wait() {

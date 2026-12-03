@@ -108,7 +108,7 @@ func (p *Program) prune() {
 									}
 								}
 							}
-							if !pr || (d.Tok == token.VAR && hasCall(s)) {
+							if !pr || (d.Tok == token.VAR && hasCall(s, pk.Info)) {
 								specRoots = append(specRoots, pruneDecl{pk, s})
 							} else if !named {
 								// blank specs (var _ I = T{}) only check types
@@ -336,7 +336,8 @@ func recvTypeName(o types.Object) *types.TypeName {
 	return nil
 }
 
-func hasCall(n ast.Node) bool {
+// hasCall reports a function call (not a type conversion) in n.
+func hasCall(n ast.Node, info *types.Info) bool {
 	found := false
 	ast.Inspect(n, func(n ast.Node) bool {
 		if found {
@@ -345,8 +346,10 @@ func hasCall(n ast.Node) bool {
 		if _, ok := n.(*ast.FuncLit); ok {
 			return false
 		}
-		if _, ok := n.(*ast.CallExpr); ok {
-			found = true
+		if c, ok := n.(*ast.CallExpr); ok {
+			if tv, ok := info.Types[c.Fun]; !ok || !tv.IsType() {
+				found = true
+			}
 		}
 		return !found
 	})

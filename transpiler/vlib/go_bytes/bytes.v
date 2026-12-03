@@ -529,3 +529,11 @@ pub fn to_upper(s []u8) []u8 {
 pub fn to_lower(s []u8) []u8 {
 	return s.bytestr().to_lower().bytes()
 }
+
+// builder_next is bytes.Buffer.Next: the next n bytes, consumed.
+pub fn builder_next(mut b strings.Builder, n int) []u8 {
+	m := if n > b.len { b.len } else { n }
+	out := b[0..m].clone()
+	b.delete_many(0, m)
+	return out
+}

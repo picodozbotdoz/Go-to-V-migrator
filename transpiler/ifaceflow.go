@@ -16,11 +16,17 @@ func (p *Program) ifaceFlow() map[string]bool {
 		return p.flow
 	}
 	p.flow = map[string]bool{}
+	// concrete types converted only to non-empty interfaces count when one
+	// of those interfaces itself reaches any (directly or through others)
+	// (one walker owns both maps: a V map copied into a struct field does
+	// not alias the local it came from)
+	w := &flowWalker{set: p.flow, toIface: map[string]map[string]bool{}, ifaceEdges: map[string]map[string]bool{}}
 	for _, pk := range p.Pkgs {
 		if pk.Mode != modeTranslate || pk.Info == nil {
 			continue
 		}
-		w := &flowWalker{info: pk.Info, set: p.flow}
+		w.info = pk.Info
+		w.sigs = nil
 		for _, inst := range pk.Info.Instances {
 			if inst.TypeArgs == nil {
 				continue
@@ -33,6 +39,34 @@ func (p *Program) ifaceFlow() map[string]bool {
 			w.walk(f)
 		}
 	}
+	// interfaces that reach any
+	reach := map[string]bool{"interface{}": true, "any": true}
+	for changed := true; changed; {
+		changed = false
+		for src, dsts := range w.ifaceEdges {
+			if reach[src] {
+				continue
+			}
+			for d := range dsts {
+				if reach[d] {
+					reach[src] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	for src, dsts := range w.toIface {
+		if p.flow[src] {
+			continue
+		}
+		for d := range dsts {
+			if reach[d] {
+				p.flow[src] = true
+				break
+			}
+		}
+	}
 	return p.flow
 }
 
@@ -43,8 +77,12 @@ func (p *Program) flowsToIface(tt types.Type) bool {
 
 type flowWalker struct {
 	info *types.Info
-	set  map[string]bool
-	sigs []*types.Signature // enclosing function signatures
+	set  map[string]bool // concrete types reaching an empty interface
+	// toIface: concrete type -> non-empty interfaces it is converted to;
+	// ifaceEdges: interface -> interfaces it is converted to
+	toIface    map[string]map[string]bool
+	ifaceEdges map[string]map[string]bool
+	sigs       []*types.Signature // enclosing function signatures
 }
 
 func (w *flowWalker) seed(tt types.Type) {
@@ -70,10 +108,34 @@ func (w *flowWalker) conv(e ast.Expr, dst types.Type) {
 	if !ok || tv.Type == nil || tv.IsNil() {
 		return
 	}
+	d := types.TypeString(types.Unalias(dst), nil)
+	if it, ok := dst.Underlying().(*types.Interface); ok && it.Empty() {
+		d = "interface{}"
+	}
 	if types.IsInterface(tv.Type) {
+		src := types.TypeString(types.Unalias(tv.Type), nil)
+		if src != d {
+			addEdge(w.ifaceEdges, src, d)
+		}
 		return
 	}
-	w.seed(tv.Type)
+	if d == "interface{}" {
+		w.seed(tv.Type)
+		return
+	}
+	// a non-empty interface: decided once the interface graph is known
+	tt := types.Unalias(tv.Type)
+	addEdge(w.toIface, types.TypeString(tt, nil), d)
+	if _, ptr := tt.(*types.Pointer); !ptr {
+		addEdge(w.toIface, types.TypeString(types.NewPointer(tt), nil), d)
+	}
+}
+
+func addEdge(m map[string]map[string]bool, a, b string) {
+	if m[a] == nil {
+		m[a] = map[string]bool{}
+	}
+	m[a][b] = true
 }
 
 func (w *flowWalker) typeOf(e ast.Expr) types.Type {

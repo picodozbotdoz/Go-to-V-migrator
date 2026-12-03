@@ -25,6 +25,7 @@ var vKeywords = map[string]bool{
 	"int": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
 	"i8": true, "i16": true, "i32": true, "i64": true, "u8": true, "u16": true, "u32": true,
 	"u64": true, "f32": true, "f64": true, "usize": true, "isize": true, "any": true,
+	"thread": true,
 }
 
 // vReservedFuncs are V builtins / module names a Go identifier must not shadow.
@@ -282,6 +283,8 @@ func (t *pkgT) nameMethods(named *types.Named) {
 			nm = "string_" // V's str() must be `() string`
 		} else if vSpecialMethod[nm] {
 			nm += "_" // Go Str(x)/Msg(x)/Code(): V reserves these signatures
+		} else if nm == "clone" && isMapOrSlice(named) {
+			nm += "_" // V's cgen calls the builtin map/array clone instead
 		}
 		for used[nm] {
 			nm += "_"
@@ -410,9 +413,17 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			return true
 		}
 		base := safeIdent(snake(id.Name))
+		if t.importedVMods()[base] {
+			base += "_" // a local named like an imported module would hide it
+		}
+		if _, isFn := obj.Type().Underlying().(*types.Signature); isFn && t.calledMethodNames()[base] {
+			// V resolves `x.stop()` to a local fn variable `stop` declared
+			// anywhere in the function ("unknown function: stop")
+			base += "_fn"
+		}
 		v := base
 		for i := 2; used[v] || pkgUsed[v]; i++ {
-			v = fmt.Sprintf("%s_%d", base, i)
+			v = fmt.Sprintf("%s_%d", strings.TrimSuffix(base, "_"), i) // `media__2` is a module prefix in V
 		}
 		used[v] = true
 		t.nm.names[obj] = v
@@ -460,6 +471,13 @@ func (t *pkgT) objName(obj types.Object) string {
 			n := t.fieldVName(o)
 			t.nm.names[obj] = n
 			return n
+		}
+		if o.Pkg() == t.pkg && o.Parent() != nil && o.Parent() != t.pkg.Scope() {
+			// a local named like an imported module (media) would hide it
+			if n := safeIdent(snake(o.Name())); t.importedVMods()[n] {
+				t.nm.names[obj] = n + "_"
+				return n + "_"
+			}
 		}
 	case *types.Func:
 		if sig, ok := o.Type().(*types.Signature); ok && sig.Recv() != nil && types.IsInterface(sig.Recv().Type()) {
@@ -656,4 +674,49 @@ func (p *Program) collectFieldClashes() map[*types.Var]string {
 		}
 	}
 	return out
+}
+
+// importedVMods are the V module names of the package's imports.
+func (t *pkgT) importedVMods() map[string]bool {
+	if t.impVMods == nil {
+		t.impVMods = map[string]bool{}
+		// transitive: V files import modules for types reached through deps too
+		seen := map[*types.Package]bool{}
+		var walk func(p *types.Package)
+		walk = func(p *types.Package) {
+			for _, ip := range p.Imports() {
+				if seen[ip] {
+					continue
+				}
+				seen[ip] = true
+				if pk := t.prog.pkgOf(ip); pk != nil {
+					t.impVMods[pk.VMod] = true
+				}
+				walk(ip)
+			}
+		}
+		walk(t.pkg)
+	}
+	return t.impVMods
+}
+
+// calledMethodNames are the V names of methods the package calls.
+func (t *pkgT) calledMethodNames() map[string]bool {
+	if t.callMNames == nil {
+		t.callMNames = map[string]bool{}
+		for _, sel := range t.info.Selections {
+			if sel.Kind() == types.MethodVal {
+				t.callMNames[safeIdent(snake(sel.Obj().Name()))] = true
+			}
+		}
+	}
+	return t.callMNames
+}
+
+func isMapOrSlice(n *types.Named) bool {
+	switch n.Underlying().(type) {
+	case *types.Map, *types.Slice:
+		return true
+	}
+	return false
 }

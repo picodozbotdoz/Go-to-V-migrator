@@ -159,7 +159,14 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 				return "", "", false
 			}
 		}
-		arg = "mut " + t.expr(e)
+		x := t.expr(e)
+		if strings.HasPrefix(x, "unsafe {") {
+			// V rejects `mut unsafe {...}`: bind the converted pointer first
+			tmp := t.tmp("jt")
+			t.pre = append(t.pre, "mut "+tmp+" := "+x)
+			x = tmp
+		}
+		arg = "mut " + x
 	}
 	return h, arg, true
 }
@@ -473,6 +480,9 @@ func (t *pkgT) embedFieldName(f *types.Var) string {
 	if _, isPtr := f.Type().(*types.Pointer); isPtr {
 		return t.objName(f)
 	}
+	if _, isSt := f.Type().Underlying().(*types.Struct); !isSt {
+		return t.objName(f) // only structs embed in V (any -> any_)
+	}
 	s := t.vType(f.Type())
 	if i := strings.LastIndex(s, "."); i >= 0 {
 		s = s[i+1:]
@@ -638,7 +648,7 @@ func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
 	if isNamedFrom(tt, "time", "Time") || isNamedFrom(tt, jsonPkg, "RawMessage") || isNamedFrom(tt, jsonPkg, "Number") {
 		return "", false // tiny special cases, kept inline
 	}
-	key := kind + ":" + types.TypeString(tt, nil)
+	key := kind + ":" + types.TypeString(tt, nil) + "|" + t.vType(tt) // (local types print alike)
 	if t.jsonHelpers == nil {
 		t.jsonHelpers = map[string]string{}
 	}
@@ -649,6 +659,14 @@ func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
 	t.jsonHelpers[key] = fn
 	t.addHelper(key, "")
 	vt := t.vType(tt)
+	if _, anon := tt.(*types.Struct); anon {
+		// an anonymous struct is hoisted per package (core.Anon1 and
+		// v1.Anon1 are one Go type): take any of them
+		fn0 := fn
+		fn = fn0 + "[T]"
+		defer func() { t.jsonHelpers[key] = fn0 }()
+		vt = "T"
+	}
 	body := &jw{t: t, ind: 1}
 	if kind == "jenc" {
 		t.jEncUnder(body, "v", tt)
@@ -657,7 +675,7 @@ func (t *pkgT) jsonHelper(kind string, tt types.Type) (string, bool) {
 		t.jDecUnder(body, "v", tt, "j")
 		t.helpers[key] = fmt.Sprintf("fn %s(mut v %s, j %s.JVal, mut st %s.DecState) {\n%s}\n", fn, vt, jmod, jmod, body.b.String())
 	}
-	return fn, true
+	return strings.TrimSuffix(fn, "[T]"), true
 }
 
 // jEncUnder encodes x by the rules of tt itself (marshalers, special
@@ -679,6 +697,12 @@ func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
 		if m, ok := jsonMethod(tt, "MarshalJSON", 0, 2); ok && t.isTranslatedObj(m) {
 			tmp := w.tmp("raw")
+			if _, ptrRecv := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); ptrRecv || t.mutRecvMethods[m] {
+				// a value receiver V declares mut (it writes its copy)
+				mc := w.tmp("mrecv")
+				w.p("mut %s := %s", mc, x)
+				x = mc
+			}
 			w.p("%s := %s.%s() or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", tmp, x, t.objName(m), jmod, vStrLit(jsonTypeName(tt)))
 			w.p("%s.compact(mut b, %s) or { return IError(&%s.MarshalerError{ type_name: %s, err_: err }) }", jmod, tmp, jmod, vStrLit(jsonTypeName(tt)))
 			return
@@ -1071,7 +1095,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.p("\t%s.clear()", lv)
 		if isByteElem(u.Elem()) {
 			w.p("} else if %s.kind == .string_ {", j)
-			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); %s }", lv, jmod, j, lv)
+			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); []u8{} }", lv, jmod, j)
 		}
 		w.p("} else if %s.kind == .array {", j)
 		w.ind++

@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 )
@@ -59,6 +60,7 @@ var translateStd = map[string]bool{
 	"encoding/hex":          true,
 	"bufio":                 true,
 	"encoding/base64":       true,
+	"encoding/base32":       true,
 	"hash/fnv":              true,
 	"net/url":               true,
 	"internal/saferio":      true,
@@ -89,9 +91,16 @@ var translateStd = map[string]bool{
 	"database/sql/driver":   true,
 	"flag":                  true,
 	"compress/gzip":         true,
+	"compress/zlib":         true,
+	"hash/adler32":          true,
+	"encoding/xml":          true,
+	"net/mail":              true,
 	"archive/tar":           true,
 	"encoding/csv":          true,
 	"image/color":           true,
+	"net/http/httptrace":    true,
+	"internal/nettrace":     true,
+	"net/http/cookiejar":    true,
 }
 
 // translateStdTree reports std packages translated from Go source as a
@@ -215,6 +224,10 @@ type Program struct {
 	copyParm       map[types.Object]bool
 	heapTypes      map[types.Object]bool
 	pruned         map[types.Object]bool // third-party declarations dropped by prune
+	anonOwners     map[*types.Struct]*types.Package
+	anonOwnerList  []*types.Struct
+	erasedTP       map[string]bool
+	boxed          map[*types.TypeName]uint8 // boxedTypes: 1 value, 2 pointer converted to an interface
 	prunedSpecs    map[ast.Node]bool
 	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
@@ -244,6 +257,7 @@ func Load(dir string) (*Program, error) {
 	p.ctxt.CgoEnabled = false
 	// Pure-Go variants of std packages that otherwise use assembly.
 	p.ctxt.BuildTags = append(p.ctxt.BuildTags, "purego", "math_big_pure_go")
+	p.ctxt.BuildTags = append(p.ctxt.BuildTags, BuildTags...)
 	bp, err := p.ctxt.ImportDir(abs, 0)
 	if err != nil {
 		return nil, err
@@ -455,6 +469,7 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		}
 		if pk.Mode == modeTranslate {
 			dropBlankImports(f)
+			p.wrapJSONFuncValues(f)
 		}
 		pk.Files = append(pk.Files, f)
 	}
@@ -489,6 +504,9 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 	}
 	return pk, nil
 }
+
+// BuildTags are extra build tags (go2v -tags), like go build -tags.
+var BuildTags []string
 
 // DropBlankImports lists import path prefixes whose blank imports
 // (`import _ "path"`, used for registration side effects) are removed
@@ -563,6 +581,65 @@ var overlayFiles = map[string]string{
 }
 
 var srcOverlays = map[string]string{
+	// a jar that stores nothing: the go_net_http shim client never
+	// consults Client.Jar
+	"net/http/cookiejar": `package cookiejar
+
+import (
+	"net/http"
+	"net/url"
+)
+
+type PublicSuffixList interface {
+	PublicSuffix(domain string) string
+	String() string
+}
+
+type Options struct {
+	PublicSuffixList PublicSuffixList
+}
+
+type Jar struct{ psList PublicSuffixList }
+
+func New(o *Options) (*Jar, error) {
+	j := &Jar{}
+	if o != nil {
+		j.psList = o.PublicSuffixList
+	}
+	return j, nil
+}
+
+func (j *Jar) Cookies(u *url.URL) []*http.Cookie { return nil }
+
+func (j *Jar) SetCookies(u *url.URL, cookies []*http.Cookie) {}
+`,
+	// telego's json switch: function variables set from json.Marshal in an
+	// init; go2v lowers json.Marshal per call site, so wrap the calls
+	"github.com/mymmrac/telego/internal/json": `package json
+
+import (
+	"encoding/json"
+
+	"github.com/valyala/fastjson"
+)
+
+type RawMessage = json.RawMessage
+
+var ParserPoll *fastjson.ParserPool
+
+func init() { ParserPoll = &fastjson.ParserPool{} }
+
+var (
+	Marshal   func(v any) ([]byte, error) = func(v any) ([]byte, error) { return json.Marshal(v) }
+	Unmarshal func(data []byte, v any) error = func(data []byte, v any) error { return json.Unmarshal(data, v) }
+)
+`,
+	// goroutine ids come from assembly (getg); V threads have none to read
+	"github.com/petermattis/goid": `package goid
+
+// Get returns the id of the calling goroutine (unavailable: always 1).
+func Get() int64 { return 1 }
+`,
 	// segmentio/encoding/json is an API-compatible fast encoding/json
 	"github.com/segmentio/encoding/json": `package json
 
@@ -590,3 +667,98 @@ func Marshal(v any) ([]byte, error) { return std.Marshal(v) }
 func Unmarshal(data []byte, v any) error { return std.Unmarshal(data, v) }
 `,
 }
+
+// jsonFuncLits are encoding/json functions as closures: go2v lowers json
+// calls per call site, so a function value (resty's `JSONMarshal:
+// json.Marshal`) becomes a literal that calls it.
+var jsonFuncLits = map[string]string{
+	"Marshal":       "func(v any) ([]byte, error) { return %s.Marshal(v) }",
+	"Unmarshal":     "func(data []byte, v any) error { return %s.Unmarshal(data, v) }",
+	"MarshalIndent": "func(v any, prefix, indent string) ([]byte, error) { return %s.MarshalIndent(v, prefix, indent) }",
+}
+
+func (p *Program) wrapJSONFuncValues(f *ast.File) {
+	local := ""
+	for _, im := range f.Imports {
+		if strings.Trim(im.Path.Value, "\"`") == "encoding/json" {
+			local = "json"
+			if im.Name != nil {
+				local = im.Name.Name
+			}
+		}
+	}
+	if local == "" || local == "_" || local == "." {
+		return
+	}
+	callee := map[ast.Expr]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if c, ok := n.(*ast.CallExpr); ok {
+			callee[ast.Unparen(c.Fun)] = true
+		}
+		return true
+	})
+	repl := func(e ast.Expr) ast.Expr {
+		sel, ok := e.(*ast.SelectorExpr)
+		if !ok || callee[sel] {
+			return nil
+		}
+		x, ok := sel.X.(*ast.Ident)
+		if !ok || x.Name != local || jsonFuncLits[sel.Sel.Name] == "" {
+			return nil
+		}
+		lit, err := parser.ParseExprFrom(p.Fset, "go2v_jsonfn.go", fmt.Sprintf(jsonFuncLits[sel.Sel.Name], local), 0)
+		if err != nil {
+			return nil
+		}
+		return lit
+	}
+	var walk func(v reflect.Value)
+	walk = func(v reflect.Value) {
+		switch v.Kind() {
+		case reflect.Ptr:
+			if !v.IsNil() && v.Elem().Kind() == reflect.Struct {
+				walk(v.Elem())
+			}
+		case reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem())
+			}
+		case reflect.Slice:
+			for i := 0; i < v.Len(); i++ {
+				el := v.Index(i)
+				if el.Type() == exprType && !el.IsNil() {
+					if r := repl(el.Interface().(ast.Expr)); r != nil {
+						el.Set(reflect.ValueOf(r))
+						continue
+					}
+				}
+				walk(el)
+			}
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				fv := v.Field(i)
+				if !fv.CanSet() {
+					continue
+				}
+				if fv.Type() == exprType && !fv.IsNil() {
+					if r := repl(fv.Interface().(ast.Expr)); r != nil {
+						fv.Set(reflect.ValueOf(r))
+						continue
+					}
+				}
+				if _, isObj := fv.Interface().(*ast.Object); isObj {
+					continue
+				}
+				if _, isScope := fv.Interface().(*ast.Scope); isScope {
+					continue
+				}
+				walk(fv)
+			}
+		}
+	}
+	for _, d := range f.Decls {
+		walk(reflect.ValueOf(d))
+	}
+}
+
+var exprType = reflect.TypeOf((*ast.Expr)(nil)).Elem()

@@ -3,6 +3,7 @@ module go2v
 
 import math
 import time
+import runtime
 import strings
 import os
 import rand
@@ -105,6 +106,17 @@ pub struct PMap[K, V] {
 pub mut:
 	keys map[string]K
 	vals map[string]V
+}
+
+// clone is maps.Clone on a PMap (a nil map stays nil).
+pub fn (m &PMap[K, V]) clone() &PMap[K, V] {
+	if isnil(m) {
+		return unsafe { m }
+	}
+	return &PMap[K, V]{
+		keys: m.keys.clone()
+		vals: m.vals.clone()
+	}
 }
 
 pub fn new_pmap[K, V]() &PMap[K, V] {
@@ -2568,8 +2580,9 @@ pub:
 	name string
 }
 
-pub fn func_for_pc(pc u64) &RuntimeFunc {
-	return unsafe { nil }
+pub fn func_for_pc(pc usize) &RuntimeFunc {
+	// no PC tables: an unnamed func (Go callers read .Name() unchecked)
+	return &RuntimeFunc{}
 }
 
 pub fn getwd() !string {
@@ -3398,6 +3411,12 @@ pub fn dup[T](x T) voidptr {
 	return unsafe { memdup(voidptr(&c), int(sizeof(T))) }
 }
 
+// load_as reads back a value go2v.dup stored behind p; the second argument
+// only names the type (generic interface parameters erased to voidptr).
+pub fn load_as[X](p voidptr, _ X) X {
+	return unsafe { *(&X(p)) }
+}
+
 // raw_zero is an all-zero-bytes T, for temps that are overwritten before
 // use (V cannot render a generic struct's `= none` field default).
 pub fn raw_zero[T]() T {
@@ -3798,4 +3817,82 @@ pub fn nil_chan_slot() voidptr {
 
 pub fn is_nil_chan(p voidptr) bool {
 	return p == unsafe { *(&voidptr(nil_chan_slot())) }
+}
+
+// block_forever implements Go's empty `select {}`.
+pub fn block_forever() {
+	for {
+		time.sleep(time.hour)
+	}
+}
+
+// SortInterface is sort.Interface.
+pub interface SortInterface {
+	len() int
+	less(i int, j int) bool
+mut:
+	swap(i int, j int)
+}
+
+// set_finalizer: runtime.SetFinalizer (finalizers never run under V's GC).
+pub fn set_finalizer() {}
+
+// BuildModule / BuildInfo: runtime/debug.Module and BuildInfo.
+pub struct BuildModule {
+pub mut:
+	path    string
+	version string
+	sum     string
+	replace &BuildModule = unsafe { nil }
+}
+
+pub struct BuildSetting {
+pub mut:
+	key   string
+	value string
+}
+
+pub struct BuildInfo {
+pub mut:
+	go_version string
+	path       string
+	main       BuildModule
+	deps       []&BuildModule
+	settings   []BuildSetting
+}
+
+// read_build_info: no module build info is embedded in V binaries.
+pub fn read_build_info() (&BuildInfo, bool) {
+	return unsafe { nil }, false
+}
+
+fn C.pthread_exit(retval voidptr)
+
+// goexit: runtime.Goexit (V threads cannot be unwound: the thread exits).
+pub fn goexit() {
+	C.pthread_exit(unsafe { nil })
+}
+
+// gomaxprocs: runtime.GOMAXPROCS (reports the CPU count; setting is a no-op).
+pub fn gomaxprocs(n int) int {
+	return runtime.nr_cpus()
+}
+
+pub fn num_cpu() int {
+	return runtime.nr_cpus()
+}
+
+// map_clone_t is maps.Clone of a type-parameter map (a V map alias or a
+// &PMap): V's m.clone() there binds the first instance's key/value types.
+pub fn map_clone_t[T](m T) T {
+	$if T is $pointer {
+		return m.clone()
+	} $else {
+		// (a map alias is not `$map` to V's comptime)
+		mut out := T{}
+		for k, v in m {
+			out[k] = v
+		}
+		return out
+	}
 }

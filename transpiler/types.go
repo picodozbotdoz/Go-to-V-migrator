@@ -20,23 +20,27 @@ var stdTypes = map[string]string{
 	// go:embed: valid in packages that declare an embed.FS variable, whose
 	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
 	// FileInfo and DirEntry are plain structs in the go2v module.
-	"embed.FS":          "Go2vEmbedFS",
-	"io/fs.FS":          "Go2vEmbedFS",
-	"io/fs.DirEntry":    "go2v.DirEntry",
-	"io/fs.FileInfo":    "go2v.FileInfo",
-	"io/fs.File":        "go2v.FsFile",
-	"io/fs.FileMode":    "u32",
-	"os.File":           "go2v.File",
-	"os.Root":           "go2v.Root",
-	"log.Logger":        "go_io.GoLogger",
-	"os.Process":        "go2v.OsProcess",
-	"os.Signal":         "go2v.OsSignal",
-	"sort.StringSlice":  "[]string",
-	"sort.IntSlice":     "[]int",
-	"sort.Float64Slice": "[]f64",
-	"fmt.Stringer":      "go2v.Stringer",
-	"runtime.Func":      "go2v.RuntimeFunc",
-	"runtime.Cleanup":   "go2v.RuntimeCleanup",
+	"embed.FS":                   "Go2vEmbedFS",
+	"io/fs.FS":                   "Go2vEmbedFS",
+	"io/fs.DirEntry":             "go2v.DirEntry",
+	"io/fs.FileInfo":             "go2v.FileInfo",
+	"io/fs.File":                 "go2v.FsFile",
+	"io/fs.FileMode":             "u32",
+	"os.File":                    "go2v.File",
+	"os.Root":                    "go2v.Root",
+	"log.Logger":                 "go_io.GoLogger",
+	"os.Process":                 "go2v.OsProcess",
+	"os.Signal":                  "go2v.OsSignal",
+	"sort.StringSlice":           "[]string",
+	"sort.IntSlice":              "[]int",
+	"sort.Float64Slice":          "[]f64",
+	"fmt.Stringer":               "go2v.Stringer",
+	"runtime.Func":               "go2v.RuntimeFunc",
+	"runtime.Cleanup":            "go2v.RuntimeCleanup",
+	"sort.Interface":             "go2v.SortInterface",
+	"runtime/debug.BuildInfo":    "go2v.BuildInfo",
+	"runtime/debug.Module":       "go2v.BuildModule",
+	"runtime/debug.BuildSetting": "go2v.BuildSetting",
 	// same method set as hash.Hash; V cannot convert between the two
 	"crypto/internal/fips140.Hash": "go_hash.Hash",
 }
@@ -55,6 +59,13 @@ func (t *pkgT) vType(tt types.Type) string {
 			// V passes an alias of a reference type by address to methods
 			// of the referenced struct, so named PMaps use the PMap type
 			return t.pmapType(pm)
+		}
+		if plainChanNamed(x) {
+			return t.vType(x.Underlying()) // V has no chan aliases
+		}
+		if genericNonStructRecv(x) {
+			// V has no generic fn/map/slice aliases: spell the type out
+			return t.vType(x.Underlying())
 		}
 		obj := x.Obj()
 		if obj.Pkg() == nil {
@@ -209,6 +220,17 @@ func (t *pkgT) anonType(tt types.Type) string {
 	key := tt.String() + localTypesKey(tt)
 	if n, ok := t.anon[key]; ok {
 		return n
+	}
+	if st, ok := tt.(*types.Struct); ok {
+		// a struct field's anonymous type belongs to the field's package:
+		// one V type (core.Anon1), not a copy per user package
+		if opk := t.prog.anonStructOwner(st); opk != nil && opk != t.pkg && t.reaches(opk) {
+			if ot := t.prog.pkgTOf(opk); ot != nil {
+				n := t.modRef(opk) + "." + ot.anonType(tt)
+				t.anon[key] = n
+				return n
+			}
+		}
 	}
 	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
 	var tps string
@@ -418,7 +440,7 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		}
 		return vt + "(" + z + ")"
 	case *types.Pointer:
-		if _, tp := types.Unalias(tt.Underlying().(*types.Pointer).Elem()).(*types.TypeParam); tp {
+		if el := types.Unalias(tt.Underlying().(*types.Pointer).Elem()); isTypeParam(el) || namedBasic(el) {
 			return "go2v.zero[" + t.vType(tt) + "]()" // V refuses &T(nil) when T is a string alias
 		}
 		return t.vType(tt) + "(unsafe { nil })"
@@ -448,6 +470,9 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 		if _, isPtr := u.Elem().Underlying().(*types.Pointer); isPtr && t.loweredArray(u) {
 			init = "init: unsafe { nil }" // see fieldDefault
 		}
+		if ea, ok := u.Elem().Underlying().(*types.Array); ok && ea.Len() > 0 && t.loweredArray(ea) {
+			init = "init: " + t.zeroValue(u.Elem()) // [N][M]T: each element is its own []T
+		}
 		if t.loweredArray(u) && u.Len() == 0 {
 			// a [0]T value is never nil: slicing it must give a non-nil slice
 			t.imports["go2v"] = true
@@ -460,7 +485,14 @@ func (t *pkgT) zeroValue(tt types.Type) string {
 			z := "[]" + t.elemType(u.Elem()) + fmt.Sprintf("{len: %d%s}", u.Len(), init)
 			if _, named := types.Unalias(tt).(*types.Named); named {
 				// keep the named type: its methods are not on []T
-				z = t.vType(tt) + "(" + z + ")"
+				vt := t.vType(tt)
+				if strings.Contains(vt, ".") {
+					// mod.Alias([]E{..}) trips V's parser: a helper converts
+					fn := "go2v_zero_" + mangle(vt)
+					t.addHelper(fn, "fn "+fn+"() "+vt+" {\n\treturn "+z+"\n}\n")
+					return fn + "()"
+				}
+				z = vt + "(" + z + ")"
 			}
 			return z
 		}
@@ -773,4 +805,134 @@ func (t *pkgT) arrayTermsLen(tp *types.TypeParam) (int, string) {
 		}
 	}
 	return n, elem
+}
+
+// anonStructOwner returns the translated package declaring a named struct
+// with a field of anonymous struct type st (directly or behind pointers
+// and containers).
+func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
+	if p.anonOwners == nil {
+		p.anonOwners = map[*types.Struct]*types.Package{}
+		unwrap := func(ft types.Type) types.Type {
+			for {
+				var next types.Type
+				switch x := ft.(type) {
+				case *types.Pointer:
+					next = x.Elem()
+				case *types.Slice:
+					next = x.Elem()
+				case *types.Array:
+					next = x.Elem()
+				case *types.Map:
+					next = x.Elem()
+				}
+				if next == nil {
+					break
+				}
+				ft = next
+			}
+			return ft
+		}
+		for _, pk := range p.Pkgs {
+			if pk.Mode != modeTranslate || pk.Types == nil {
+				continue
+			}
+			add := func(ft types.Type) {
+				if as, ok := unwrap(ft).(*types.Struct); ok && as.NumFields() > 0 {
+					if _, seen := p.anonOwners[as]; !seen {
+						p.anonOwners[as] = pk.Types
+						p.anonOwnerList = append(p.anonOwnerList, as)
+					}
+				}
+			}
+			sc := pk.Types.Scope()
+			for _, n := range sc.Names() {
+				tn, ok := sc.Lookup(n).(*types.TypeName)
+				if !ok {
+					continue
+				}
+				u, ok := tn.Type().Underlying().(*types.Struct)
+				if !ok {
+					// a named map/slice of an anonymous struct
+					// (event.OlmCiphertexts) owns its element type too
+					if _, isSt := tn.Type().Underlying().(*types.Struct); !isSt {
+						add(tn.Type().Underlying())
+					}
+					continue
+				}
+				for i := 0; i < u.NumFields(); i++ {
+					add(u.Field(i).Type())
+				}
+			}
+		}
+	}
+	if o, ok := p.anonOwners[st]; ok {
+		return o
+	}
+	// an identical literal spelled in another package (crypto's
+	// map[..]struct{...} for event.OlmCiphertexts) is the same Go type
+	for _, as := range p.anonOwnerList {
+		if types.Identical(as, st) {
+			return p.anonOwners[as] // callers check the import (cycles)
+		}
+	}
+	return nil
+}
+
+// plainChanNamed: a named channel type without methods. V allows no
+// aliases of chan types, so such types are spelled out at every use.
+func plainChanNamed(n *types.Named) bool {
+	if n.Obj().Pkg() == nil || n.NumMethods() > 0 {
+		return false
+	}
+	_, ok := n.Underlying().(*types.Chan)
+	return ok
+}
+
+// namedBasic: a named type over a basic type (V refuses &Alias(nil) for
+// those, e.g. a named string).
+func namedBasic(tt types.Type) bool {
+	n, ok := tt.(*types.Named)
+	if !ok {
+		return false
+	}
+	_, ok = n.Underlying().(*types.Basic)
+	return ok
+}
+
+// variadicElemV renders the element type of a variadic parameter. A named
+// non-generic fn type is spelled out: V reports interface implementations
+// mismatched when a variadic parameter uses a fn type alias of another
+// module (opt ...options.Option).
+func (t *pkgT) variadicElemV(el types.Type, spell bool) string {
+	if !spell {
+		return t.vType(el) // plain functions keep the alias (call sites match)
+	}
+	if n, ok := types.Unalias(el).(*types.Named); ok && n.TypeParams().Len() == 0 {
+		if _, isSig := n.Underlying().(*types.Signature); isSig {
+			return t.vType(n.Underlying())
+		}
+	}
+	return t.vType(el)
+}
+
+// reaches reports whether the package imports opk, directly or not.
+func (t *pkgT) reaches(opk *types.Package) bool {
+	seen := map[*types.Package]bool{}
+	var walk func(p *types.Package) bool
+	walk = func(p *types.Package) bool {
+		for _, ip := range p.Imports() {
+			if ip == opk {
+				return true
+			}
+			if !seen[ip] {
+				seen[ip] = true
+				if walk(ip) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(t.pkg)
 }

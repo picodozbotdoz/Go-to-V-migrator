@@ -280,3 +280,17 @@ pub fn compare[E](a []E, b []E) int {
 	}
 	return 0
 }
+
+// chunk is slices.Chunk (iter.Seq is lowered to a slice): views of s of
+// up to n elements each.
+pub fn chunk[E](s []E, n int) [][]E {
+	if n < 1 {
+		panic('cannot be less than 1')
+	}
+	mut out := [][]E{}
+	for i := 0; i < s.len; i += n {
+		end := if i + n < s.len { i + n } else { s.len }
+		out << s[i..end]
+	}
+	return out
+}

@@ -160,9 +160,8 @@ mut:
 }
 
 pub interface ReadSeekCloser {
-	Reader
-	Seeker
-	Closer
+	ReadSeeker // embedded whole so a ReadSeekCloser converts to io.ReadSeeker in V
+	ReadCloser // and to io.ReadCloser
 	// own method: V treats method-less interfaces as empty (implemented
 	// by every type in the program)
 mut:
@@ -179,9 +178,8 @@ mut:
 }
 
 pub interface ReadWriteSeeker {
-	Reader
+	ReadSeeker // converts to io.ReadSeeker in V
 	Writer
-	Seeker
 	// own method: V treats method-less interfaces as empty (implemented
 	// by every type in the program)
 mut:
@@ -624,20 +622,59 @@ pub fn (l &GoLogger) output(calldepth int, s string) ! {
 	w.write(line.bytes())!
 }
 
-pub fn (mut l GoLogger) print(s string) {
+pub fn (l &GoLogger) print(s string) {
 	l.output(2, s) or {}
 }
 
-pub fn (mut l GoLogger) set_output(w Writer) {
-	l.w = w
+// printf lets *log.Logger satisfy user interfaces with Printf (direct
+// calls are lowered to print by go2v).
+pub fn (l &GoLogger) printf(format string, args ...go2v.Any) {
+	l.output(2, go2v.sprintf(format, args)) or {}
 }
 
-pub fn (mut l GoLogger) set_prefix(p string) {
-	l.prefix = p
+fn sprint_args(args []go2v.Any, ln bool) string {
+	mut out := ''
+	for i, a in args {
+		is_str := a is string
+		if i > 0 && (ln || (!is_str && !(args[i - 1] is string))) {
+			out += ' '
+		}
+		out += go2v.sprintf('%v', [a])
+	}
+	return out
 }
 
-pub fn (mut l GoLogger) set_flags(f int) {
-	l.flag = f
+pub fn (l &GoLogger) print_(args ...go2v.Any) {
+	l.output(2, sprint_args(args, false)) or {}
+}
+
+pub fn (l &GoLogger) println_(args ...go2v.Any) {
+	l.output(2, sprint_args(args, true)) or {}
+}
+
+pub fn logger_fatal(l &GoLogger, s string) {
+	l.output(2, s) or {}
+	exit(1)
+}
+
+pub fn logger_panic(l &GoLogger, s string) {
+	l.output(2, s) or {}
+	panic(s)
+}
+
+pub fn (l &GoLogger) set_output(w Writer) {
+	mut ml := unsafe { l }
+	ml.w = w
+}
+
+pub fn (l &GoLogger) set_prefix(p string) {
+	mut ml := unsafe { l }
+	ml.prefix = p
+}
+
+pub fn (l &GoLogger) set_flags(f int) {
+	mut ml := unsafe { l }
+	ml.flag = f
 }
 
 pub fn (l &GoLogger) writer() Writer {

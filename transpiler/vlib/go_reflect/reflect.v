@@ -102,6 +102,21 @@ pub mut:
 	// call0 calls an exported zero-argument method by name on the value
 	// at p (none: no such method); results are boxed
 	call0     fn (voidptr, string) ?[]go2v.Any = unsafe { nil }
+	// generated descriptors set rtd (the module dispatcher) and the *_id
+	// fields instead of the fn fields; register builds the fn fields
+	rtd          RtDispatch = unsafe { nil }
+	zero_fn_id   int
+	to_any_id    int
+	from_any_id  int
+	map_len_id   int
+	map_get_id   int
+	map_set_id   int
+	map_del_id   int
+	map_keys_id  int
+	map_new_id   int
+	iface_get_id int
+	iface_set_id int
+	call0_id     int
 	ptr_to    int // index of the pointer type *T when registered
 	slice_of  int // index of []T when registered
 }
@@ -109,8 +124,84 @@ pub mut:
 __global type_registry = map[int]&RType{}
 __global type_by_name = map[string]&RType{}
 
+// RtRes carries a dispatcher result.
+pub struct RtRes {
+pub:
+	any  go2v.Any = go2v.Any(go2v.Nil{})
+	n    int
+	b    bool
+	ptrs []voidptr
+	anys []go2v.Any
+	ok   bool
+}
+
+pub type RtDispatch = fn (int, voidptr, voidptr, voidptr, go2v.Any, string) RtRes
+
+fn bind_rtd(d &RType) {
+	rtd := d.rtd
+	mut m := unsafe { d }
+	nil_any := go2v.Any(go2v.Nil{})
+	if d.zero_fn_id != 0 {
+		id := d.zero_fn_id
+		m.zero_fn = fn [rtd, id, nil_any] (p voidptr) { rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '') }
+	}
+	if d.to_any_id != 0 {
+		id := d.to_any_id
+		m.to_any = fn [rtd, id, nil_any] (p voidptr) go2v.Any { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').any }
+	}
+	if d.from_any_id != 0 {
+		id := d.from_any_id
+		m.from_any = fn [rtd, id] (a go2v.Any, p voidptr) { rtd(id, p, unsafe { nil }, unsafe { nil }, a, '') }
+	}
+	if d.map_len_id != 0 {
+		id := d.map_len_id
+		m.map_len = fn [rtd, id, nil_any] (p voidptr) int { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').n }
+	}
+	if d.map_get_id != 0 {
+		id := d.map_get_id
+		m.map_get = fn [rtd, id, nil_any] (p voidptr, q voidptr, r voidptr) bool { return rtd(id, p, q, r, nil_any, '').b }
+	}
+	if d.map_set_id != 0 {
+		id := d.map_set_id
+		m.map_set = fn [rtd, id, nil_any] (p voidptr, q voidptr, r voidptr) { rtd(id, p, q, r, nil_any, '') }
+	}
+	if d.map_del_id != 0 {
+		id := d.map_del_id
+		m.map_del = fn [rtd, id, nil_any] (p voidptr, q voidptr) { rtd(id, p, q, unsafe { nil }, nil_any, '') }
+	}
+	if d.map_keys_id != 0 {
+		id := d.map_keys_id
+		m.map_keys = fn [rtd, id, nil_any] (p voidptr) []voidptr { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').ptrs }
+	}
+	if d.map_new_id != 0 {
+		id := d.map_new_id
+		m.map_new = fn [rtd, id, nil_any] (p voidptr) { rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '') }
+	}
+	if d.iface_get_id != 0 {
+		id := d.iface_get_id
+		m.iface_get = fn [rtd, id, nil_any] (p voidptr) go2v.Any { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').any }
+	}
+	if d.iface_set_id != 0 {
+		id := d.iface_set_id
+		m.iface_set = fn [rtd, id] (p voidptr, a go2v.Any) bool { return rtd(id, p, unsafe { nil }, unsafe { nil }, a, '').b }
+	}
+	if d.call0_id != 0 {
+		id := d.call0_id
+		m.call0 = fn [rtd, id, nil_any] (p voidptr, s string) ?[]go2v.Any {
+			r := rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, s)
+			if !r.ok {
+				return none
+			}
+			return r.anys
+		}
+	}
+}
+
 // register records d (first registration of an index wins).
 pub fn register(d &RType) {
+	if d.rtd != unsafe { nil } {
+		bind_rtd(d)
+	}
 	if d.idx != 0 && d.idx !in type_registry {
 		type_registry[d.idx] = d
 	}
@@ -1570,6 +1661,7 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 	unsafe {
 		match d.kind {
 			k_bool { *(&bool(p)) = go2v.unbox[bool](a) }
+			k_func { *(&go2v.FnVal(p)) = go2v.unbox[go2v.FnVal](a) }
 			k_int { *(&int(p)) = go2v.unbox[int](a) }
 			k_int8 { *(&i8(p)) = go2v.unbox[i8](a) }
 			k_int16 { *(&i16(p)) = go2v.unbox[i16](a) }
@@ -1661,6 +1753,14 @@ fn init() {
 		to_any:    fn (p voidptr) go2v.Any {
 			return load[go2v.Any](p)
 		}
+	})
+	// error: reflect.TypeOf((*error)(nil)).Elem()
+	register(&RType{
+		kind:  k_interface
+		idx:   typeof[IError]().idx
+		name_: 'error'
+		str_:  'error'
+		size:  int(sizeof(IError))
 	})
 }
 
@@ -1972,4 +2072,10 @@ pub fn (v Value) seq() fn (fn (Value) bool) {
 			}
 		}
 	}
+}
+
+// make_func is not supported (no runtime code generation); it is reached
+// only when httptrace composes two hooks of the same ClientTrace field.
+pub fn make_func(typ Type, f fn ([]Value) []Value) Value {
+	panic('reflect.MakeFunc is not supported')
 }

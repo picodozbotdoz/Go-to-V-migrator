@@ -404,12 +404,15 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 		return "go2v.Any(go2v.FnVal{p: voidptr(" + s + ")})"
 	}
 	if cvt := t.boxWrap(st, s); cvt != "" {
-		return "go2v.Any(" + cvt + ")"
+		return anyWrap(cvt)
 	}
 	if t.vType(st) == "rune" {
 		return "go2v.Any(i32(" + s + "))"
 	}
-	return "go2v.Any(" + s + ")"
+	if _, isTP := st.(*types.TypeParam); !isTP && types.IsInterface(st) && isIdentLike(s) {
+		return "go2v.Any(" + s + ")" // see nilface: no generic pany for interfaces
+	}
+	return anyWrap(s)
 }
 
 // unsafeWrap wraps s in unsafe{} unless it already holds one (V rejects
@@ -430,7 +433,10 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 	vt := t.vType(tt)
 	var b strings.Builder
 	kind := reflectKind(tt)
-	f := func(format string, a ...any) { b.WriteString(fmt.Sprintf("\t\t"+format+"\n", a...)) }
+	n0 := t.rtFnN
+	f := func(format string, a ...any) {
+		b.WriteString("\t\t" + t.liftRTFn(fmt.Sprintf(format, a...)) + "\n")
+	}
 	b.WriteString("go_reflect.register(&go_reflect.RType{\n")
 	f("kind: go_reflect.Kind(%d)", kind)
 	f("idx: %s", t.idxOf(tt))
@@ -482,7 +488,7 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 			kt, et := t.vType(pm.Key()), t.vType(pm.Elem())
 			zero := t.zeroValue(pm.Elem())
 			f("map_len: fn (m voidptr) int { mm := go_reflect.load[%s](m)\n\t\t\treturn mm.len() }", vt)
-			f("map_get: fn (m voidptr, k voidptr, o voidptr) bool { mm := go_reflect.load[%s](m)\n\t\t\tval, ok := mm.lookup(go_reflect.load[%s](k), %s)\n\t\t\tif ok { go_reflect.store[%s](o, val) }\n\t\t\treturn ok }", vt, kt, zero, et)
+			f("map_get: fn (m voidptr, k voidptr, o voidptr) bool { mm := go_reflect.load[%s](m)\n\t\t\tgo2v_val, go2v_ok := mm.lookup(go_reflect.load[%s](k), %s)\n\t\t\tif go2v_ok { go_reflect.store[%s](o, go2v_val) }\n\t\t\treturn go2v_ok }", vt, kt, zero, et)
 			f("map_set: fn (m voidptr, k voidptr, v voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tif isnil(mm) { mm = %s\n\t\t\t\tgo_reflect.store[%s](m, mm) }\n\t\t\tmm.set(go_reflect.load[%s](k), go_reflect.load[%s](v)) }", vt, t.pmapNew(pm), vt, kt, et)
 			f("map_del: fn (m voidptr, k voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm.delete(go_reflect.load[%s](k)) }", vt, kt)
 			f("map_keys: fn (m voidptr) []voidptr { mm := go_reflect.load[%s](m)\n\t\t\tmut out := []voidptr{}\n\t\t\tfor k in mm.key_list() { kp := unsafe { malloc(int(sizeof(%s))) }\n\t\t\t\tgo_reflect.store[%s](kp, k)\n\t\t\t\tout << kp }\n\t\t\treturn out }", vt, kt, kt)
@@ -595,6 +601,9 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 			f("to_any: fn (p voidptr) go2v.Any { v := go_reflect.load[%s](p)\n\t\t\treturn %s }", vt, unsafeWrap(t.anyFrom("v", tt)))
 			f("from_any: fn (a go2v.Any, p voidptr) { go_reflect.store[%s](p, %s) }", vt, t.ifaceExtract("a", anyT, tt))
 		}
+	}
+	if t.rtFnN > n0 {
+		b.WriteString("\t\trtd: go2v_rtd\n")
 	}
 	b.WriteString("\t})")
 	t.imports["go_reflect"] = true
@@ -761,4 +770,96 @@ func (t *pkgT) promotedViaStructs(base types.Type, idx []int) bool {
 		cur = ft
 	}
 	return true
+}
+
+// liftRTFn turns a descriptor field `name: fn (params) ret { body }` into a
+// reference to a top-level function. V gives every fn literal a type of its
+// own, and the full picoclaw build has ~55k descriptor closures, which
+// overflows V's 65535-type table; named functions share one fn type per
+// signature. (The closures capture nothing.)
+func (t *pkgT) liftRTFn(line string) string {
+	k := strings.Index(line, ": fn (")
+	if k < 0 || strings.ContainsAny(line[:k], " ({") {
+		return line
+	}
+	po := k + len(": fn ")
+	pc := matchClose(line, po, '(', ')')
+	if pc < 0 {
+		return line
+	}
+	bo := strings.IndexByte(line[pc:], '{')
+	if bo < 0 {
+		return line
+	}
+	bo += pc
+	bc := matchClose(line, bo, '{', '}')
+	if bc != len(line)-1 {
+		return line
+	}
+	field := line[:k]
+	if _, ok := rtDispArgs[field]; !ok {
+		return line
+	}
+	t.rtFnN++
+	name := fmt.Sprintf("go2v_rt%d", t.rtFnN)
+	t.hoisted = append(t.hoisted, "fn "+name+line[po:])
+	t.rtFields = append(t.rtFields, field)
+	return fmt.Sprintf("%s_id: %d", field, t.rtFnN)
+}
+
+// rtDispArgs maps a descriptor fn field to the call of its lifted function
+// inside the module dispatcher and how the result is boxed in RtRes.
+var rtDispArgs = map[string][2]string{
+	"zero_fn":   {"p", ""},
+	"to_any":    {"p", "any"},
+	"from_any":  {"a, p", ""},
+	"map_len":   {"p", "n"},
+	"map_get":   {"p, q, r", "b"},
+	"map_set":   {"p, q, r", ""},
+	"map_del":   {"p, q", ""},
+	"map_keys":  {"p", "ptrs"},
+	"map_new":   {"p", ""},
+	"iface_get": {"p", "any"},
+	"iface_set": {"p, a", "b"},
+	"call0":     {"p, s", "call"},
+}
+
+// rtDispatcher is the module's single descriptor dispatcher. Referencing a
+// named V function as a value also registers a fn type per function, so
+// descriptors carry ids and one dispatcher per module; go_reflect.register
+// builds the per-field closures from it.
+func (t *pkgT) rtDispatcher() string {
+	var b strings.Builder
+	b.WriteString("fn go2v_rtd(go2v_rid int, p voidptr, q voidptr, r voidptr, a go2v.Any, s string) go_reflect.RtRes {\n\tmatch go2v_rid {\n")
+	for i, f := range t.rtFields {
+		d := rtDispArgs[f]
+		call := fmt.Sprintf("go2v_rt%d(%s)", i+1, d[0])
+		switch d[1] {
+		case "":
+			fmt.Fprintf(&b, "\t\t%d { %s }\n", i+1, call)
+		case "call":
+			fmt.Fprintf(&b, "\t\t%d { if x := %s { return go_reflect.RtRes{anys: x, ok: true} } }\n", i+1, call)
+		default:
+			fmt.Fprintf(&b, "\t\t%d { return go_reflect.RtRes{%s: %s} }\n", i+1, d[1], call)
+		}
+	}
+	b.WriteString("\t\telse {}\n\t}\n\treturn go_reflect.RtRes{}\n}\n")
+	return b.String()
+}
+
+// anyWrap boxes s as go2v.Any. V's parser reads the element type of an
+// array literal inside `mod.Type(...)` as mod-qualified (go2v.u8), so array
+// literals go through the generic go2v.pany instead.
+func anyWrap(s string) string {
+	if strings.HasPrefix(s, "[") {
+		return "go2v.pany(" + s + ")"
+	}
+	if isIdentLike(s) && !strings.Contains(s, ".") && s != "true" && s != "false" {
+		// a for-in value variable cannot be boxed directly (V: "might be
+		// stored on stack"); unsafe lets V box it (as a heap copy). (A
+		// generic pany here made ~22k instances, which V's unused-code
+		// pass walks quadratically.)
+		return "go2v.Any(unsafe { " + s + " })"
+	}
+	return "go2v.Any(" + s + ")"
 }

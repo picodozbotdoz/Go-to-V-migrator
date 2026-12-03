@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"fmt"
+	"go/ast"
 	"go/types"
 	"strings"
 )
@@ -165,10 +166,21 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	// through embedded fields, so the wrapper satisfies every interface
 	// *W satisfies
 	ms := types.NewMethodSet(types.NewPointer(nt))
+	// Go's Unpack and a promoted unpack are one V name: keep the shallowest
+	minDepth := map[string]int{}
+	for i := 0; i < ms.Len(); i++ {
+		vn := owner.objName(ms.At(i).Obj())
+		if d, ok := minDepth[vn]; !ok || len(ms.At(i).Index()) < d {
+			minDepth[vn] = len(ms.At(i).Index())
+		}
+	}
 	for i := 0; i < ms.Len(); i++ {
 		sel := ms.At(i)
 		m, ok := sel.Obj().(*types.Func)
 		if !ok {
+			continue
+		}
+		if len(sel.Index()) > minDepth[owner.objName(m)] {
 			continue
 		}
 		if inRequester && !m.Exported() {
@@ -186,9 +198,13 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if owner.shimIfaceLacks(m) {
 			continue // not declared by the shim interface
 		}
+		mappedPromo := false
 		if rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named); ok && rn.Obj().Pkg() != nil && rn.Obj().Pkg() != opk {
 			if _, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
-				continue // promoted from a template-mapped type (bytes.Buffer)
+				if fwdMappedBodies[t.stdMethodKey(m)] == "" {
+					continue // promoted from a template-mapped type (bytes.Buffer)
+				}
+				mappedPromo = true // the struct has a forwarder (fwdMappedBodies)
 			}
 		}
 		sig := m.Type().(*types.Signature)
@@ -203,6 +219,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 		// embedding path from W to the method's receiver
 		path := []string{"b.p"}
+		lastPtr := false
 		var cur types.Type = nt
 		broken := false
 		for _, d := range sel.Index()[:len(sel.Index())-1] {
@@ -214,11 +231,29 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			f := st2.Field(d)
 			path = append(path, owner.objName(f))
 			cur = f.Type()
+			lastPtr = false
 			if p2, pok := cur.(*types.Pointer); pok {
 				cur = p2.Elem()
+				lastPtr = true
 			}
 		}
 		if broken {
+			continue
+		}
+		if mappedPromo {
+			// inline the struct forwarder's template (fwdMappedBodies)
+			val := strings.Join(path, ".")
+			if lastPtr {
+				val = "(*" + val + ")"
+			}
+			body := strings.ReplaceAll(strings.ReplaceAll(fwdMappedBodies[owner.stdMethodKey(m)], "$r", strings.Join(path, ".")), "$v", val)
+			for i, a := range splitArgs(args) {
+				body = strings.ReplaceAll(body, fmt.Sprintf("$%d", i), strings.TrimPrefix(a, "mut "))
+			}
+			b.WriteString("fn (mut b " + stripMod(name) + gen + ") " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n" + strings.Join(pre, "\n") + "\n\t" + body + "\n}\n")
+			if isStringMethod(m) {
+				b.WriteString("fn (b " + stripMod(name) + gen + ") go2v_stringer() {}\n")
+			}
 			continue
 		}
 		ret := ""
@@ -317,7 +352,7 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 		variadic := sig.Variadic() && i == sig.Params().Len()-1
 		ty := t.paramVType(v.Type())
 		if variadic {
-			ty = "..." + t.vType(v.Type().(*types.Slice).Elem())
+			ty = "..." + t.variadicElemV(v.Type().(*types.Slice).Elem(), true)
 		}
 		// positional names: Go's may shadow modules the helpers file
 		// imports (html, session, tools), and a and A both snake to a
@@ -356,6 +391,13 @@ func (t *pkgT) forwardParams(sig *types.Signature, recvName string, m *types.Fun
 			arg = mut + cp
 		} else {
 			arg = mut + nm
+		}
+		if m != nil && mut == "" && !variadic && erasableTP(v.Type()) && t.prog.erasedTPMethod(m.Name()) {
+			// generic interface method parameter erased to voidptr
+			// (erasedTPParam): load the typed value back
+			ty = "voidptr"
+			arg = "go2v.load_as(" + nm + ", " + t.typedDummy(v.Type()) + ")"
+			t.imports["go2v"] = true
 		}
 		taken[nm] = true
 		if variadic {
@@ -761,11 +803,17 @@ func (t *pkgT) emitAnonForwarders(vt string, st *types.Struct) {
 		if t.skippedStdMethod(m) || t.shimIfaceLacks(m) {
 			continue
 		}
+		if strings.HasPrefix(t.stdMethodKey(m), "bytes.Buffer.") && fwdMappedBodies[t.stdMethodKey(m)] == "" {
+			continue // no V form for this promoted std method
+		}
 		t.emitForwarder(vt, st, m, idx)
 	}
 }
 
 func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int) {
+	if k := t.stdMethodKey(m); strings.HasPrefix(k, "bytes.Buffer.") && fwdMappedBodies[k] == "" {
+		return // no V form for this promoted bytes.Buffer method
+	}
 	key := "fwd_" + vt + "_" + t.objName(m)
 	if _, done := t.helpers[key]; done {
 		return
@@ -784,6 +832,7 @@ func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int)
 	}
 	// the embedding path to the promoted method, re-checked defensively
 	path := []string{fwdRecv}
+	lastPtr := false
 	var cur types.Type = nt
 	for _, d := range idx[:len(idx)-1] {
 		st2, ok2 := cur.Underlying().(*types.Struct)
@@ -793,11 +842,33 @@ func (t *pkgT) emitForwarder(vt string, nt types.Type, m *types.Func, idx []int)
 		f := st2.Field(d)
 		path = append(path, t.objName(f))
 		cur = f.Type()
+		lastPtr = false
 		if p, okp := cur.(*types.Pointer); okp {
 			cur = p.Elem()
+			lastPtr = true
 		}
 	}
+	if strings.HasPrefix(t.stdMethodKey(m), "bytes.Buffer.") {
+		if tpl := fwdMappedBodies[t.stdMethodKey(m)]; tpl != "" {
+			val := strings.Join(path, ".")
+			if lastPtr {
+				val = "(*" + val + ")"
+			}
+			body := strings.ReplaceAll(strings.ReplaceAll(tpl, "$r", strings.Join(path, ".")), "$v", val)
+			for i, a := range splitArgs(args) {
+				body = strings.ReplaceAll(body, fmt.Sprintf("$%d", i), strings.TrimPrefix(a, "mut "))
+			}
+			pub := ""
+			if m.Exported() {
+				pub = "pub "
+			}
+			t.helpers[key] = fmt.Sprintf("%sfn (mut %s %s) %s(%s)%s {\n\t%s\n}\n", pub, fwdRecv, vt, t.objName(m), params, t.resultString(sig), body)
+			return
+		}
+	}
+	t.fwdLastPtr = lastPtr
 	call := t.fwdCall(path, m, args)
+	t.fwdLastPtr = false
 	ret := ""
 	if sig.Results().Len() > 0 {
 		ret = "return "
@@ -915,6 +986,20 @@ func (t *pkgT) emitShimMarkerForwarders(nt *types.Named) {
 func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
 	fname, isPM := t.pmapMethodFunc(m)
 	if !isPM {
+		if tpl := t.stdMethodTemplate(m); tpl != "" {
+			val := strings.Join(path, ".")
+			if t.fwdLastPtr {
+				val = "(*" + val + ")"
+			}
+			out := strings.ReplaceAll(strings.ReplaceAll(tpl, "$r", strings.Join(path, ".")), "$v", val)
+			as := splitArgs(args)
+			for i := len(as) - 1; i >= 0; i-- {
+				out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), as[i])
+			}
+			if !strings.Contains(out, "$") {
+				return out
+			}
+		}
 		return strings.Join(path, ".") + "." + t.objName(m) + "(" + args + ")"
 	}
 	if m.Pkg() != t.pkg {
@@ -928,4 +1013,162 @@ func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
 		r += ", " + args
 	}
 	return fname + "(" + r + ")"
+}
+
+// stdMethodTemplate returns the stdMethods template of a std method m.
+func (t *pkgT) stdMethodTemplate(m *types.Func) string {
+	sig, ok := m.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || m.Pkg() == nil {
+		return ""
+	}
+	n, ok := derefType(sig.Recv().Type()).(*types.Named)
+	if !ok {
+		return ""
+	}
+	return stdMethods[m.Pkg().Path()+"."+n.Obj().Name()+"."+m.Name()]
+}
+
+// splitArgs splits a rendered argument list at top-level commas.
+func splitArgs(args string) []string {
+	if strings.TrimSpace(args) == "" {
+		return nil
+	}
+	var out []string
+	depth, start := 0, 0
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.TrimSpace(args[start:i]))
+				start = i + 1
+			}
+		}
+	}
+	return append(out, strings.TrimSpace(args[start:]))
+}
+
+// stdMethodKey is "pkg/path.Type.Method" for a method of a named std type.
+func (t *pkgT) stdMethodKey(m *types.Func) string {
+	sig, ok := m.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil || m.Pkg() == nil {
+		return ""
+	}
+	n, ok := derefType(sig.Recv().Type()).(*types.Named)
+	if !ok {
+		return ""
+	}
+	return m.Pkg().Path() + "." + n.Obj().Name() + "." + m.Name()
+}
+
+// fwdMappedBodies are forwarder bodies for methods promoted from embedded
+// mapped std types (struct{ *bytes.Buffer }); $r is the embedded field,
+// $v its value form, $N the parameters. Other promoted methods of mapped
+// types get no forwarder.
+var fwdMappedBodies = map[string]string{
+	"bytes.Buffer.Len":         "return $r.len",
+	"bytes.Buffer.Cap":         "return $r.cap",
+	"bytes.Buffer.Available":   "return $r.cap - $r.len",
+	"bytes.Buffer.Bytes":       "return $v[0..$v.len]",
+	"bytes.Buffer.String":      "return $r.bytestr()",
+	"bytes.Buffer.Reset":       "$r.clear()",
+	"bytes.Buffer.ReadByte":    "return go_bytes.builder_read_byte(mut $v)",
+	"bytes.Buffer.Read":        "return go_bytes.builder_read(mut $v, mut $0)",
+	"bytes.Buffer.Next":        "return go_bytes.builder_next(mut $v, $0)",
+	"bytes.Buffer.ReadBytes":   "return go_bytes.builder_read_bytes(mut $v, $0)",
+	"bytes.Buffer.ReadString":  "return go_bytes.builder_read_string(mut $v, $0)",
+	"bytes.Buffer.Write":       "return $r.write($0)",
+	"bytes.Buffer.WriteString": "$r.write_string($0)\n\treturn $0.len",
+	"bytes.Buffer.WriteByte":   "$r.write_u8($0)",
+	"bytes.Buffer.WriteTo":     "return go_bytes.builder_write_to(mut $v, $0)",
+	"bytes.Buffer.ReadFrom":    "return go_bytes.builder_read_from(mut $v, $0)",
+}
+
+// erasedTPMethod: some generic interface of the program declares a method
+// of this name with a parameter mentioning its type parameters. V copies
+// such parameter types of a generic interface shallowly, so every instance
+// sees the first instance's types (RowIter[T].Iter(func(T) bool)); go2v
+// declares those parameters voidptr and passes heap copies (go2v.dup).
+func (p *Program) erasedTPMethod(name string) bool {
+	if p.erasedTP == nil {
+		p.erasedTP = map[string]bool{}
+		for _, pk := range p.Pkgs {
+			if pk.Types == nil {
+				continue
+			}
+			sc := pk.Types.Scope()
+			for _, n := range sc.Names() {
+				tn, ok := sc.Lookup(n).(*types.TypeName)
+				if !ok {
+					continue
+				}
+				nt, ok := tn.Type().(*types.Named)
+				if !ok || nt.TypeParams().Len() == 0 {
+					continue
+				}
+				it, ok := nt.Underlying().(*types.Interface)
+				if !ok {
+					continue
+				}
+				for i := 0; i < it.NumMethods(); i++ {
+					sig := it.Method(i).Type().(*types.Signature)
+					for j := 0; j < sig.Params().Len(); j++ {
+						if erasableTP(sig.Params().At(j).Type()) {
+							p.erasedTP[it.Method(i).Name()] = true
+						}
+					}
+				}
+			}
+		}
+	}
+	return p.erasedTP[name]
+}
+
+// erasedTPArg: argument i of call c goes to an erased generic interface
+// parameter (see erasedTPMethod).
+func (t *pkgT) erasedTPArg(c *ast.CallExpr, i int) bool {
+	f := calleeFunc(t.info, c)
+	if f == nil {
+		return false
+	}
+	sig := f.Type().(*types.Signature)
+	if sig.Recv() == nil || !types.IsInterface(sig.Recv().Type()) {
+		return false
+	}
+	nt, ok := types.Unalias(derefType(sig.Recv().Type())).(*types.Named)
+	if !ok || (nt.TypeArgs().Len() == 0 && nt.TypeParams().Len() == 0) {
+		return false
+	}
+	osig := f.Origin().Type().(*types.Signature)
+	if i >= osig.Params().Len() || (osig.Variadic() && i >= osig.Params().Len()-1) {
+		return false
+	}
+	return erasableTP(osig.Params().At(i).Type())
+}
+
+// erasableTP: a fn-typed parameter mentioning type parameters (the case
+// V's shallow copy breaks; other type-param parameters keep their types).
+func erasableTP(tt types.Type) bool {
+	_, isSig := tt.Underlying().(*types.Signature)
+	return isSig && hasTypeParam(tt)
+}
+
+// typedDummy is a V expression of type tt used only for its type
+// (go2v.load_as): a panicking closure for fn types, else the zero value.
+func (t *pkgT) typedDummy(tt types.Type) string {
+	if sig, ok := tt.Underlying().(*types.Signature); ok {
+		var ps []string
+		for i := 0; i < sig.Params().Len(); i++ {
+			ps = append(ps, "_ "+t.paramVType(sig.Params().At(i).Type()))
+		}
+		gen := ""
+		if tps := typeParamNames(tt); len(tps) > 0 {
+			gen = "[" + strings.Join(dedupe(tps), ", ") + "] "
+		}
+		return "fn " + gen + "(" + strings.Join(ps, ", ") + ")" + t.resultString(sig) + " { panic('') }"
+	}
+	return t.zeroValue(tt)
 }

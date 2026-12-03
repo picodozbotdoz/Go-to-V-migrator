@@ -52,8 +52,14 @@ func (t *pkgT) implementerTypes(iface *types.Interface) (ts []*types.Named, ptr 
 				continue
 			}
 			if iface.Empty() {
-				ts, ptr = append(ts, named), append(ptr, false)
-				ts, ptr = append(ts, named), append(ptr, true)
+				// only the forms the program ever boxes (boxedTypes)
+				bx := t.prog.boxedTypes()[tn]
+				if bx&1 != 0 {
+					ts, ptr = append(ts, named), append(ptr, false)
+				}
+				if bx&2 != 0 {
+					ts, ptr = append(ts, named), append(ptr, true)
+				}
 				continue
 			}
 			if implementsV(named, iface) {
@@ -215,6 +221,17 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 		t.imports["go2v"] = true
 		return "go2v.unbox_from[" + cv + "](" + subj + ")"
 	}
+	if strings.HasPrefix(cv, "fn ") && strings.HasSuffix(cv, ")") {
+		// `[A, fn (T)]`: V wants a return type before `]` (one type
+		// argument parses)
+		if sv == "go2v.Any" {
+			t.imports["go2v"] = true
+			return "go2v.unbox_from[" + cv + "](" + subj + ")"
+		}
+		if !hasTypeParam(ct) {
+			cv = t.elemType(ct)
+		}
+	}
 	if strings.HasPrefix(cv, "&") {
 		// a reference type (&go2v.PMap...) is held by its pointer
 		return "go2v.unref2[" + sv + ", " + cv[1:] + "](" + subj + ")"
@@ -355,7 +372,12 @@ func (t *pkgT) ifaceHookInits() []string {
 					extract = "unsafe { " + bn + "{p: " + extract + "} }"
 				}
 			}
-			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn [%s(%s)]\n\t}\n", t.ifaceTest("x", h.st, c), iv, extract))
+			conv := iv + "(" + extract + ")"
+			if _, isPtr := c.(*types.Pointer); isErrorType(h.ct) && !isPtr {
+				// non-struct error types live in IError through their ErrBox
+				conv = t.toError(extract, c)
+			}
+			body.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn [%s]\n\t}\n", t.ifaceTest("x", h.st, c), conv))
 		}
 		t.addHelper(fn, fmt.Sprintf("fn %s(x %s) []%s {\n%s\treturn []%s{}\n}\n", fn, sv, iv, body.String(), iv))
 		lines = append(lines, h.owner.vpkg.VMod+"."+h.helper+"_register("+fn+")")

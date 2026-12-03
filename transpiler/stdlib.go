@@ -23,6 +23,8 @@ var stdValues = map[string]string{
 	"io/fs.ErrNotExist":     "go2v.err_not_exist",
 	"os.ErrClosed":          "go2v.err_closed",
 	"io/fs.ErrClosed":       "go2v.err_closed",
+	"net/http.NoBody":       "go_net_http.no_body()",
+	"net.ErrClosed":         "go2v.err_closed",
 	"os.ErrExist":           "go2v.err_exist",
 	"io/fs.ErrExist":        "go2v.err_exist",
 	"os.ErrInvalid":         "go2v.err_invalid",
@@ -136,6 +138,11 @@ var stdFuncs = map[string]string{
 	"runtime.Stack":                    "go2v.runtime_stack($0, $1)",
 	"runtime.Callers":                  "go2v.callers($0, $1)",
 	"runtime.KeepAlive":                "go2v.keep_alive($0)",
+	"runtime.Goexit":                   "go2v.goexit()",
+	"runtime.GOMAXPROCS":               "go2v.gomaxprocs($0)",
+	"runtime.NumCPU":                   "go2v.num_cpu()",
+	"runtime.SetFinalizer":             "go2v.set_finalizer()",
+	"runtime/debug.ReadBuildInfo":      "go2v.read_build_info()",
 	"runtime.FuncForPC":                "go2v.func_for_pc($0)",
 	"runtime.AddCleanup":               "go2v.add_cleanup()",
 	"runtime.LockOSThread":             "go2v.lock_os_thread()",
@@ -274,7 +281,7 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			// reflect.TypeOf((*T)(nil)): V boxes a nil &T into an interface
 			// as T (and T may be a type parameter): build the pointer type
 			if pt, ok := t.typeOf(cv).(*types.Pointer); ok && t.info.Types[cv.Fun].IsType() {
-				if _, isTP := pt.Elem().(*types.TypeParam); isTP || !types.IsInterface(pt.Elem()) {
+				if _, isTP := pt.Elem().(*types.TypeParam); isTP || !types.IsInterface(pt.Elem()) || isEmptyIface(pt.Elem()) || isErrorType(pt.Elem()) {
 					t.imports["go_reflect"] = true
 					return "go_reflect.pointer_to(go_reflect.type_of_idx(" + t.fieldIdx(pt.Elem()) + "))", true
 				}
@@ -289,6 +296,12 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
 			t.imports["go2v"] = true
 			return "go2v.pmap_clone(" + t.expr(c.Args[0]) + ")", true
+		}
+		if tp, ok := t.typeOf(c.Args[0]).(*types.TypeParam); ok {
+			if mt := tpMapCore(tp); mt != nil {
+				t.imports["go2v"] = true
+				return "go2v.map_clone_t[" + t.vType(tp) + "](" + t.expr(c.Args[0]) + ")", true
+			}
 		}
 	case "maps.Copy":
 		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
@@ -319,13 +332,13 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 		return t.sprintf(c, c.Args[0], c.Args[1:]), true
 	case "fmt.Appendf":
 		t.imports["go2v"] = true
-		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintf(c, c.Args[1], c.Args[2:]) + ")", true
+		return "go2v.append_str(" + t.valueExpr(c.Args[0], types.NewSlice(types.Typ[types.Byte]), false) + ", " + t.sprintf(c, c.Args[1], c.Args[2:]) + ")", true
 	case "fmt.Append":
 		t.imports["go2v"] = true
-		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintC(c, c.Args[1:], false) + ")", true
+		return "go2v.append_str(" + t.valueExpr(c.Args[0], types.NewSlice(types.Typ[types.Byte]), false) + ", " + t.sprintC(c, c.Args[1:], false) + ")", true
 	case "fmt.Appendln":
 		t.imports["go2v"] = true
-		return "go2v.append_str(" + t.expr(c.Args[0]) + ", " + t.sprintC(c, c.Args[1:], true) + " + '\\n')", true
+		return "go2v.append_str(" + t.valueExpr(c.Args[0], types.NewSlice(types.Typ[types.Byte]), false) + ", " + t.sprintC(c, c.Args[1:], true) + " + '\\n')", true
 	case "log.Printf", "log.Fatalf", "log.Panicf":
 		return t.logCall(key, t.sprintf(c, c.Args[0], c.Args[1:])), true
 	case "log.Println", "log.Fatalln", "log.Panicln":
@@ -668,6 +681,8 @@ var stdMethods = map[string]string{
 	"bytes.Buffer.Len":                       "$r.len",
 	"bytes.Buffer.WriteRune":                 "$r.write_rune($0)",
 	"bytes.Buffer.Write":                     "$r.write($0) or { 0 }",
+	"bytes.Buffer.Available":                 "($r.cap - $r.len)",
+	"bytes.Buffer.Next":                      "go_bytes.builder_next(mut $v, $0)",
 	"bytes.Buffer.Truncate":                  "$r.go_back_to($0)",
 	"bytes.Buffer.Bytes":                     "$v[0..$v.len]",
 	"bytes.Buffer.Reset":                     "$r.clear()",
@@ -726,19 +741,21 @@ var stdMethods = map[string]string{
 	"os.Process.Kill":          "$r.kill()",
 	"os.Process.Release":       "$r.release()",
 	// (Go 1.24's os.FileInfo is an alias of io/fs.FileInfo)
-	"io/fs.FileInfo.IsDir":     "$r.is_dir()",
-	"io/fs.FileInfo.Size":      "$r.size",
-	"strings.Replacer.Replace": "$r.replace($0)",
-	"os.File.Name":             "$r.name()",
-	"os.File.Fd":               "$r.fd()",
-	"os.File.Close":            "$r.close()",
-	"os.File.Sync":             "$r.sync()",
-	"os.File.Chmod":            "$r.chmod(u32($0))",
-	"os.File.Write":            "$r.write($0)",
-	"os.File.WriteString":      "$r.write_string($0)",
-	"os.File.Read":             "$r.read(mut $0)",
-	"os.File.Seek":             "$r.seek($0, $1)",
-	"embed.FS.ReadFile":        "$r.read_file($0)",
+	"io/fs.FileInfo.IsDir":         "$r.is_dir()",
+	"io/fs.FileInfo.Size":          "$r.size",
+	"strings.Replacer.Replace":     "$r.replace($0)",
+	"strings.Replacer.WriteString": "go_io.write_string($0, $r.replace($1)) or { 0 }",
+	"os.File.Name":                 "$r.name()",
+	"os.File.ReadFrom":             "go_io.copy_(go_io.Writer($r), $0)",
+	"os.File.Fd":                   "$r.fd()",
+	"os.File.Close":                "$r.close()",
+	"os.File.Sync":                 "$r.sync()",
+	"os.File.Chmod":                "$r.chmod(u32($0))",
+	"os.File.Write":                "$r.write($0)",
+	"os.File.WriteString":          "$r.write_string($0)",
+	"os.File.Read":                 "$r.read(mut $0)",
+	"os.File.Seek":                 "$r.seek($0, $1)",
+	"embed.FS.ReadFile":            "$r.read_file($0)",
 }
 
 func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.CallExpr) (string, bool) {
@@ -755,6 +772,30 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 		}
 	}
 	key := named.Obj().Pkg().Path() + "." + named.Obj().Name() + "." + m.Name()
+	if named.Obj().Pkg().Path() == "log" && named.Obj().Name() == "Logger" && len(s.Index()) == 1 {
+		// (*log.Logger).Printf & co: format here, print through the logger
+		recv := t.expr(sel.X)
+		var msg string
+		switch m.Name() {
+		case "Printf", "Fatalf", "Panicf":
+			msg = t.sprintf(c, c.Args[0], c.Args[1:])
+		case "Println", "Fatalln", "Panicln":
+			msg = t.sprintC(c, c.Args, true)
+		case "Print", "Fatal", "Panic":
+			msg = t.sprintC(c, c.Args, false)
+		}
+		if msg != "" {
+			switch {
+			case strings.HasPrefix(m.Name(), "Fatal"):
+				t.imports["go_io"] = true
+				return "go_io.logger_fatal(" + recv + ", " + msg + ")", true
+			case strings.HasPrefix(m.Name(), "Panic"):
+				t.imports["go_io"] = true
+				return "go_io.logger_panic(" + recv + ", " + msg + ")", true
+			}
+			return recv + ".print(" + msg + ")", true
+		}
+	}
 	tmpl, ok := stdMethods[key]
 	if !ok {
 		if t.isMapped(named.Obj().Pkg().Path()) {
@@ -1051,7 +1092,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		// pointer-to-struct field, or slice/array element (&sl[i]).
 		target := ast.Unparen(ptr.X)
 		switch target.(type) {
-		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr:
+		case *ast.Ident, *ast.SelectorExpr, *ast.IndexExpr, *ast.CompositeLit:
 		default:
 			t.warn(c, "errors.As target must be a variable, field or index expression")
 			return "", false
@@ -1059,6 +1100,14 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		tt := t.typeOf(target)
 		if tt == nil {
 			return "", false
+		}
+		tgtS := ""
+		if _, lit := target.(*ast.CompositeLit); lit {
+			// errors.As(err, &T{}): a type test into a throwaway value
+			tgtS = t.tmp("ast")
+			t.pre = append(t.pre, "mut "+tgtS+" := "+t.expr(target))
+		} else {
+			tgtS = t.expr(target)
 		}
 		v := t.tmp("asv")
 		okv := t.tmp("asok")
@@ -1070,7 +1119,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 					"mut "+okv+" := false",
 					"for "+nd+" in go_errors.tree("+errArg(0)+") {",
 					"\tif "+t.ifaceTest(nd, errNamedType, tt)+" {",
-					"\t\t"+t.expr(target)+" = "+t.ifaceExtract(nd, errNamedType, tt),
+					"\t\t"+tgtS+" = "+t.ifaceExtract(nd, errNamedType, tt),
 					"\t\t"+okv+" = true",
 					"\t\tbreak",
 					"\t}",
@@ -1084,7 +1133,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 				v+" := "+errArg(0),
 				okv+" := "+v+" !is none",
 				"if "+okv+" {",
-				t.expr(target)+" = "+v,
+				tgtS+" = "+v,
 				"}",
 			)
 			return okv, true
@@ -1100,7 +1149,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 				v+" := go_errors.as_["+box+"]("+errArg(0)+")",
 				okv+" := "+v+" != none",
 				"if "+okv+" {",
-				t.expr(target)+" = ("+v+" or { "+box+"{} }).v",
+				tgtS+" = ("+v+" or { "+box+"{} }).v",
 				"}",
 			)
 			return okv, true
@@ -1109,7 +1158,7 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		t.pre = append(t.pre,
 			v+" := go_errors.as_["+t.vType(tt)+"]("+errArg(0)+")",
 			okv+" := "+v+" != none",
-			t.expr(target)+" = "+v+" or { "+t.expr(target)+" }",
+			tgtS+" = "+v+" or { "+tgtS+" }",
 		)
 		return okv, true
 	}
@@ -1199,4 +1248,22 @@ fn go2v_wrap_err1(msg string, part IError) IError {
 func isStringBasic(tt types.Type) bool {
 	b, ok := tt.Underlying().(*types.Basic)
 	return ok && b.Info()&types.IsString != 0
+}
+
+// tpMapCore returns the map type a type parameter is constrained to (~map[K]V).
+func tpMapCore(tp *types.TypeParam) *types.Map {
+	it, ok := tp.Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		e := it.EmbeddedType(i)
+		if u, ok := e.(*types.Union); ok && u.Len() == 1 {
+			e = u.Term(0).Type()
+		}
+		if m, ok := e.Underlying().(*types.Map); ok {
+			return m
+		}
+	}
+	return nil
 }
