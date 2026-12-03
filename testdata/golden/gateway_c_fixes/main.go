@@ -10,6 +10,23 @@ import (
 
 func CloneMap[M ~map[K]V, K comparable, V any](m M) M { return maps.Clone(m) }
 
+type ExecErrs []string
+
+func (e ExecErrs) Error() string { return "exec: " + strings.Join(e, ",") }
+
+type execResp struct{ Errs ExecErrs }
+
+func execute(fail bool) error {
+	r := execResp{}
+	if fail {
+		r.Errs = ExecErrs{"a", "b"}
+	}
+	if r.Errs != nil {
+		return &r.Errs
+	}
+	return nil
+}
+
 type FeatMap map[string]int
 
 type LevelMap map[int]string
@@ -103,6 +120,7 @@ func sortHeaders(hs [][2]string) {
 }
 
 func main() {
+	fmt.Println(execute(true), execute(false) == nil)
 	fm := CloneMap(FeatMap{"x": 1})
 	lm := CloneMap(LevelMap{2: "y"})
 	fmt.Println(fm["x"], lm[2])

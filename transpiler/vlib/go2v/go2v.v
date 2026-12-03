@@ -3885,13 +3885,14 @@ pub fn num_cpu() int {
 // map_clone_t is maps.Clone of a type-parameter map (a V map alias or a
 // &PMap): V's m.clone() there binds the first instance's key/value types.
 pub fn map_clone_t[T](m T) T {
-	$if T is $map {
+	$if T is $pointer {
+		return m.clone()
+	} $else {
+		// (a map alias is not `$map` to V's comptime)
 		mut out := T{}
 		for k, v in m {
 			out[k] = v
 		}
 		return out
-	} $else {
-		return m.clone()
 	}
 }

@@ -1088,7 +1088,27 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("}")
 			t.p("")
 		}
+		if st, ok := named.Underlying().(*types.Struct); ok && tparams == "" && hasIfaceField(st) &&
+			types.Implements(named, types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
+			if obj, _, _ := types.LookupFieldOrMethod(named, true, named.Obj().Pkg(), "String"); obj == nil {
+				// V's auto str() of a struct with an interface field can
+				// call an interface str it never generated: print as Go does
+				t.p("pub fn (e %s) str() string {", name)
+				t.p("\treturn e.msg()")
+				t.p("}")
+				t.p("")
+			}
+		}
 	}
+}
+
+func hasIfaceField(st *types.Struct) bool {
+	for i := 0; i < st.NumFields(); i++ {
+		if types.IsInterface(st.Field(i).Type()) {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *pkgT) implementsError(named *types.Named) bool {
@@ -2527,6 +2547,12 @@ func (t *pkgT) errBoxOf(ty types.Type) (string, bool) {
 func (t *pkgT) toError(v string, from types.Type) string {
 	if box, ok := t.errBoxOf(from); ok {
 		return "IError(" + box + "{v: " + v + "})"
+	}
+	if p, ok := from.(*types.Pointer); ok {
+		if box, ok := t.errBoxOf(p.Elem()); ok {
+			// *T of a non-struct error type: box the value it points to
+			return "IError(" + box + "{v: unsafe { *(" + v + ") }})"
+		}
 	}
 	return "IError(" + v + ")"
 }
