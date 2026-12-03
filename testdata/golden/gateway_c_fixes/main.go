@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"reflect"
 	"strings"
 )
 
@@ -143,7 +144,12 @@ func sortHeaders(hs [][2]string) {
 	}
 }
 
+var ifaceType = reflect.TypeOf((*interface{})(nil)).Elem()
+
+var errType = reflect.TypeOf((*error)(nil)).Elem()
+
 func main() {
+	fmt.Println(ifaceType.Kind(), errType.Kind(), errType.Name())
 	fmt.Println(execute(true), execute(false) == nil)
 	fmt.Println(readAll(strings.NewReader("gzip")))
 	fm := CloneMap(FeatMap{"x": 1})

@@ -1753,6 +1753,14 @@ fn init() {
 			return load[go2v.Any](p)
 		}
 	})
+	// error: reflect.TypeOf((*error)(nil)).Elem()
+	register(&RType{
+		kind:  k_interface
+		idx:   typeof[IError]().idx
+		name_: 'error'
+		str_:  'error'
+		size:  int(sizeof(IError))
+	})
 }
 
 // link_types resolves cross-references once every module registered.

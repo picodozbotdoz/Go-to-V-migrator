@@ -281,7 +281,7 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			// reflect.TypeOf((*T)(nil)): V boxes a nil &T into an interface
 			// as T (and T may be a type parameter): build the pointer type
 			if pt, ok := t.typeOf(cv).(*types.Pointer); ok && t.info.Types[cv.Fun].IsType() {
-				if _, isTP := pt.Elem().(*types.TypeParam); isTP || !types.IsInterface(pt.Elem()) {
+				if _, isTP := pt.Elem().(*types.TypeParam); isTP || !types.IsInterface(pt.Elem()) || isEmptyIface(pt.Elem()) || isErrorType(pt.Elem()) {
 					t.imports["go_reflect"] = true
 					return "go_reflect.pointer_to(go_reflect.type_of_idx(" + t.fieldIdx(pt.Elem()) + "))", true
 				}
