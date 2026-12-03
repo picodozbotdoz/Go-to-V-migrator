@@ -1089,7 +1089,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("")
 		}
 		if st, ok := named.Underlying().(*types.Struct); ok && tparams == "" && hasIfaceField(st) &&
-			types.Implements(named, types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
+			types.Implements(types.NewPointer(named), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
 			if obj, _, _ := types.LookupFieldOrMethod(named, true, named.Obj().Pkg(), "String"); obj == nil {
 				// V's auto str() of a struct with an interface field can
 				// call an interface str it never generated: print as Go does

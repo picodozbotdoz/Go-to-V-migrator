@@ -856,8 +856,10 @@ func anyWrap(s string) string {
 	}
 	if isIdentLike(s) && !strings.Contains(s, ".") && s != "true" && s != "false" {
 		// a for-in value variable cannot be boxed directly (V: "might be
-		// stored on stack"); through a generic parameter it is copied
-		return "go2v.pany(" + s + ")"
+		// stored on stack"); unsafe lets V box it (as a heap copy). (A
+		// generic pany here made ~22k instances, which V's unused-code
+		// pass walks quadratically.)
+		return "go2v.Any(unsafe { " + s + " })"
 	}
 	return "go2v.Any(" + s + ")"
 }
