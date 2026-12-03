@@ -42,7 +42,8 @@ func (p *Program) monoIdx() *monoIndex {
 		if pk.Info == nil {
 			continue
 		}
-		for id, inst := range pk.Info.Instances {
+		for _, id := range sortedInstanceIDs(pk.Info) {
+			inst := pk.Info.Instances[id]
 			obj := pk.Info.Uses[id]
 			if obj == nil {
 				obj = pk.Info.Defs[id]
@@ -522,4 +523,15 @@ func (t *pkgT) typeVisible(tt types.Type) bool {
 	}
 	visit(tt)
 	return ok
+}
+
+// sortedInstanceIDs returns the identifiers of info.Instances in source
+// order, so instance-driven output does not depend on map iteration.
+func sortedInstanceIDs(info *types.Info) []*ast.Ident {
+	ids := make([]*ast.Ident, 0, len(info.Instances))
+	for id := range info.Instances {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i].Pos() < ids[j].Pos() })
+	return ids
 }
