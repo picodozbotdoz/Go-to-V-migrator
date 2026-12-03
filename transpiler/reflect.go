@@ -488,7 +488,7 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 			kt, et := t.vType(pm.Key()), t.vType(pm.Elem())
 			zero := t.zeroValue(pm.Elem())
 			f("map_len: fn (m voidptr) int { mm := go_reflect.load[%s](m)\n\t\t\treturn mm.len() }", vt)
-			f("map_get: fn (m voidptr, k voidptr, o voidptr) bool { mm := go_reflect.load[%s](m)\n\t\t\tval, ok := mm.lookup(go_reflect.load[%s](k), %s)\n\t\t\tif ok { go_reflect.store[%s](o, val) }\n\t\t\treturn ok }", vt, kt, zero, et)
+			f("map_get: fn (m voidptr, k voidptr, o voidptr) bool { mm := go_reflect.load[%s](m)\n\t\t\tgo2v_val, go2v_ok := mm.lookup(go_reflect.load[%s](k), %s)\n\t\t\tif go2v_ok { go_reflect.store[%s](o, go2v_val) }\n\t\t\treturn go2v_ok }", vt, kt, zero, et)
 			f("map_set: fn (m voidptr, k voidptr, v voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tif isnil(mm) { mm = %s\n\t\t\t\tgo_reflect.store[%s](m, mm) }\n\t\t\tmm.set(go_reflect.load[%s](k), go_reflect.load[%s](v)) }", vt, t.pmapNew(pm), vt, kt, et)
 			f("map_del: fn (m voidptr, k voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm.delete(go_reflect.load[%s](k)) }", vt, kt)
 			f("map_keys: fn (m voidptr) []voidptr { mm := go_reflect.load[%s](m)\n\t\t\tmut out := []voidptr{}\n\t\t\tfor k in mm.key_list() { kp := unsafe { malloc(int(sizeof(%s))) }\n\t\t\t\tgo_reflect.store[%s](kp, k)\n\t\t\t\tout << kp }\n\t\t\treturn out }", vt, kt, kt)

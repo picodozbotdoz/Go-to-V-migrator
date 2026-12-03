@@ -55,6 +55,7 @@ type pkgT struct {
 	fwdLastPtr      bool                    // fwdCall: the embedded field reached is a pointer
 	derefStructCopy bool                    // emitting the RHS of *p = *q
 	impVMods        map[string]bool         // V module names of the imports (importedVMods)
+	inlineConsts bool // render named constants as literals (fixed-array globals)
 	callMNames      map[string]bool         // calledMethodNames
 	eraseTP         bool                    // render type-param params as voidptr (erasedTPParam)
 	retAddr         map[*ast.UnaryExpr]bool // `return &f` in closures (emitReturn)
@@ -1078,7 +1079,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("")
 	}
 	if named != nil && t.implementsError(named) {
-		if _, isStruct := named.Underlying().(*types.Struct); isStruct || true {
+		// non-struct error types reach IError through their ErrBox: with
+		// code() too V would list them among IError's variants (bad C)
+		if !t.needsErrBox(named) {
 			recv := "_"
 			t.p("fn (%s %s%s) code() int {", recv, name, tparams)
 			t.p("\treturn 0")
@@ -1583,8 +1586,10 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 			val = v
 		} else if len(vs.Values) == len(vs.Names) {
 			t.globalCtx = t.globals[obj] // pre statements go to its init helper
+			_, t.inlineConsts = obj.Type().Underlying().(*types.Array)
 			val = t.exprTo(vs.Values[i], obj.Type())
 			t.globalCtx = false
+			t.inlineConsts = false
 		} else if len(vs.Values) == 0 {
 			val = t.zeroValue(obj.Type())
 		} else if tu, ok := t.typeOf(vs.Values[0]).(*types.Tuple); ok && len(vs.Values) == 1 && tu.Len() == len(vs.Names) {
@@ -3122,14 +3127,21 @@ func (t *pkgT) zeroArgs(im, m *types.Func) (string, bool) {
 	return strings.Join(as, ", "), true
 }
 
-// fixedOfDyn reports whether ty is a fixed array: V puts fixed-array consts
-// in a static C initializer, which rejects slices, maps and other consts.
+// fixedOfDyn reports whether ty is a fixed array whose elements hold slices
+// or maps (heap values V cannot put in a static C initializer).
 func fixedOfDyn(ty types.Type) bool {
 	a, ok := ty.Underlying().(*types.Array)
 	if !ok {
 		return false
 	}
-	// (elements naming other consts are not C constants either)
-	_ = a
-	return true
+	for e := a.Elem(); ; {
+		switch u := e.Underlying().(type) {
+		case *types.Slice, *types.Map:
+			return true
+		case *types.Array:
+			e = u.Elem()
+			continue
+		}
+		return false
+	}
 }

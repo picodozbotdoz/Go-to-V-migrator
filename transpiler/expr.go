@@ -610,6 +610,10 @@ func (t *pkgT) ident(x *ast.Ident) string {
 		return "unsafe { nil }"
 	case *types.Const:
 		tv := t.info.Types[x]
+		if t.inlineConsts && tv.Value != nil && tv.Type != nil {
+			// a fixed-array global's C initializer must be constant
+			return t.constLit(tv.Value, tv.Type)
+		}
 		if o.Pkg() == t.pkg && o.Parent() == t.pkg.Scope() && isUntyped(o.Type()) && tv.Type != nil &&
 			t.vType(tv.Type) == t.vType(types.Default(o.Type())) {
 			if _, named := tv.Type.(*types.Named); !named {

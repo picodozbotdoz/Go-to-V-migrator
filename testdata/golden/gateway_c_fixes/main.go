@@ -4,8 +4,15 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 )
+
+func CloneMap[M ~map[K]V, K comparable, V any](m M) M { return maps.Clone(m) }
+
+type FeatMap map[string]int
+
+type LevelMap map[int]string
 
 type Key interface{ Name() string }
 
@@ -96,6 +103,9 @@ func sortHeaders(hs [][2]string) {
 }
 
 func main() {
+	fm := CloneMap(FeatMap{"x": 1})
+	lm := CloneMap(LevelMap{2: "y"})
+	fmt.Println(fm["x"], lm[2])
 	hs := [][2]string{{"b", "2"}, {"c", "3"}, {"a", "1"}}
 	sortHeaders(hs)
 	fmt.Println(hs)

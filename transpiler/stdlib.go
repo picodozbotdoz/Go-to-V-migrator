@@ -297,6 +297,12 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			t.imports["go2v"] = true
 			return "go2v.pmap_clone(" + t.expr(c.Args[0]) + ")", true
 		}
+		if tp, ok := t.typeOf(c.Args[0]).(*types.TypeParam); ok {
+			if mt := tpMapCore(tp); mt != nil {
+				t.imports["go2v"] = true
+				return "go2v.map_clone_t[" + t.vType(tp) + "](" + t.expr(c.Args[0]) + ")", true
+			}
+		}
 	case "maps.Copy":
 		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
 			if _, pm2 := t.isPMap(t.typeOf(c.Args[1])); pm2 {
@@ -1242,4 +1248,22 @@ fn go2v_wrap_err1(msg string, part IError) IError {
 func isStringBasic(tt types.Type) bool {
 	b, ok := tt.Underlying().(*types.Basic)
 	return ok && b.Info()&types.IsString != 0
+}
+
+// tpMapCore returns the map type a type parameter is constrained to (~map[K]V).
+func tpMapCore(tp *types.TypeParam) *types.Map {
+	it, ok := tp.Underlying().(*types.Interface)
+	if !ok {
+		return nil
+	}
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		e := it.EmbeddedType(i)
+		if u, ok := e.(*types.Union); ok && u.Len() == 1 {
+			e = u.Term(0).Type()
+		}
+		if m, ok := e.Underlying().(*types.Map); ok {
+			return m
+		}
+	}
+	return nil
 }
