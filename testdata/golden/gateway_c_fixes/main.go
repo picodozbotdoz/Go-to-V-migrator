@@ -4,6 +4,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"strings"
 )
@@ -25,6 +26,29 @@ func execute(fail bool) error {
 		return &r.Errs
 	}
 	return nil
+}
+
+type upper struct{ s string }
+
+func (u *upper) Read(p []byte) (int, error) { return copy(p, strings.ToUpper(u.s)), nil }
+
+func wrap(r io.Reader) (*upper, error) {
+	b := make([]byte, 8)
+	n, _ := r.Read(b)
+	return &upper{string(b[:n])}, nil
+}
+
+func readAll(r io.Reader) string {
+	var err error
+	r, err = wrap(r)
+	if err != nil {
+		return err.Error()
+	}
+	b := make([]byte, 8)
+	n, _ := r.Read(b)
+	var a any = r
+	_, isUp := a.(*upper)
+	return fmt.Sprint(string(b[:n]), isUp)
 }
 
 type FeatMap map[string]int
@@ -121,6 +145,7 @@ func sortHeaders(hs [][2]string) {
 
 func main() {
 	fmt.Println(execute(true), execute(false) == nil)
+	fmt.Println(readAll(strings.NewReader("gzip")))
 	fm := CloneMap(FeatMap{"x": 1})
 	lm := CloneMap(LevelMap{2: "y"})
 	fmt.Println(fm["x"], lm[2])

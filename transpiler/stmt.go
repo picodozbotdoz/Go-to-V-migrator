@@ -999,6 +999,9 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		t.emitTupleAssignErrV(vals, c+orBlock, define, pos)
 		return
 	}
+	if t.ifaceResultStore(vals, call, c+orBlock, define) {
+		return
+	}
 	t.emitTupleAssign(vals, c+orBlock, define)
 }
 
@@ -1141,7 +1144,33 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 			define = false
 		}
 	}
+	if t.ifaceResultStore(vals, call, rhs, define) {
+		return
+	}
 	t.emitTupleAssign(vals, rhs, define)
+}
+
+// ifaceResultStore renders x, err = f() storing f's concrete result into an
+// interface x: converted through a temp (pointers go in their box), or V
+// stores the raw pointer and lists it among the interface's variants.
+func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, define bool) bool {
+	tu, ok := t.typeOf(call).(*types.Tuple)
+	if len(vals) != 1 || !ok || tu.Len() != 2 || define && t.isNewDef(vals[0]) {
+		return false
+	}
+	lt, rt := t.typeOf(vals[0]), tu.At(0).Type()
+	if lt == nil || !types.IsInterface(lt) || types.IsInterface(rt) {
+		return false
+	}
+	tmp := t.tmp("cr")
+	t.p("%s := %s", tmp, rhs)
+	id := ast.NewIdent(tmp)
+	v := types.NewVar(call.Pos(), t.pkg, tmp, rt)
+	t.info.Uses[id] = v
+	t.info.Types[id] = types.TypeAndValue{Type: rt}
+	t.nm.names[v] = tmp
+	t.emitStore(vals[0], t.valueExpr(id, lt, false))
+	return true
 }
 
 // ---- return ----
