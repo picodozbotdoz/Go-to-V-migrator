@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 )
@@ -191,4 +192,60 @@ func (p *Program) boxedTypes() map[*types.TypeName]uint8 {
 		}
 	}
 	return p.boxed
+}
+
+// methodByNameNames returns the method names that translated code passes to
+// reflect.Value.MethodByName, the only users of the per-type call0 method
+// stubs; all is true when some use has a computed name or goes through
+// Method(i). call0 stubs only cover these names: on the full picoclaw build
+// stubs for every zero-argument method were most of the reflect code.
+func (p *Program) methodByNameNames() (map[string]bool, bool) {
+	if p.mbnNames != nil {
+		return p.mbnNames, p.mbnAll
+	}
+	p.mbnNames = map[string]bool{}
+	for _, pk := range p.Pkgs {
+		if pk.Mode != modeTranslate || pk.Info == nil {
+			continue
+		}
+		info := pk.Info
+		fullName := func(id *ast.Ident) string {
+			if fn, ok := info.Uses[id].(*types.Func); ok {
+				return fn.FullName()
+			}
+			return ""
+		}
+		for _, f := range pk.Files {
+			constSel := map[*ast.SelectorExpr]bool{}
+			ast.Inspect(f, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok || len(call.Args) != 1 {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok || fullName(sel.Sel) != "(reflect.Value).MethodByName" {
+					return true
+				}
+				if tv, ok := info.Types[call.Args[0]]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+					p.mbnNames[constant.StringVal(tv.Value)] = true
+					constSel[sel] = true
+				}
+				return true
+			})
+			ast.Inspect(f, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok {
+					switch fullName(sel.Sel) {
+					case "(reflect.Value).Method", "(reflect.Type).Method", "(reflect.Type).MethodByName":
+						p.mbnAll = true
+					case "(reflect.Value).MethodByName":
+						if !constSel[sel] {
+							p.mbnAll = true
+						}
+					}
+				}
+				return true
+			})
+		}
+	}
+	return p.mbnNames, p.mbnAll
 }

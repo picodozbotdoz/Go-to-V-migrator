@@ -496,7 +496,10 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 		}
 	case *types.Struct:
 		if t.translatedLayout(tt) && u.NumFields() > 0 {
-			b.WriteString("\t\tfields: [\n")
+			// one packed string and one int array per struct instead of an
+			// RField literal per field: the literals were most of the init code
+			var packed strings.Builder
+			var nums []string
 			for i := 0; i < u.NumFields(); i++ {
 				fl := u.Field(i)
 				vname := t.objName(fl)
@@ -520,10 +523,14 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 					// V renames C keywords (_v_class) but __offsetof does not
 					off = "(fn () int { z := " + vt + "{}\n\t\t\t\treturn int(u64(unsafe { voidptr(&z." + vname + ") }) - u64(unsafe { voidptr(&z) }))  }())"
 				}
-				b.WriteString(fmt.Sprintf("\t\t\tgo_reflect.RField{name: %s, pkg_path: %s, typ: %s, offset: %s, tag: %s, embedded: %v},\n",
-					vQuote(fl.Name()), vQuote(pp), t.fieldIdx(fl.Type()), off, vQuote(u.Tag(i)), fl.Embedded()))
+				emb := "0"
+				if fl.Embedded() {
+					emb = "1"
+				}
+				packed.WriteString(fl.Name() + "\x1f" + pp + "\x1f" + u.Tag(i) + "\x1f" + emb + "\x1e")
+				nums = append(nums, t.fieldIdx(fl.Type()), off)
 			}
-			b.WriteString("\t\t]\n")
+			b.WriteString(fmt.Sprintf("\t\tfields: go_reflect.fields_of(%s, [%s])\n", vQuote(packed.String()), strings.Join(nums, ", ")))
 		}
 	}
 	// exported methods
@@ -667,9 +674,10 @@ func (t *pkgT) reflectCall0(tt types.Type, vt string, f func(string, ...any)) {
 	}
 	mset := types.NewMethodSet(tt)
 	var cases []string
+	want, all := t.prog.methodByNameNames()
 	for i := 0; i < mset.Len(); i++ {
 		m, ok := mset.At(i).Obj().(*types.Func)
-		if !ok || !m.Exported() {
+		if !ok || !m.Exported() || (!all && !want[m.Name()]) {
 			continue
 		}
 		sig := m.Type().(*types.Signature)

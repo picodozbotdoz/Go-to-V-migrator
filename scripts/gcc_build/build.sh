@@ -4,7 +4,9 @@
 # with -parallel-cc (VJOBS chunks), a stub compiler (fakecc) refuses to compile
 # the chunks, and this script patches and compiles them, then links with
 # --gc-sections. For picoclaw this gives a 161 MB binary instead of 399 MB.
-# Env: V (default v), VJOBS (16), JOBS (parallel gcc, 3; each needs ~3-10 GB).
+# Env: V (default v), VJOBS (16), JOBS (parallel gcc, 3; each needs ~3-10 GB),
+# STRIP (1: drop the symbol table; 0 keeps it for gdb and panic backtraces).
+# No unwind tables: V code does not unwind (saves ~18 MB).
 set -e
 S=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$1" && pwd); OUT=$(realpath -m "$2")
 V=${V:-v}; VROOT=$(dirname "$(readlink -f "$(command -v $V)")")
@@ -26,7 +28,7 @@ python3 $S/gccfix.py out_*.c
 python3 $S/bigfn.py out_*.c
 INC="-I$VROOT/thirdparty/libgc/include -I$VROOT/thirdparty/stdatomic/nix"
 for d in library include 3rdparty/everest/include 3rdparty/everest/include/everest 3rdparty/everest/include/everest/kremlib; do INC="$INC -I$VROOT/thirdparty/mbedtls/$d"; done
-F="-w -Os -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 $INC"
+F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 $INC"
 # HANDLE_FORK: os/exec forks from a multithreaded program and the child
 # allocates before execve; without the GC's atfork handlers it can deadlock
 gcc $F -O2 -DHANDLE_FORK=1 -c $VROOT/thirdparty/libgc/gc.c -o gc.o
@@ -36,5 +38,5 @@ ls -S out_*.c | xargs -P${JOBS:-3} -I{} sh -c "gcc $F -c {} -o \$(basename {} .c
 OBJS=$(tr -d '"' < $T/cflags | grep -E '\.o$' | grep -v 'out_' | tr '\n' ' ')
 LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
 # tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr
-gcc -o $OUT -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT

@@ -70,6 +70,32 @@ pub:
 	embedded bool
 }
 
+// fields_of unpacks generated field descriptors: per field
+// "name\x1fpkg_path\x1ftag\x1fembedded\x1e" in packed, and the type index
+// and offset pairs in nums.
+pub fn fields_of(packed string, nums []int) []RField {
+	mut out := []RField{cap: nums.len / 2}
+	mut start := 0
+	mut i := 0
+	for j in 0 .. packed.len {
+		if packed[j] != 0x1e {
+			continue
+		}
+		parts := packed[start..j].split('\x1f')
+		out << RField{
+			name:     parts[0]
+			pkg_path: parts[1]
+			typ:      nums[2 * i]
+			offset:   nums[2 * i + 1]
+			tag:      parts[2]
+			embedded: parts[3] == '1'
+		}
+		start = j + 1
+		i++
+	}
+	return out
+}
+
 // RType is the descriptor of one Go type. Function fields are filled by
 // the generated registration code for the kinds that need them.
 @[heap]

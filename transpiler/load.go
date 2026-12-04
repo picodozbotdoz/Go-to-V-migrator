@@ -228,6 +228,8 @@ type Program struct {
 	anonOwnerList  []*types.Struct
 	erasedTP       map[string]bool
 	boxed          map[*types.TypeName]uint8 // boxedTypes: 1 value, 2 pointer converted to an interface
+	mbnNames       map[string]bool           // methodByNameNames
+	mbnAll         bool
 	prunedSpecs    map[ast.Node]bool
 	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
