@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/constant"
 	"go/types"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -294,6 +295,17 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 					}
 				}
 			}
+		}
+		if t.vType(derefType(tt)) == "strings.Builder" && t.hasMethod(tt, "String") {
+			// bytes.Buffer / strings.Builder: V's Builder.str() empties
+			// the builder, Go's String() does not
+			return t.methodFinish(x+".bytestr()", verb, f)
+		}
+		if rx, et, ok := t.fmtRefEmbedRecv(x, tt); ok {
+			// String/Error promoted through a field V keeps as a plain
+			// field (bytes.Buffer, pointers, interfaces): V would not
+			// promote it and would fall back to its own struct str()
+			return t.fmtOf(rx, et, verb, plus, f)
 		}
 		if _, isPtr := tt.(*types.Pointer); isPtr && (t.hasMethod(tt, "Error") || t.hasMethod(tt, "String")) {
 			// V miscompiles .str() on some generic-returned references:
@@ -1063,6 +1075,12 @@ func (t *pkgT) fmtIface(x string, tt types.Type, verb rune, plus bool, f fmtFlag
 	t.addHelper(name, "")
 	var ifs []string
 	ts, ptr := t.implementerTypes(iface)
+	if iface.Empty() && verb == 'v' && !plus && f.key() == "" {
+		// named types format through the program-wide table their owning
+		// modules fill (fmtTabInits), not through per-package arms
+		ifs = append(ifs, "\tif s := go2v.fmt_any_tab(v) {\n\t\treturn s\n\t}\n")
+		ts = nil
+	}
 	for i, nt := range ts {
 		var ct types.Type = nt
 		if ptr[i] {
@@ -1905,4 +1923,94 @@ func foreignFields(tt types.Type, u *types.Struct) bool {
 	}
 	fp := u.Field(0).Pkg()
 	return fp != nil && fp != named.Obj().Pkg()
+}
+
+// fmtRefEmbedRecv: when tt's fmt method (Error, else String) is promoted
+// through at least one embedded field that go2v lowers to a plain V field
+// (isRefEmbed), it returns the receiver expression qualified down to the
+// embedded field that declares the method, and that field's type.
+func (t *pkgT) fmtRefEmbedRecv(x string, tt types.Type) (string, types.Type, bool) {
+	name := ""
+	if t.hasMethod(tt, "Error") {
+		name = "Error"
+	} else if t.hasMethod(tt, "String") {
+		name = "String"
+	} else {
+		return "", nil, false
+	}
+	_, idx, _ := types.LookupFieldOrMethod(tt, true, t.pkg, name)
+	if len(idx) < 2 {
+		return "", nil, false
+	}
+	path, refHop := "", false
+	cur := tt
+	for _, d := range idx[:len(idx)-1] {
+		sf, ok := derefType(cur).Underlying().(*types.Struct)
+		if !ok || d >= sf.NumFields() || !sf.Field(d).Embedded() {
+			return "", nil, false
+		}
+		emb := sf.Field(d)
+		if isRefEmbed(emb.Type()) {
+			refHop = true
+			path += "." + t.objName(emb)
+		} else {
+			named, ok := derefType(emb.Type()).(*types.Named)
+			if !ok || named.Obj().Pkg() == nil {
+				return "", nil, false
+			}
+			if pk := t.prog.pkgOf(named.Obj().Pkg()); pk == nil || pk.Mode != modeTranslate {
+				return "", nil, false
+			}
+			vt := t.vType(named)
+			if i := strings.LastIndex(vt, "."); i >= 0 {
+				vt = vt[i+1:]
+			}
+			path += "." + vt
+		}
+		cur = emb.Type()
+	}
+	if !refHop {
+		return "", nil, false
+	}
+	if !isIdentLike(x) {
+		x = "(" + x + ")"
+	}
+	if _, isPtr := cur.(*types.Pointer); !isPtr && !t.hasMethod(cur, name) {
+		// pointer-receiver method on an embedded value: Go calls it
+		// on the field's address
+		return "unsafe { &" + x + path + " }", types.NewPointer(cur), true
+	}
+	return x + path, cur, true
+}
+
+var typeofIdxRe = regexp.MustCompile(`typeof\[[^\]]+\]\(\)\.idx`)
+
+// fmtTabInits registers the %v formatter of every type this package owns
+// that the program boxes into an empty interface (see fmtIface): one copy
+// per type, instead of one arm per type in every package's dispatcher.
+func (t *pkgT) fmtTabInits() []string {
+	anyT := types.Universe.Lookup("any").Type()
+	iface := anyT.Underlying().(*types.Interface)
+	ts, ptr := t.implementerTypes(iface)
+	var lines []string
+	for i, nt := range ts {
+		if nt.Obj().Pkg() != t.pkg || !anyNamedArmOk(nt, ptr[i]) {
+			continue
+		}
+		var ct types.Type = nt
+		if ptr[i] {
+			ct = types.NewPointer(nt)
+		}
+		idxs := typeofIdxRe.FindAllString(t.ifaceTest("v", anyT, ct), -1)
+		if len(idxs) == 0 {
+			continue
+		}
+		fn := "go2v_fmtr_" + mangle(t.vType(ct))
+		body := t.fmtOf(t.ifaceExtract("v", anyT, ct), ct, 'v', false, fmtFlags{})
+		t.addHelper(fn, "fn "+fn+"(v go2v.Any) string {\n\treturn "+body+"\n}\n")
+		for _, ix := range idxs {
+			lines = append(lines, "go2v.fmt_reg("+ix+", "+fn+")")
+		}
+	}
+	return lines
 }

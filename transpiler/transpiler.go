@@ -713,6 +713,9 @@ func (t *pkgT) packageInit() string {
 	for _, l := range t.genericMethodKeepAlive() {
 		b.WriteString("\t" + l + "\n")
 	}
+	for _, l := range t.fmtTabInits() {
+		b.WriteString("\t" + l + "\n")
+	}
 	for _, l := range t.anyCastKeepAlive() {
 		b.WriteString("\t" + l + "\n")
 	}
