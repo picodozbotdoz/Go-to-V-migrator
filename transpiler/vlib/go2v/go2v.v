@@ -13,6 +13,13 @@ import encoding.base64 as vbase64
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
 
+// str keeps V from generating its own str() for Any: that one enumerates
+// every implementer (and, through their fields, nearly every struct of the
+// program) whenever any struct holding an Any field is printed by V.
+pub fn (a Any) str() string {
+	return fmt_any_tab(a) or { fmt_any_fallback(a, `v`, false) }
+}
+
 // Nil is the value of a nil `any`. Each translated interface type gets its
 // own nil struct; this one serves the empty interface.
 pub struct Nil {}
@@ -76,7 +83,7 @@ pub fn mkey[T](x T) string {
 				// emits invalid C for interface fields here)
 				s += '${fv.type_idx()}:' + u64(iface_id(fv)).hex() + '\x1f'
 			} $else {
-				s += '${fv}' + '\x1f'
+				s += mkey(fv) + '\x1f' // not '${fv}': V's str() walks every nested type
 			}
 		}
 		return s
@@ -3895,4 +3902,24 @@ pub fn map_clone_t[T](m T) T {
 		}
 		return out
 	}
+}
+
+// fmt_tab maps a dynamic type index to the %v formatter of that type,
+// registered by the type's owning module (fmt_reg). Per-package fmt
+// dispatchers for empty interfaces consult it instead of enumerating every
+// boxed type of the program in each package.
+__global fmt_tab = map[int]FmtFn{}
+
+pub type FmtFn = fn (Any) string
+
+pub fn fmt_reg(idx int, f FmtFn) {
+	if idx !in fmt_tab {
+		fmt_tab[idx] = f
+	}
+}
+
+// fmt_any_tab formats v through its registered formatter (none: no entry).
+pub fn fmt_any_tab(v Any) ?string {
+	f := fmt_tab[any_tix(v)] or { return none }
+	return f(v)
 }
