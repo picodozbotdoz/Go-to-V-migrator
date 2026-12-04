@@ -2049,7 +2049,10 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		t.imports["go2v"] = true
 		return "go2v.Any(go2v.Nil{})"
 	case "close":
-		return t.expr(c.Args[0]) + ".close()"
+		// wake selects parked in go2v.sel_park (only ever a statement: as
+		// a defer body or an expression statement both lines run)
+		t.imports["go2v"] = true
+		return t.expr(c.Args[0]) + ".close()\ngo2v.sel_notify()"
 	}
 	t.warn(c, "unsupported builtin %s", name)
 	return "UNSUPPORTED_" + name
