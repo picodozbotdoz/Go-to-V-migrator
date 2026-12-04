@@ -65,11 +65,13 @@ fn go2v_chsend[T](ch chan T, v T) {
 		panic('send on closed channel')
 	}
 	ch <- v
+	go2v.sel_notify()
 }
 `
 
 // ensureChSendHelper registers the send-on-closed helper in this package.
 func (t *pkgT) ensureChSendHelper() {
+	t.imports["go2v"] = true
 	t.addHelper("chsend", chSendHelper)
 }
 
@@ -95,6 +97,8 @@ func (t *pkgT) emitSend(s *ast.SendStmt) {
 		v := t.valueExpr(s.Value, ch.Elem(), false)
 		t.p("if %s.closed { panic('send on closed channel') }", c)
 		t.p("%s <- %s", c, v)
+		t.imports["go2v"] = true
+		t.p("go2v.sel_notify()")
 		return
 	}
 	t.ensureChSendHelper()
@@ -220,9 +224,9 @@ func selRecv(comm ast.Stmt) (ch ast.Expr, lhs []ast.Expr, tok token.Token) {
 // evaluated once up front, arms are tried in source order (one valid Go
 // schedule), a closed channel makes its receive arm ready with the zero
 // value and ok=false, a send to a closed channel panics, and `default`
-// runs only when no arm is ready. Without a default the attempts repeat
-// with a short back-off sleep (go2v.sel_wait) until an arm fires. Arm
-// bodies run after the choice, in a dispatch chain whose `break` leaves
+// runs only when no arm is ready. Without a default the attempts repeat,
+// parked in go2v.sel_park (woken by channel sends and closes) between
+// rounds, until an arm fires. Arm bodies run after the choice, in a dispatch chain whose `break` leaves
 // the select like Go's.
 func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 	sel := t.tmp("sel")
@@ -267,10 +271,16 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 	}
 	t.imports["go2v"] = true
 	blocking := !hasDefault
+	hasSend := false
+	for _, a := range arms {
+		hasSend = hasSend || a.send
+	}
 	if blocking {
 		t.p("mut %s_n := 0", sel)
+		t.p("mut %s_w := go2v.SelWait{}", sel)
 		t.p("for {")
 		t.ind++
+		t.p("%s_e := go2v.sel_epoch_now()", sel)
 	}
 	for i, a := range arms {
 		switch {
@@ -279,7 +289,7 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 			t.p("if %s < 0 {", sel)
 			t.ind++
 			t.p("st := %s.try_push(%s)", a.ch, a.sv)
-			t.p("if st == .success { %s = %d } else if st == .closed { panic('send on closed channel') }", sel, i)
+			t.p("if st == .success { %s = %d; go2v.sel_notify() } else if st == .closed { panic('send on closed channel') }", sel, i)
 			t.ind--
 			t.p("}")
 		default:
@@ -297,7 +307,7 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 	}
 	if blocking {
 		t.p("if %s >= 0 { break }", sel)
-		t.p("%s_n = go2v.sel_wait(%s_n)", sel, sel)
+		t.p("%s_n = go2v.sel_park(mut %s_w, %s_e, %s_n, %v)", sel, sel, sel, sel, hasSend)
 		t.ind--
 		t.p("}")
 	} else {

@@ -480,6 +480,7 @@ pub fn (mut w PipeWriter) write(b []u8) !int {
 		return 0
 	}
 	p.ch <- b.clone()
+	go2v.sel_notify()
 	_ := <-p.ack or { return p.werr }
 	return b.len
 }

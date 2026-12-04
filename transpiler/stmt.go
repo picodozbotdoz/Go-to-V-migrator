@@ -2444,6 +2444,9 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 				prologue = append(prologue, pre)
 			}
 			head = t.expr(comm.Chan) + " <- " + val + " {"
+			// wake selects parked in go2v.sel_park
+			t.imports["go2v"] = true
+			armPre = "go2v.sel_notify()"
 		case *ast.ExprStmt, *ast.AssignStmt:
 			// V requires a predefined channel in a select key; Go
 			// evaluates the operand up front anyway

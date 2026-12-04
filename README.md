@@ -186,3 +186,29 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
    `io`, `bytes`, `path/filepath` and `container/heap` shims exist today but cover only
    the subset their call sites use.
 4. **[picoclaw](https://github.com/sipeed/picoclaw)**: transpile it and run its main flows in V.
+
+## Performance (picoclaw, V vs Go)
+
+`scripts/picoclaw_bench/bench.sh BIN NAME` measures CLI startup, one-shot
+agent runs and the gateway (time to `/health`, RSS idle and after load, reply
+latency, CPU) against the mock LLM. Pico-channel-only builds on 2026-12-04
+(the full build needs more than 16 GB to compile):
+
+| | Go | V before | V now |
+|---|---|---|---|
+| `version` startup | 8 ms, 19 MB | 82 ms, 60 MB | 33 ms, 54 MB |
+| `agent -m` one-shot | 25 ms, 25 MB | 134 ms, 69 MB | 81 ms, 62 MB |
+| gateway RSS after 600 replies | 29 MB | 464 MB | 110 MB |
+| gateway CPU for 600 replies | 12.4 s | 42.8 s | 29.0 s |
+| idle gateway CPU | 0.3% | 14% | 1.1% |
+
+Reply latency is the same for both (about 100 ms): picoclaw's outbound limiter
+allows 10 messages a second per channel.
+
+What changed: V never frees closures that escape (it keeps each one's context
+in a global map), so `scripts/gcc_build/build.sh` links garbage-collected
+closures (`gc_closure.c`); canceled contexts leave their parent; timers wait on
+a semaphore instead of polling every 20 ms; selects lowered to polling park
+until a channel send or close (`go2v.sel_park`) instead of polling every 1 ms;
+reflect type descriptors no longer build closures or unpack field tables at
+start-up.

@@ -530,7 +530,7 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 				packed.WriteString(fl.Name() + "\x1f" + pp + "\x1f" + u.Tag(i) + "\x1f" + emb + "\x1e")
 				nums = append(nums, t.fieldIdx(fl.Type()), off)
 			}
-			b.WriteString(fmt.Sprintf("\t\tfields: go_reflect.fields_of(%s, [%s])\n", vQuote(packed.String()), strings.Join(nums, ", ")))
+			b.WriteString(fmt.Sprintf("\t\tfpacked: %s\n\t\tfnums: [%s]\n", vQuote(packed.String()), strings.Join(nums, ", ")))
 		}
 	}
 	// exported methods

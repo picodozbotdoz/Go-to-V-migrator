@@ -12,6 +12,7 @@ module go_reflect
 
 import go2v
 import strings
+import sync
 
 pub type Kind = u64
 
@@ -96,6 +97,23 @@ pub fn fields_of(packed string, nums []int) []RField {
 	return out
 }
 
+// fields_ is the field list of a struct descriptor, unpacked on first use.
+fn (t &RType) fields_() []RField {
+	if t.fpacked == '' {
+		return t.fields
+	}
+	fields_mu.lock()
+	if !t.funpacked {
+		unsafe {
+			mut m := t
+			m.fields = fields_of(t.fpacked, t.fnums)
+			m.funpacked = true
+		}
+	}
+	fields_mu.unlock()
+	return t.fields
+}
+
 // RType is the descriptor of one Go type. Function fields are filled by
 // the generated registration code for the kinds that need them.
 @[heap]
@@ -112,6 +130,11 @@ pub mut:
 	key_idx   int
 	len_      int
 	fields    []RField
+	// generated struct descriptors give the packed form (see fields_of);
+	// fields_() unpacks it on first use, not at program start
+	fpacked   string
+	fnums     []int
+	funpacked bool
 	methods   []string // exported method signatures "Name(params) results", sorted
 	comparable_ bool
 	zero_fn   fn (voidptr)                    = unsafe { nil }
@@ -149,6 +172,8 @@ pub mut:
 
 __global type_registry = map[int]&RType{}
 __global type_by_name = map[string]&RType{}
+__global unlinked = []&RType{}
+__global fields_mu = &sync.Mutex{}
 
 // RtRes carries a dispatcher result.
 pub struct RtRes {
@@ -163,71 +188,128 @@ pub:
 
 pub type RtDispatch = fn (int, voidptr, voidptr, voidptr, go2v.Any, string) RtRes
 
-fn bind_rtd(d &RType) {
-	rtd := d.rtd
-	mut m := unsafe { d }
-	nil_any := go2v.Any(go2v.Nil{})
-	if d.zero_fn_id != 0 {
-		id := d.zero_fn_id
-		m.zero_fn = fn [rtd, id, nil_any] (p voidptr) { rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '') }
+// Dispatch methods: a descriptor either carries the fn field (set by
+// hand-written descriptors) or an id into its module's dispatcher rtd. They
+// replace closures that register used to build for every descriptor, which
+// made program start-up slow (closure creation at init for every type).
+__global rt_nil = go2v.Any(go2v.Nil{})
+
+@[inline]
+fn (d &RType) rt(id int, p voidptr, q voidptr, r voidptr, a go2v.Any, s string) RtRes {
+	return d.rtd(id, p, q, r, a, s)
+}
+
+fn (d &RType) has_zero() bool {
+	return d.zero_fn != unsafe { nil } || d.zero_fn_id != 0
+}
+
+fn (d &RType) zero_(p voidptr) {
+	if d.zero_fn != unsafe { nil } {
+		d.zero_fn(p)
+	} else if d.zero_fn_id != 0 {
+		d.rt(d.zero_fn_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '')
 	}
-	if d.to_any_id != 0 {
-		id := d.to_any_id
-		m.to_any = fn [rtd, id, nil_any] (p voidptr) go2v.Any { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').any }
+}
+
+fn (d &RType) has_to_any() bool {
+	return d.to_any != unsafe { nil } || d.to_any_id != 0
+}
+
+fn (d &RType) to_any_(p voidptr) go2v.Any {
+	if d.to_any != unsafe { nil } {
+		return d.to_any(p)
 	}
-	if d.from_any_id != 0 {
-		id := d.from_any_id
-		m.from_any = fn [rtd, id] (a go2v.Any, p voidptr) { rtd(id, p, unsafe { nil }, unsafe { nil }, a, '') }
+	return d.rt(d.to_any_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').any
+}
+
+fn (d &RType) has_from_any() bool {
+	return d.from_any != unsafe { nil } || d.from_any_id != 0
+}
+
+fn (d &RType) from_any_(a go2v.Any, p voidptr) {
+	if d.from_any != unsafe { nil } {
+		d.from_any(a, p)
+	} else {
+		d.rt(d.from_any_id, p, unsafe { nil }, unsafe { nil }, a, '')
 	}
-	if d.map_len_id != 0 {
-		id := d.map_len_id
-		m.map_len = fn [rtd, id, nil_any] (p voidptr) int { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').n }
+}
+
+fn (d &RType) map_len_(p voidptr) int {
+	if d.map_len != unsafe { nil } {
+		return d.map_len(p)
 	}
-	if d.map_get_id != 0 {
-		id := d.map_get_id
-		m.map_get = fn [rtd, id, nil_any] (p voidptr, q voidptr, r voidptr) bool { return rtd(id, p, q, r, nil_any, '').b }
+	return d.rt(d.map_len_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').n
+}
+
+fn (d &RType) map_get_(p voidptr, q voidptr, r voidptr) bool {
+	if d.map_get != unsafe { nil } {
+		return d.map_get(p, q, r)
 	}
-	if d.map_set_id != 0 {
-		id := d.map_set_id
-		m.map_set = fn [rtd, id, nil_any] (p voidptr, q voidptr, r voidptr) { rtd(id, p, q, r, nil_any, '') }
+	return d.rt(d.map_get_id, p, q, r, rt_nil, '').b
+}
+
+fn (d &RType) map_set_(p voidptr, q voidptr, r voidptr) {
+	if d.map_set != unsafe { nil } {
+		d.map_set(p, q, r)
+	} else {
+		d.rt(d.map_set_id, p, q, r, rt_nil, '')
 	}
-	if d.map_del_id != 0 {
-		id := d.map_del_id
-		m.map_del = fn [rtd, id, nil_any] (p voidptr, q voidptr) { rtd(id, p, q, unsafe { nil }, nil_any, '') }
+}
+
+fn (d &RType) map_del_(p voidptr, q voidptr) {
+	if d.map_del != unsafe { nil } {
+		d.map_del(p, q)
+	} else {
+		d.rt(d.map_del_id, p, q, unsafe { nil }, rt_nil, '')
 	}
-	if d.map_keys_id != 0 {
-		id := d.map_keys_id
-		m.map_keys = fn [rtd, id, nil_any] (p voidptr) []voidptr { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').ptrs }
+}
+
+fn (d &RType) map_keys_(p voidptr) []voidptr {
+	if d.map_keys != unsafe { nil } {
+		return d.map_keys(p)
 	}
-	if d.map_new_id != 0 {
-		id := d.map_new_id
-		m.map_new = fn [rtd, id, nil_any] (p voidptr) { rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '') }
+	return d.rt(d.map_keys_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').ptrs
+}
+
+fn (d &RType) map_new_(p voidptr) {
+	if d.map_new != unsafe { nil } {
+		d.map_new(p)
+	} else {
+		d.rt(d.map_new_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '')
 	}
-	if d.iface_get_id != 0 {
-		id := d.iface_get_id
-		m.iface_get = fn [rtd, id, nil_any] (p voidptr) go2v.Any { return rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, '').any }
+}
+
+fn (d &RType) iface_get_(p voidptr) go2v.Any {
+	if d.iface_get != unsafe { nil } {
+		return d.iface_get(p)
 	}
-	if d.iface_set_id != 0 {
-		id := d.iface_set_id
-		m.iface_set = fn [rtd, id] (p voidptr, a go2v.Any) bool { return rtd(id, p, unsafe { nil }, unsafe { nil }, a, '').b }
+	return d.rt(d.iface_get_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').any
+}
+
+fn (d &RType) iface_set_(p voidptr, a go2v.Any) bool {
+	if d.iface_set != unsafe { nil } {
+		return d.iface_set(p, a)
 	}
-	if d.call0_id != 0 {
-		id := d.call0_id
-		m.call0 = fn [rtd, id, nil_any] (p voidptr, s string) ?[]go2v.Any {
-			r := rtd(id, p, unsafe { nil }, unsafe { nil }, nil_any, s)
-			if !r.ok {
-				return none
-			}
-			return r.anys
-		}
+	return d.rt(d.iface_set_id, p, unsafe { nil }, unsafe { nil }, a, '').b
+}
+
+fn (d &RType) has_call0() bool {
+	return d.call0 != unsafe { nil } || d.call0_id != 0
+}
+
+fn (d &RType) call0_(p voidptr, s string) ?[]go2v.Any {
+	if d.call0 != unsafe { nil } {
+		return d.call0(p, s)
 	}
+	r := d.rt(d.call0_id, p, unsafe { nil }, unsafe { nil }, rt_nil, s)
+	if !r.ok {
+		return none
+	}
+	return r.anys
 }
 
 // register records d (first registration of an index wins).
 pub fn register(d &RType) {
-	if d.rtd != unsafe { nil } {
-		bind_rtd(d)
-	}
 	if d.idx != 0 && d.idx !in type_registry {
 		type_registry[d.idx] = d
 	}
@@ -237,40 +319,44 @@ pub fn register(d &RType) {
 	if d.str_ != '' && d.str_ !in type_by_name {
 		type_by_name[d.str_] = d
 	}
-	if d.kind == k_ptr {
-		if e := type_registry[d.elem_idx] {
-			unsafe {
-				mut em := e
-				em.ptr_to = d.idx
-			}
-		}
-	}
-	if d.kind == k_slice {
-		if e := type_registry[d.elem_idx] {
-			unsafe {
-				mut em := e
-				em.slice_of = d.idx
-			}
+	if d.kind == k_ptr || d.kind == k_slice {
+		if !link_one(d) {
+			unlinked << d
 		}
 	}
 }
 
-// link fills ptr_to/slice_of for descriptors registered before their element.
-fn link() {
-	for _, d in type_registry {
-		if d.kind == k_ptr || d.kind == k_slice {
-			if e := type_registry[d.elem_idx] {
-				unsafe {
-					mut em := e
-					if d.kind == k_ptr {
-						em.ptr_to = d.idx
-					} else {
-						em.slice_of = d.idx
-					}
-				}
+// link_one sets the element's ptr_to/slice_of (false: element not yet
+// registered).
+fn link_one(d &RType) bool {
+	if e := type_registry[d.elem_idx] {
+		unsafe {
+			mut em := e
+			if d.kind == k_ptr {
+				em.ptr_to = d.idx
+			} else {
+				em.slice_of = d.idx
 			}
 		}
+		return true
 	}
+	return false
+}
+
+// link fills ptr_to/slice_of for descriptors registered before their
+// element. Every module init calls it: only the still unlinked descriptors
+// are visited (walking the whole registry each time was quadratic).
+fn link() {
+	if unlinked.len == 0 {
+		return
+	}
+	mut rest := []&RType{}
+	for d in unlinked {
+		if !link_one(d) {
+			rest << d
+		}
+	}
+	unlinked = unsafe { rest }
 }
 
 // by_idx is the descriptor registered for V type index idx.
@@ -377,7 +463,7 @@ pub fn (t &RType) num_field() int {
 	if t.kind != k_struct {
 		panic('reflect: NumField of non-struct type ${t.str_}')
 	}
-	return t.fields.len
+	return t.fields_().len
 }
 
 // StructTag is reflect.StructTag.
@@ -403,10 +489,10 @@ pub fn (t &RType) field(i int) StructField {
 	if t.kind != k_struct {
 		panic('reflect: Field of non-struct type ${t.str_}')
 	}
-	if i < 0 || i >= t.fields.len {
+	if i < 0 || i >= t.fields_().len {
 		panic('reflect: Field index out of bounds')
 	}
-	f := t.fields[i]
+	f := t.fields_()[i]
 	return StructField{
 		name:      f.name
 		pkg_path:  f.pkg_path
@@ -422,13 +508,13 @@ pub fn (t &RType) field_by_name(name string) (StructField, bool) {
 	if t.kind != k_struct {
 		panic('reflect: FieldByName of non-struct type ${t.str_}')
 	}
-	for i, f in t.fields {
+	for i, f in t.fields_() {
 		if f.name == name {
 			return t.field(i), true
 		}
 	}
 	// promoted through embedded structs (breadth-first like Go)
-	for i, f in t.fields {
+	for i, f in t.fields_() {
 		if f.embedded {
 			mut et := by_idx(f.typ)
 			if et.kind == k_ptr {
@@ -614,9 +700,7 @@ fn heap_copy(d &RType, p voidptr) voidptr {
 fn new_zero(d &RType) voidptr {
 	n := if d.size > 0 { d.size } else { 1 }
 	q := unsafe { vcalloc(n) }
-	if d.zero_fn != unsafe { nil } {
-		d.zero_fn(q)
-	}
+	d.zero_(q)
 	return q
 }
 
@@ -705,7 +789,7 @@ fn (v Value) must_kind(op string, k Kind) {
 pub fn (v Value) interface_() go2v.Any {
 	v.must_valid('Interface')
 	if v.typ.kind == k_interface {
-		return v.typ.iface_get(v.ptr)
+		return v.typ.iface_get_(v.ptr)
 	}
 	return v.typ.box(v.ptr)
 }
@@ -725,7 +809,7 @@ pub fn (v Value) elem() Value {
 			}
 		}
 		k_interface {
-			a := v.typ.iface_get(v.ptr)
+			a := v.typ.iface_get_(v.ptr)
 			mut r := value_from_any(a)
 			return Value{
 				typ:  r.typ
@@ -760,7 +844,7 @@ pub fn (v Value) is_nil() bool {
 			return false // V maps have no nil state
 		}
 		k_interface {
-			a := v.typ.iface_get(v.ptr)
+			a := v.typ.iface_get_(v.ptr)
 			return a is go2v.Nil
 		}
 		else {
@@ -802,7 +886,7 @@ pub fn (v Value) is_zero() bool {
 			return true
 		}
 		k_struct {
-			for i in 0 .. v.typ.fields.len {
+			for i in 0 .. v.typ.fields_().len {
 				if !v.field(i).is_zero() {
 					return false
 				}
@@ -993,7 +1077,7 @@ pub fn (v Value) set(x Value) {
 	v.must_set('Set')
 	x.must_valid('Set')
 	if v.typ.kind == k_interface {
-		if !v.typ.iface_set(v.ptr, x.interface_()) {
+		if !v.typ.iface_set_(v.ptr, x.interface_()) {
 			panic('reflect.Set: value of type ${x.typ.str_} is not assignable to type ${v.typ.str_}')
 		}
 		return
@@ -1093,15 +1177,15 @@ pub fn (v Value) unsafe_addr() voidptr {
 
 pub fn (v Value) num_field() int {
 	v.must_kind('NumField', k_struct)
-	return v.typ.fields.len
+	return v.typ.fields_().len
 }
 
 pub fn (v Value) field(i int) Value {
 	v.must_kind('Field', k_struct)
-	if i < 0 || i >= v.typ.fields.len {
+	if i < 0 || i >= v.typ.fields_().len {
 		panic('reflect: Field index out of range')
 	}
-	f := v.typ.fields[i]
+	f := v.typ.fields_()[i]
 	mut fl := v.flag
 	if f.pkg_path != '' {
 		fl |= flag_ro
@@ -1149,7 +1233,7 @@ pub fn (v Value) len() int {
 			return v.typ.len_
 		}
 		k_map {
-			return v.typ.map_len(v.ptr)
+			return v.typ.map_len_(v.ptr)
 		}
 		k_ptr {
 			e := by_idx(v.typ.elem_idx)
@@ -1243,8 +1327,8 @@ pub fn make_slice(t Type, len int, cap int) Value {
 	arr.len = len
 	arr.cap = c
 	for i in 0 .. len {
-		if e.zero_fn != unsafe { nil } {
-			e.zero_fn(unsafe { voidptr(u64(arr.data) + u64(i * es)) })
+		if e.has_zero() {
+			e.zero_(unsafe { voidptr(u64(arr.data) + u64(i * es)) })
 		}
 	}
 	return Value{
@@ -1355,7 +1439,7 @@ pub fn make_map_with_size(t Type, n int) Value {
 		panic('reflect.MakeMap of non-map type')
 	}
 	p := new_zero(d)
-	d.map_new(p)
+	d.map_new_(p)
 	return Value{
 		typ: d
 		ptr: p
@@ -1367,7 +1451,7 @@ pub fn (v Value) map_index(key Value) Value {
 	vt := by_idx(v.typ.elem_idx)
 	out := new_zero(vt)
 	k := key.converted_for(by_idx(v.typ.key_idx))
-	if !v.typ.map_get(v.ptr, k.ptr, out) {
+	if !v.typ.map_get_(v.ptr, k.ptr, out) {
 		return Value{}
 	}
 	return Value{
@@ -1381,7 +1465,7 @@ pub fn (v Value) map_index(key Value) Value {
 fn (v Value) converted_for(d &RType) Value {
 	if d.kind == k_interface && v.typ.kind != k_interface {
 		p := new_zero(d)
-		d.iface_set(p, v.interface_())
+		d.iface_set_(p, v.interface_())
 		return Value{
 			typ: d
 			ptr: p
@@ -1394,18 +1478,18 @@ pub fn (v Value) set_map_index(key Value, elem Value) {
 	v.must_kind('SetMapIndex', k_map)
 	k := key.converted_for(by_idx(v.typ.key_idx))
 	if !elem.is_valid() {
-		v.typ.map_del(v.ptr, k.ptr)
+		v.typ.map_del_(v.ptr, k.ptr)
 		return
 	}
 	e := elem.converted_for(by_idx(v.typ.elem_idx))
-	v.typ.map_set(v.ptr, k.ptr, e.ptr)
+	v.typ.map_set_(v.ptr, k.ptr, e.ptr)
 }
 
 pub fn (v Value) map_keys() []Value {
 	v.must_kind('MapKeys', k_map)
 	kt := by_idx(v.typ.key_idx)
 	mut out := []Value{}
-	for p in v.typ.map_keys(v.ptr) {
+	for p in v.typ.map_keys_(v.ptr) {
 		out << Value{
 			typ: kt
 			ptr: p
@@ -1464,7 +1548,7 @@ pub fn (v Value) convert(t Type) Value {
 	}
 	match true {
 		d.kind == k_interface {
-			d.iface_set(p, v.interface_())
+			d.iface_set_(p, v.interface_())
 		}
 		is_numeric(d.kind) && is_numeric(v.typ.kind) {
 			if d.kind >= k_float32 {
@@ -1727,18 +1811,18 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 }
 
 fn (d &RType) box(p voidptr) go2v.Any {
-	if d.to_any == unsafe { nil } {
+	if !d.has_to_any() {
 		return basic_to_any(d, p)
 	}
-	return d.to_any(p)
+	return d.to_any_(p)
 }
 
 fn (d &RType) unbox_into(a go2v.Any, p voidptr) {
-	if d.from_any == unsafe { nil } {
+	if !d.has_from_any() {
 		basic_from_any(d, a, p)
 		return
 	}
-	d.from_any(a, p)
+	d.from_any_(a, p)
 }
 
 fn init() {
@@ -1974,7 +2058,7 @@ const func_desc = &RType{
 // method_by_name is Value.MethodByName for zero-argument methods (the
 // only form go2v generates call stubs for); otherwise an invalid Value.
 pub fn (v Value) method_by_name(name string) Value {
-	if isnil(v.typ) || isnil(v.typ.call0) {
+	if isnil(v.typ) || !v.typ.has_call0() {
 		return Value{}
 	}
 	if !v.typ.methods.any(it.starts_with(name + '()')) {
@@ -1996,7 +2080,7 @@ pub fn (v Value) call(args []Value) []Value {
 	if args.len != 0 {
 		panic('reflect: go2v calls zero-argument methods only')
 	}
-	res := v.mrecv.call0(v.ptr, v.mname) or { panic('reflect: method ${v.mname} not callable') }
+	res := v.mrecv.call0_(v.ptr, v.mname) or { panic('reflect: method ${v.mname} not callable') }
 	mut out := []Value{}
 	for r in res {
 		out << value_of(r)
@@ -2025,8 +2109,8 @@ pub mut:
 
 pub fn (v Value) set_zero() {
 	v.must_set('SetZero')
-	if v.typ.zero_fn != unsafe { nil } {
-		v.typ.zero_fn(v.ptr)
+	if v.typ.has_zero() {
+		v.typ.zero_(v.ptr)
 	} else {
 		unsafe { vmemset(v.ptr, 0, v.typ.size) }
 	}

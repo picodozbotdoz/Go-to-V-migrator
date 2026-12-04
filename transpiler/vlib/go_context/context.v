@@ -157,12 +157,28 @@ fn (mut c Ctx) cancel(err IError, cause IError) {
 	mut kids := c.children.clone()
 	c.children = []
 	c.done_ch.close()
+	go2v.sel_notify()
 	if mut t := c.timer {
 		t.stop()
 	}
 	c.mu.unlock()
 	for mut k in kids {
 		k.cancel(err, cause)
+	}
+	// Go's removeChild: a canceled context leaves its parent's children, or a
+	// long-lived parent keeps every finished request context (and all it
+	// references) alive
+	if par := c.parent {
+		if mut pc := own_cancel(par) {
+			pc.mu.lock()
+			for i, k in pc.children {
+				if voidptr(k) == voidptr(c) {
+					pc.children.delete(i)
+					break
+				}
+			}
+			pc.mu.unlock()
+		}
 	}
 }
 

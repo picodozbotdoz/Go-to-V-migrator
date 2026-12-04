@@ -1,6 +1,6 @@
 # Mock OpenAI chat-completions server: deterministic replies, logs requests.
-import json, sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import json, os, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 LOG = sys.argv[2]
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -41,4 +41,6 @@ class H(BaseHTTPRequestHandler):
             'usage': {'prompt_tokens': 10, 'completion_tokens': 5, 'total_tokens': 15}}).encode()
         self.send_response(200); self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body))); self.end_headers(); self.wfile.write(body)
-HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()
+# MOCK_THREADED=1 (benchmarks): serve concurrent requests
+Srv = ThreadingHTTPServer if os.environ.get('MOCK_THREADED') else HTTPServer
+Srv(('127.0.0.1', int(sys.argv[1])), H).serve_forever()

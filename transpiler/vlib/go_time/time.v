@@ -749,6 +749,8 @@ mut:
 	gen    int
 	active bool
 	f      ?fn ()
+	// wake interrupts the waiting thread on stop/reset (no polling)
+	wake &sync.Semaphore = sync.new_semaphore()
 }
 
 fn (mut t Timer) arm(d Duration_) {
@@ -767,8 +769,9 @@ fn timer_run(mut t Timer, g int, d Duration_) {
 		if left <= 0 {
 			break
 		}
-		step := if left > 20 * millisecond { 20 * millisecond } else { left }
-		time.sleep(time.Duration(i64(step)))
+		// sleeps until the deadline or a stop/reset (a wake-up meant for an
+		// older run only causes another loop)
+		t.wake.timed_wait(time.Duration(i64(left)))
 		t.mu.lock()
 		stale := t.gen != g
 		t.mu.unlock()
@@ -787,6 +790,7 @@ fn timer_run(mut t Timer, g int, d Duration_) {
 		spawn f()
 	} else {
 		_ := t.c.try_push(now())
+		go2v.sel_notify()
 	}
 }
 
@@ -817,6 +821,7 @@ pub fn (mut t Timer) stop() bool {
 	t.active = false
 	t.gen++
 	t.mu.unlock()
+	t.wake.post()
 	return was
 }
 
@@ -836,6 +841,7 @@ mut:
 	mu     &sync.Mutex = sync.new_mutex()
 	gen    int
 	period Duration_
+	wake   &sync.Semaphore = sync.new_semaphore()
 }
 
 fn ticker_run(mut t Ticker, g int, d Duration_) {
@@ -843,8 +849,7 @@ fn ticker_run(mut t Ticker, g int, d Duration_) {
 	for {
 		left := until(next)
 		if left > 0 {
-			step := if left > 20 * millisecond { 20 * millisecond } else { left }
-			time.sleep(time.Duration(i64(step)))
+			t.wake.timed_wait(time.Duration(i64(left)))
 		}
 		t.mu.lock()
 		stale := t.gen != g
@@ -854,6 +859,7 @@ fn ticker_run(mut t Ticker, g int, d Duration_) {
 		}
 		if until(next) <= 0 {
 			_ := t.c.try_push(now())
+			go2v.sel_notify()
 			next = next.add(d)
 		}
 	}
@@ -880,6 +886,7 @@ pub fn (mut t Ticker) stop() {
 	t.mu.lock()
 	t.gen++
 	t.mu.unlock()
+	t.wake.post()
 }
 
 pub fn (mut t Ticker) reset(d Duration_) {
@@ -888,6 +895,7 @@ pub fn (mut t Ticker) reset(d Duration_) {
 	g := t.gen
 	t.period = d
 	t.mu.unlock()
+	t.wake.post()
 	spawn ticker_run(mut t, g, d)
 }
 
