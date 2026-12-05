@@ -3,7 +3,8 @@
 # scheduler (gsched.c). Builds the concurrency goldens with build.sh exactly
 # like picoclaw (gcc, GSCHED=1) and checks every run's stdout against
 # `go run`, RUNS times each (3), to catch lost wake-ups and races. The plain
-# golden suite builds with V's own C compiler path and never links gsched.
+# golden suite builds with V's default compiler (tcc), where go2v.v leaves
+# the scheduler out (go2v.go_spawn falls back to V's spawn).
 # Env: V, GO2V (default: build from this checkout), WORK (/tmp/gsched_goldens).
 set -e
 S=$(cd "$(dirname "$0")" && pwd); REPO=$(cd $S/../.. && pwd)

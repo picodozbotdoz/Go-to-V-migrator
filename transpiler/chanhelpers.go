@@ -130,15 +130,17 @@ func (t *pkgT) selectSendValue(e ast.Expr, ch ast.Expr) (prologue string, value 
 	return tmp + " := " + s, tmp
 }
 
-// emitGo lowers a Go `go f(args)` statement. V's `spawn` rejects calls with
-// mutable non-reference arguments, so calls other than closure literals are
-// routed through a capturing closure: the closure has no spawn-time arguments,
-// and its captures give the spawned thread the argument values evaluated at
-// the go statement, as Go does.
+// emitGo lowers a Go `go f(args)` statement to go2v.go_spawn(fn), which starts a
+// green goroutine where go2v's scheduler is built in (gsched.c) and a V
+// `spawn` thread elsewhere. A closure literal without arguments is passed
+// as is; other calls are routed through a capturing closure: the closure
+// has no arguments, and its captures give the goroutine the argument values
+// evaluated at the go statement, as Go does.
 func (t *pkgT) emitGo(s *ast.GoStmt) {
 	call := s.Call
-	if _, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit {
-		t.p("spawn %s", t.expr(call))
+	t.imports["go2v"] = true
+	if lit, isLit := ast.Unparen(call.Fun).(*ast.FuncLit); isLit && len(call.Args) == 0 && lit.Type.Results.NumFields() == 0 {
+		t.p("go2v.go_spawn(%s)", t.expr(call.Fun))
 		return
 	}
 	caps := t.capturesOf(call)
@@ -168,7 +170,7 @@ func (t *pkgT) emitGo(s *ast.GoStmt) {
 			caps[i] = "mut " + g
 		}
 	}
-	t.p("spawn fn %s() {", capList(caps))
+	t.p("go2v.go_spawn(fn %s() {", capList(caps))
 	t.ind++
 	var line string
 	if t.isResultCall(call) {
@@ -186,7 +188,7 @@ func (t *pkgT) emitGo(s *ast.GoStmt) {
 	}
 	t.p("%s", line)
 	t.ind--
-	t.p("}()")
+	t.p("})")
 }
 
 // selectNeedsPoll reports whether a select must be lowered through

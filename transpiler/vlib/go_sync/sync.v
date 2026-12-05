@@ -125,10 +125,10 @@ pub fn (mut w WaitGroup) done() {
 pub fn (mut w WaitGroup) go_(f fn ()) {
 	w.add(1)
 	mut wg := w.wg
-	spawn fn [f, mut wg] () {
+	go2v.go_spawn(fn [f, mut wg] () {
 		f()
 		wg.done()
-	}()
+	})
 }
 
 pub fn (mut w WaitGroup) wait() {

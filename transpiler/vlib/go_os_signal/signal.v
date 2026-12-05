@@ -89,14 +89,14 @@ pub fn notify_context(parent go_context.Context, sig ...go2v.OsSignal) (go_conte
 	c := chan go2v.OsSignal{cap: 1}
 	notify(c, ...sig)
 	done := ctx.done()
-	spawn fn [c, done, cancel] () {
+	go2v.go_spawn(fn [c, done, cancel] () {
 		select {
 			_ := <-c {
 				cancel()
 			}
 			_ := <-done {}
 		}
-	}()
+	})
 	return ctx, fn [c, cancel] () {
 		stop(c)
 		cancel()

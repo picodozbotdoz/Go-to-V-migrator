@@ -864,7 +864,9 @@ pub fn (mut s Server) serve(l go_net.Listener) ! {
 			}
 			return err
 		}
-		spawn s.serve_conn(c)
+		go2v.go_spawn(fn [mut s, c] () {
+			s.serve_conn(c)
+		})
 	}
 }
 
