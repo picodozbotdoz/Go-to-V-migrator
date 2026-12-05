@@ -614,7 +614,10 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 	}
 	b.WriteString(ptrCases.String())
 	b.WriteString("\treturn go2v.ikey(a) == go2v.ikey(b)\n")
-	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n" + b.String() + "}\n"
+	// read a's type index once: each arm would otherwise call V's
+	// type_idx lookup again (thousands of arms for any in big programs)
+	body := strings.NewReplacer("go2v.any_tix(a)", "ta", "a.type_idx()", "ta").Replace(b.String())
+	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n\tta := a.type_idx()\n" + body + "}\n"
 	return name
 }
 

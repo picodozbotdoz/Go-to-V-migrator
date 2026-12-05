@@ -29,6 +29,8 @@ cd $T/c; ls out_x.c >/dev/null
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
 python3 $S/typeidx.py out_*.c
+# drop the init-only code pages once package inits are done (drop_init.c)
+sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
 python3 $S/bigfn.py out_*.c
 fi
 cd $T/c
@@ -40,6 +42,7 @@ if [ "${GC_CLOSURES:-1}" = 1 ]; then
   for f in $(grep -l 'GC_set_pages_executable(0);' out_*.c); do sed -i 's/GC_set_pages_executable(0);/GC_set_pages_executable(1);/' $f; rm -f ${f%.c}.o; done
   gcc -O2 -c $S/gc_closure.c -o gc_closure.o
 else rm -f gc_closure.o; fi
+gcc -O2 -c $S/drop_init.c -o drop_init.o
 TODO=$(for f in out_*.c; do [ -f ${f%.c}.o ] || echo $f; done)
 [ "$RESUME" = 1 ] && python3 $S/gccfix.py $TODO
 INC="-I$VROOT/thirdparty/libgc/include -I$VROOT/thirdparty/stdatomic/nix"
@@ -54,5 +57,5 @@ F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict
 OBJS=$(tr -d '"' < $T/cflags | grep -E '\.o$' | grep -v 'out_' | tr '\n' ' ')
 LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
 # tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr
-gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o 2>/dev/null) $OBJS gc.o $LIBS -ldl -lpthread -lm
+gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT
