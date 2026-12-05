@@ -442,7 +442,23 @@ fn utf8_rune(mut out []u8, r_ int) {
 // escapes and replacing invalid UTF-8 with U+FFFD like Go.
 fn (mut p Parser) str_lit() !string {
 	p.pos++
-	mut out := []u8{}
+	// fast path: a plain ASCII literal (no escapes) is one substring
+	start := p.pos
+	for p.pos < p.src.len {
+		c := p.src[p.pos]
+		if c == `"` {
+			p.pos++
+			return p.src[start..p.pos - 1]
+		}
+		if c < 0x20 || c >= 0x80 || c == `\\` {
+			break
+		}
+		p.pos++
+	}
+	mut out := []u8{cap: p.pos - start + 16}
+	if p.pos > start {
+		unsafe { out.push_many(p.src.str + start, p.pos - start) }
+	}
 	for {
 		if p.pos >= p.src.len {
 			return p.char_at_err('')

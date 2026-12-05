@@ -12,3 +12,5 @@ yard	c1-typeidx	timers	score=1051.9
 yard	c2-timers	timers	score=161.9
 yard	go-pico	timers	score=12.6
 yard	c2-timers	gw_short	score=22.83
+yard	c4-mem	jsonl	score=129.9
+yard	go-pico	jsonl	score=77.7

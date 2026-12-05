@@ -30,7 +30,8 @@ sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_
 python3 $S/gccfix.py out_*.c
 python3 $S/typeidx.py out_*.c
 # drop the init-only code pages once package inits are done (drop_init.c)
-sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
+# and size the GC heap for the inits up front (go2v_pre_init)
+sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
 python3 $S/bigfn.py out_*.c
 fi
 cd $T/c

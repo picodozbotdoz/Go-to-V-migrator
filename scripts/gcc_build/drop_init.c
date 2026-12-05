@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <stddef.h>
 
 void go2v_drop_init_text(void) {
 	if (getenv("GO2V_KEEP_INIT_TEXT")) return;
@@ -23,4 +24,13 @@ void go2v_drop_init_text(void) {
 		}
 	}
 	fclose(f);
+}
+
+// go2v_pre_init runs right before _vinit: it grows the GC heap to 12 MB at
+// once. Package inits allocate ~10 MB; growing from libgc's small default
+// heap collects many times on the way (a fifth of the startup instructions
+// of picoclaw), for +2.5 MB idle RSS. GC_INITIAL_HEAP_SIZE still overrides.
+extern int GC_expand_hp(size_t);
+void go2v_pre_init(void) {
+	if (!getenv("GC_INITIAL_HEAP_SIZE")) GC_expand_hp((size_t)12 << 20);
 }
