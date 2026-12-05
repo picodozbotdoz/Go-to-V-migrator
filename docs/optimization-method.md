@@ -403,3 +403,12 @@ at or below the fastest main run, but one main run at 9.79 s means the gain
 of about 0.7 s is not a proven one. RSS is unchanged. The `goroutines`
 yardstick went from 934 to 285 ms CPU and from 175 to 4 threads. With a
 single pair it is not validated (6 resolved pairs are needed).
+
+Merged with main (GC divisor 2, `-no-pie`, reflect and startup work), true
+eval `gsched-merged` against main's last row `pr29-merged`: threads 27 → 8
+(the runs had 11, 8 and 7), gateway CPU 12.29 → 10.79 s (the runs were
+13.21, 10.79 and 10.78), RSS after load 64.5 → 65.0 MB, idle 25.1 → 25.6 MB.
+The 13.21 s run had the most threads. When the monitor adds carriers, the
+extra cross-thread wake-ups cost CPU. That variance is the next thing to
+look at: for example, run a woken goroutine on the waker's carrier when the
+waker is about to park.
