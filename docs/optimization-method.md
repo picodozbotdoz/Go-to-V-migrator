@@ -347,7 +347,8 @@ way down was to stop giving each goroutine an OS thread.
 
 **gsched** (`scripts/gcc_build/gsched.c`, `gsched.py`; `GSCHED=1`, the
 `build.sh` default on x86-64, `GSCHED=0` opts out) is an M:N scheduler
-added at the C level, with no go2v or V source change:
+added at the C level, with no go2v or V source change (since moved into
+go2v itself, see "Goroutine scheduler moved into go2v" below):
 
 - go2v's detached `spawn` sites start a green goroutine (8 MB `mmap` stack,
   a 64-byte asm context switch) that runs on one of a few carrier threads.
@@ -423,3 +424,19 @@ go2v output, tcc builds included. `typeidx.py` is opt-in (`TYPEIDX=1`).
 Clean-room eval `go2v-gc` (e6d0dd0, correct=1) against `gsched-merged`:
 gateway CPU 10.91 vs 10.79 s, RSS after load 65.4 vs 65 MB, idle 25.2 vs
 25.6 MB, threads 8 vs 8, startup 21.4 vs 20.2 ms, agent 39.1 vs 37.7 ms.
+
+## Goroutine scheduler moved into go2v (2026-12-05 evening)
+
+`gsched.c` now lives in go2v's runtime module (`transpiler/vlib/go2v/`) and
+`gsched.py` is gone. A Go `go` statement becomes `go2v.go_spawn(fn)`, which
+starts a green goroutine on x86-64 Linux with gcc or clang and falls back to
+V's `spawn` with tcc or `-d go2v_no_gsched` (`build.sh GSCHED=0`).
+`go2v_gsched.h` sends the `sem_*`, `pthread_mutex_*`, `pthread_rwlock_*`,
+`select` and `nanosleep` calls in V's C to libc-shaped adapters in
+`gsched.c`, so V's channels, locks, sleeps and socket waits park the
+goroutine. V's channel spin counts stay at V's values (750/4000): setting
+them to 1, as the old pass did, made no measurable difference.
+Clean-room eval `go2v-gsched` (59c33fc, correct=1): gateway threads 7, RSS
+after load 65.7 MB, gateway CPU 12.38 s; re-benched side by side with
+`go2v-gc` in one session, two runs each: 10.80 / 11.30 s against 10.13 /
+11.06 s, and the same binary ranged 10.9 to 13.1 s, so within noise.
