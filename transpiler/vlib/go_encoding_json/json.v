@@ -609,13 +609,23 @@ pub fn write_str(mut b strings.Builder, s string, html bool) {
 	b.write_u8(`"`)
 	mut i := 0
 	for i < s.len {
+		// copy a run of plain ASCII in one write
+		run := i
+		for i < s.len {
+			ch := s[i]
+			if ch < 0x20 || ch >= 0x80 || ch == `"` || ch == `\\` || (html && (ch == `<` || ch == `>` || ch == `&`)) {
+				break
+			}
+			i++
+		}
+		if i > run {
+			unsafe { b.write_ptr(s.str + run, i - run) }
+			if i >= s.len {
+				break
+			}
+		}
 		c := s[i]
 		if c < 0x80 {
-			if c >= 0x20 && c != `"` && c != `\\` && (!html || (c != `<` && c != `>` && c != `&`)) {
-				b.write_u8(c)
-				i++
-				continue
-			}
 			match c {
 				`\\`, `"` {
 					b.write_u8(`\\`)
