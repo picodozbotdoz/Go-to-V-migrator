@@ -179,6 +179,7 @@ pub mut:
 __global type_reg = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
+__global name_scans = 0
 __global unlinked = []&RType{}
 __global fields_mu = &sync.Mutex{}
 
@@ -351,8 +352,12 @@ fn reg_set(idx int, d &RType) {
 		for n <= idx {
 			n *= 2
 		}
-		for type_reg.len < n {
-			type_reg << unsafe { &RType(nil) }
+		// one allocation instead of a push per slot (type indexes reach
+		// ~200k, so per-slot growth cost ~23M instructions at startup)
+		old := type_reg.len
+		unsafe {
+			type_reg.grow_len(n - old)
+			vmemset(&type_reg[old], 0, (n - old) * int(sizeof(voidptr)))
 		}
 	}
 	type_reg[idx] = d
@@ -360,15 +365,32 @@ fn reg_set(idx int, d &RType) {
 
 // name_get looks a descriptor up by its Go type string (registered ones win
 // over synthesized ones, as with eager registration).
+// The first few misses scan named_pending linearly (first registered wins,
+// as in the full flush), so a handful of lookups at init do not build the
+// map of all ~10k names; later misses flush it once.
 fn name_get(key string) ?&RType {
-	if named_pending.len > 0 {
+	if d := type_by_name[key] {
+		return d
+	}
+	if named_pending.len == 0 {
+		return none
+	}
+	name_scans++
+	if name_scans <= 32 {
 		for d in named_pending {
-			if d.str_ !in type_by_name {
-				type_by_name[d.str_] = d
+			if d.str_ == key {
+				type_by_name[key] = d
+				return d
 			}
 		}
-		named_pending.clear()
+		return none
 	}
+	for d in named_pending {
+		if d.str_ !in type_by_name {
+			type_by_name[d.str_] = d
+		}
+	}
+	named_pending.clear()
 	if d := type_by_name[key] {
 		return d
 	}

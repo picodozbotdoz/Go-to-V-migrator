@@ -41,3 +41,4 @@ yard	c4fix	jsonl	score=129.9
 yard	c6-fixed	gw_short	score=17.00
 yard	c6-fixed	jsonl	score=80.1
 yard	base	jsonl	score=129.9
+true	main0	a35eb7e	time=2026-12-05T11:28Z	runs=3	correct=1	agent_cpu_ms=53.7	agent_rss_mb=57	final_rss_mb=89.9	gw_cpu_s=11.03	idle_rss_mb=37	peak_rss_mb=90.5	ready_ms=44	startup_cpu_ms=30.3	startup_rss_mb=56.5	threads=27
