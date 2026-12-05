@@ -41,7 +41,11 @@ func (t *pkgT) nilIface(tt types.Type) string {
 		}
 		return name
 	case *types.Interface:
-		return "Go2vNil" + t.anonType(x)
+		an := t.anonType(x)
+		if i := strings.LastIndex(strings.Split(an, "[")[0], "."); i >= 0 {
+			return an[:i+1] + "Go2vNil" + an[i+1:] // another module's Anon
+		}
+		return "Go2vNil" + an
 	}
 	return ""
 }
@@ -67,10 +71,9 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 	t.p("")
 	for i := 0; i < u.NumMethods(); i++ {
 		m := u.Method(i)
+		// immutable: V accepts it for mut and immutable interface methods
+		// alike (an embedded go2v.Stringer keeps str immutable)
 		recv := "_ " + nm
-		if t.ifaceMethodMut(m) {
-			recv = "mut _ " + nm
-		}
 		t.sigMut0 = t.shimIfaceMutParam(m, 0)
 		sigS := t.sigString2(m.Type().(*types.Signature), false, true)
 		t.sigMut0 = false

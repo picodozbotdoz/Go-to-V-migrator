@@ -2408,6 +2408,7 @@ fn C.fsync(int) int
 fn C.fchmod(int, u32) int
 fn C.lseek(int, i64, int) i64
 fn C.pread(int, voidptr, usize, i64) isize
+fn C.pwrite(int, voidptr, usize, i64) isize
 fn C.getpid() int
 fn C.rename(&char, &char) int
 
@@ -2577,6 +2578,26 @@ pub fn (mut f File) write(p []u8) !int {
 		off += int(n)
 	}
 	return off
+}
+
+pub fn (mut f File) write_at(p []u8, off i64) !int {
+	f.check('write')!
+	mut done := 0
+	for done < p.len {
+		n := C.pwrite(f.fd, unsafe { &u8(p.data) + done }, usize(p.len - done), off + done)
+		if n < 0 {
+			return path_err('write', f.name)
+		}
+		done += int(n)
+	}
+	return done
+}
+
+pub fn (mut f File) truncate(size i64) ! {
+	f.check('truncate')!
+	if C.ftruncate(f.fd, u64(size)) != 0 {
+		return path_err('truncate', f.name)
+	}
 }
 
 pub fn (mut f File) write_string(s string) !int {
@@ -2804,6 +2825,11 @@ pub fn os_lstat(path string) !FileInfo {
 pub fn (f &File) stat() !FileInfo {
 	f.check('stat')!
 	return os_stat(f.name)
+}
+
+// read_dir is File.ReadDir (n is ignored: the whole directory is read).
+pub fn (f &File) read_dir(n int) ![]DirEntry {
+	return os_read_dir(f.name)
 }
 
 pub fn os_read_dir(dir string) ![]DirEntry {
@@ -4159,4 +4185,97 @@ pub fn os_user_current() !&OsUser {
 		return error('user: Current requires cgo or \$USER set in environment')
 	}
 	return u
+}
+
+fn C.pipe2(&int, int) int
+
+// os_pipe is os.Pipe (close-on-exec pipe ends).
+pub fn os_pipe() !(&File, &File) {
+	mut fds := [2]int{}
+	if C.pipe2(&fds[0], C.O_CLOEXEC) != 0 {
+		return error('pipe2: ${errno_text()}')
+	}
+	return &File{
+		fd:   fds[0]
+		name: '|0'
+	}, &File{
+		fd:   fds[1]
+		name: '|1'
+	}
+}
+
+// os_new_file is os.NewFile.
+pub fn os_new_file(fd usize, name string) &File {
+	if i64(fd) < 0 {
+		return unsafe { nil }
+	}
+	return &File{
+		fd:   int(fd)
+		name: name
+	}
+}
+
+// os_same_file is os.SameFile: same device and inode.
+pub fn os_same_file(a FileInfo, b FileInfo) bool {
+	if isnil(a.st) || isnil(b.st) {
+		return false
+	}
+	return a.st.dev == b.st.dev && a.st.ino == b.st.ino
+}
+
+// split_after_n is strings.SplitAfterN: each piece keeps its separator.
+pub fn split_after_n(s string, sep string, n int) []string {
+	if n == 0 {
+		return []string{}
+	}
+	if sep == '' {
+		mut out := []string{}
+		for r in s.runes() {
+			if n > 0 && out.len == n - 1 {
+				break
+			}
+			out << r.str()
+		}
+		used := out.join('').len
+		if used < s.len {
+			out << s[used..]
+		}
+		return out
+	}
+	mut out := []string{}
+	mut start := 0
+	for n < 0 || out.len < n - 1 {
+		i := s.index_after_(sep, start)
+		if i < 0 {
+			break
+		}
+		out << s[start..i + sep.len]
+		start = i + sep.len
+	}
+	out << s[start..]
+	return out
+}
+
+// LinkError is os.LinkError.
+pub struct LinkError {
+pub mut:
+	op   string
+	old  string
+	new  string
+	err_ IError = none
+}
+
+pub fn (e &LinkError) msg() string {
+	if isnil(e) {
+		return '<nil>'
+	}
+	return e.op + ' ' + e.old + ' ' + e.new + ': ' + e.err_.msg()
+}
+
+pub fn (e &LinkError) code() int {
+	return 0
+}
+
+pub fn (e &LinkError) unwrap() IError {
+	return e.err_
 }

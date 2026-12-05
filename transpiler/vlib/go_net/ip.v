@@ -639,7 +639,7 @@ pub fn (mut c UnixConn) write(b []u8) !int {
 
 pub fn (mut c UnixConn) close() ! {}
 
-pub fn (mut c UnixConn) read_msg_unix(mut b []u8, mut oob []u8) !(int, int, int, &UnixAddr) {
+pub fn (mut c UnixConn) read_msg_unix(b []u8, oob []u8) !(int, int, int, &UnixAddr) {
 	return unix_unsupported('read')
 }
 

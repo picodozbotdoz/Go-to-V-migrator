@@ -166,6 +166,11 @@ func (t *pkgT) assignPackage() {
 				// reserved for cross-module global accessor pairs
 				v += "_"
 			}
+			if _, isFn := obj.(*types.Func); !isFn && helperLocals[v] {
+				// generated helpers use these as locals; V rejects a local
+				// that shadows a module const (`const x = u8(2)`)
+				v += "_"
+			}
 			_, isVar := obj.(*types.Var)
 			if isVar && t.pkg.Name() != "main" {
 				// V forbids any param/receiver/local named like a __global
@@ -719,4 +724,11 @@ func isMapOrSlice(n *types.Named) bool {
 		return true
 	}
 	return false
+}
+
+// helperLocals are local names in generated helper bodies (go2v_fmt_*,
+// mkey, forwarders); package-level consts and vars avoid them.
+var helperLocals = map[string]bool{
+	"x": true, "k": true, "v": true, "a": true, "b": true, "i": true, "s": true,
+	"m": true, "p": true, "e": true, "n": true, "parts": true, "pk": true, "xs": true,
 }

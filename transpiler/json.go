@@ -144,6 +144,11 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op.String() == "&" {
 		if t.jsonByRefT(elem) {
 			arg = "&" + t.lvalueExpr(u.X)
+		} else if _, lit := ast.Unparen(u.X).(*ast.CompositeLit); lit {
+			// &T{}: decode into a throwaway variable
+			tmp := t.tmp("jv")
+			t.pre = append(t.pre, "mut "+tmp+" := "+t.expr(u.X))
+			arg = "mut " + tmp
 		} else {
 			arg = "mut " + t.lvalueExpr(u.X)
 		}

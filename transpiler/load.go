@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // How a Go package reaches the V output.
@@ -90,6 +91,9 @@ var translateStd = map[string]bool{
 	"database/sql":             true,
 	"database/sql/driver":      true,
 	"flag":                     true,
+	"internal/strconv":         true, // Go 1.26 strconv delegates to it
+	"go/internal/scannerhooks": true,
+	"compress/lzw":             true,
 	"compress/gzip":            true,
 	"compress/zlib":            true,
 	"hash/adler32":             true,
@@ -204,6 +208,8 @@ type Program struct {
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface
+	shimIfaces    map[string][]*types.Interface
+	shimIfMu      sync.Mutex
 	// fieldClash: unexported struct fields renamed because an exported
 	// sibling snake-cases to the same V name (cobra's Args and args)
 	fieldClash map[*types.Var]string
@@ -233,6 +239,8 @@ type Program struct {
 	pruned         map[types.Object]bool // third-party declarations dropped by prune
 	anonOwners     map[*types.Struct]*types.Package
 	anonOwnerList  []*types.Struct
+	ifaceOwners    map[*types.Interface]*types.Package
+	ifaceOwnerList []*types.Interface
 	erasedTP       map[string]bool
 	boxed          map[*types.TypeName]uint8 // boxedTypes: 1 value, 2 pointer converted to an interface
 	mbnNames       map[string]bool           // methodByNameNames
@@ -472,7 +480,15 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		pk.Files = append(pk.Files, f)
 	}
 	for _, n := range names {
-		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), nil, mode)
+		var fsrc any
+		if fo := fileOverlays[bp.ImportPath+"/"+n]; fo != "" && pk.Mode == modeTranslate {
+			b, err := fs.ReadFile(vlib, "vlib/go2v_overlays/"+fo)
+			if err != nil {
+				return nil, err
+			}
+			fsrc = b
+		}
+		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), fsrc, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -582,6 +598,16 @@ func init() {
 // the standard library: drop-in reimplementations whose real code is
 // beyond V (unsafe/reflect-driven codecs).
 // overlayFiles are srcOverlays kept as files under vlib/go2v_overlays.
+// fileOverlays replace one source file of a translated package (import
+// path + "/" + file name) by a file under vlib/go2v_overlays.
+var fileOverlays = map[string]string{
+	// generic *[]T pool handles: V cannot return &[]T for a type parameter
+	"github.com/dlclark/regexp2/v2/bufferpool.go": "regexp2_bufferpool.go.txt",
+	// generic constraint sets/interfaces V cannot instantiate (Go 1.26);
+	// passes Go's own crypto/x509 Constraint/Verify tests
+	"crypto/x509/constraints.go": "x509_constraints.go.txt",
+}
+
 var overlayFiles = map[string]string{
 	// a database/sql driver over the system SQLite instead of the
 	// C-to-Go translated SQLite + libc (too large for V)

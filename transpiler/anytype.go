@@ -457,7 +457,7 @@ func (t *pkgT) emitIfaceSwitch(s *ast.TypeSwitchStmt, x ast.Expr, bind *ast.Iden
 			kw = "if"
 			first = false
 		}
-		t.p("%s %s {", kw, strings.Join(conds, " || "))
+		t.p("%s %s {", kw, joinBalanced(conds, " || "))
 		t.ind++
 		if bind != nil {
 			if obj := t.info.Implicits[cc]; obj != nil && t.usedIn(obj, cc.Body) {

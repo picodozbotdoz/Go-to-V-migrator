@@ -192,7 +192,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if mpk := m.Pkg(); mpk != nil && mpk != opk && !m.Exported() && !types.IsInterface(m.Type().(*types.Signature).Recv().Type()) && !t.translatedPkg(mpk) {
 			continue // unexported foreign methods cannot be named (translated ones are pub in V)
 		}
-		if owner.skippedStdMethod(m) {
+		if owner.skippedPromoted(nt, m, sel.Index()) {
 			continue // excluded by skipFuncs: absent from the V type too
 		}
 		if owner.shimIfaceLacks(m) {
@@ -229,6 +229,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 				break
 			}
 			f := st2.Field(d)
+			if !owner.translatedPkg(f.Pkg()) && len(path) > 1 {
+				break // promoted inside a shim struct: declared on it
+			}
 			path = append(path, owner.objName(f))
 			cur = f.Type()
 			lastPtr = false
@@ -242,6 +245,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 		if mappedPromo {
 			// inline the struct forwarder's template (fwdMappedBodies)
+			path[0] = "bp_"
 			val := strings.Join(path, ".")
 			if lastPtr {
 				val = "(*" + val + ")"
@@ -250,7 +254,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			for i, a := range splitArgs(args) {
 				body = strings.ReplaceAll(body, fmt.Sprintf("$%d", i), strings.TrimPrefix(a, "mut "))
 			}
-			b.WriteString("fn (mut b " + stripMod(name) + gen + ") " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n" + strings.Join(pre, "\n") + "\n\t" + body + "\n}\n")
+			// immutable receiver: satisfies mut and immutable interface
+			// methods alike; mutation goes through the pointer
+			b.WriteString("fn (b " + stripMod(name) + gen + ") " + owner.objName(m) + "(" + params + ")" + owner.resultString(sig) + " {\n\tmut bp_ := unsafe { b.p }\n" + strings.Join(pre, "\n") + "\n\t" + body + "\n}\n")
 			if isStringMethod(m) {
 				b.WriteString("fn (b " + stripMod(name) + gen + ") go2v_stringer() {}\n")
 			}
@@ -260,7 +266,12 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		if sig.Results().Len() > 0 {
 			ret = "return "
 		}
-		body := ""
+		// an immutable receiver satisfies both mut and immutable interface
+		// methods; mutation (also of value fields along the path, b.p.cmd)
+		// goes through the pointer
+		recv = "(b " + stripMod(name) + gen + ")"
+		body := "\tmut bp_ := unsafe { b.p }\n"
+		path[0] = "bp_"
 		for _, s := range pre {
 			body += s + "\n"
 		}
@@ -724,7 +735,7 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 		if m.Pkg() != nil && !m.Exported() && !t.translatedPkg(m.Pkg()) {
 			continue // unexported methods of shim/mapped interfaces (reflect.Type.uncommon)
 		}
-		if t.skippedStdMethod(m) {
+		if t.skippedPromoted(nt, m, idx) {
 			continue // the base was skipped; do not forward to a missing fn
 		}
 		if t.shimIfaceLacks(m) {
@@ -743,7 +754,14 @@ func (t *pkgT) emitEmbedForwarders(nt *types.Named) {
 			}
 			f := st2.Field(idx[d])
 			if !t.translatedPkg(f.Pkg()) {
-				// shim/mapped structs keep their hand-written layout
+				// shim/mapped structs keep their hand-written layout: a
+				// method promoted inside a shim struct (net.UnixConn.Read
+				// via its unexported conn) is declared on the shim struct
+				// itself, so the path stops there
+				if d > 0 && crossed {
+					idx = append(append([]int{}, idx[:d]...), idx[len(idx)-1])
+					break
+				}
 				crossed = false
 				break
 			}
@@ -1171,4 +1189,29 @@ func (t *pkgT) typedDummy(tt types.Type) string {
 		return "fn " + gen + "(" + strings.Join(ps, ", ") + ")" + t.resultString(sig) + " { panic('') }"
 	}
 	return t.zeroValue(tt)
+}
+
+// skippedPromoted is skippedStdMethod for a method promoted to nt along
+// the embedding path idx. A method promoted inside a shim struct from an
+// unexported part (net.UnixConn.Read via its conn) is looked up on the
+// exported shim struct the path enters, which declares it itself.
+func (t *pkgT) skippedPromoted(nt types.Type, m *types.Func, idx []int) bool {
+	var cur types.Type = nt
+	for d := 0; d < len(idx)-1; d++ {
+		st, ok := cur.Underlying().(*types.Struct)
+		if !ok || idx[d] >= st.NumFields() {
+			break
+		}
+		f := st.Field(idx[d])
+		if !t.translatedPkg(f.Pkg()) {
+			if n, ok := types.Unalias(cur).(*types.Named); ok && d > 0 {
+				if pk := t.prog.pkgOf(n.Obj().Pkg()); pk != nil && pk.Mode == modeShim {
+					return !shimHasMethod(pk.VMod, stripMod(t.vType(n)), t.objName(m))
+				}
+			}
+			break
+		}
+		cur = derefType(f.Type())
+	}
+	return t.skippedStdMethod(m)
 }

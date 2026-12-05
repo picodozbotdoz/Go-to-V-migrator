@@ -110,6 +110,26 @@ fn (h Header) sorted_keys() []string {
 	return ks
 }
 
+// write_subset is Header.WriteSubset: wire format, sorted keys, keys in
+// exclude left out.
+pub fn (h Header) write_subset(w go_io.Writer, exclude map[string]bool) ! {
+	mut ww := w
+	for k in h.sorted_keys() {
+		if exclude[k] {
+			continue
+		}
+		for v in h[k] {
+			line := k + ': ' + v.replace_each(['\r', ' ', '\n', ' ']).trim_space() + '\r\n'
+			ww.write(line.bytes())!
+		}
+	}
+}
+
+// write is Header.Write.
+pub fn (h Header) write(w go_io.Writer) ! {
+	h.write_subset(w, map[string]bool{})!
+}
+
 // ---- status ----
 
 const status_texts = {
@@ -923,6 +943,8 @@ pub mut:
 	force_attempt_http2     bool
 	proxy                   fn (&Request) !&go_net_url.URL = unsafe { nil }
 	dial_context            fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
+	dial_tls                fn (string, string) !go_net.Conn = unsafe { nil }
+	dial_tls_context        fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
 	protocols               &Protocols = unsafe { nil } // go2v speaks HTTP/1.1 only
 }
 

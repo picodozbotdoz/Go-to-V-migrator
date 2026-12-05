@@ -131,7 +131,12 @@ func (t *pkgT) redoSafeStmts(list []ast.Stmt, obj types.Object) bool {
 				used := t.info.Uses[st.Label]
 				return !inLoop && used != nil && t.objName(used) == t.objName(obj)
 			}
-			return st.Label == nil // labeled break/continue would mis-bind
+			if st.Tok == token.FALLTHROUGH {
+				return true
+			}
+			// labeled break/continue would mis-bind; unlabeled ones outside
+			// an inner loop would bind to the wrapper loop
+			return st.Label == nil && inLoop
 		case *ast.LabeledStmt:
 			return walkStmt(st.Stmt, inLoop)
 		case *ast.BlockStmt:
@@ -385,9 +390,17 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 	}
 	if define && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
-		if _, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
+		if st, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
 			t.derefCopy = true
 			defer func() { t.derefCopy = false }()
+			if id, ok := ast.Unparen(st.X).(*ast.Ident); ok {
+				if v, ok := t.info.Uses[id].(*types.Var); ok && t.mutParam[v] && !t.copyParm[v] {
+					// x := *p of a `mut p T` param: V types p as &T, so a
+					// plain copy would alias the caller's struct
+					t.derefStructCopy = true
+					defer func() { t.derefStructCopy = false }()
+				}
+			}
 		}
 	}
 	if len(s.Rhs) == 1 && t.allBlankIdents(s.Lhs) {
@@ -395,6 +408,12 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
 				// _, _ = f(): a call statement (mapped methods such as
 				// strings.Builder.write_rune return nothing in V)
+				if id, ok := ast.Unparen(c.Fun).(*ast.Ident); ok {
+					if b, ok := t.info.Uses[id].(*types.Builtin); ok && b.Name() == "append" {
+						t.p("_ = %s", t.expr(c)) // _ = append(dst[:0], x...)
+						return
+					}
+				}
 				t.emitExprStmt(c)
 				return
 			}
@@ -507,6 +526,10 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				t.emitTupleAssignErrV(s.Lhs, t.rawExpr(s.Rhs[0]), define, pos)
 				return
 			}
+		}
+		if !define && len(s.Rhs) == 1 && len(s.Lhs) > 1 && t.anyDeref(s.Lhs) {
+			t.emitTupleAssign(s.Lhs, t.expr(s.Rhs[0]), false) // *p, b = f()
+			return
 		}
 		if define {
 			t.predeclareBoxed(s.Lhs)
@@ -1062,6 +1085,32 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 			return
 		}
 	}
+	if !define && len(vals) > 1 {
+		hasStar := false
+		for _, v := range vals {
+			if _, isStar := ast.Unparen(v).(*ast.StarExpr); isStar {
+				hasStar = true
+			}
+		}
+		if hasStar {
+			// *p, b = f(): V needs deref stores in unsafe; go through temps
+			var tmps []string
+			for _, v := range vals {
+				if id, ok := v.(*ast.Ident); ok && id.Name == "_" {
+					tmps = append(tmps, "_")
+				} else {
+					tmps = append(tmps, t.tmp("sv"))
+				}
+			}
+			t.p("%s := %s", strings.Join(tmps, ", "), rhs)
+			for i, v := range vals {
+				if tmps[i] != "_" {
+					t.emitStore(v, tmps[i])
+				}
+			}
+			return
+		}
+	}
 	var names []string
 	for _, v := range vals {
 		names = append(names, t.lhsName(v, define))
@@ -1184,6 +1233,24 @@ func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, defi
 
 func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	ctx := t.fn
+	if len(s.Results) == 1 && ctx != nil && !ctx.defersBeforeReturn && len(ctx.named) == 0 {
+		if c, ok := ast.Unparen(s.Results[0]).(*ast.CallExpr); ok && len(c.Args) == 1 {
+			if se, ok := c.Fun.(*ast.SelectorExpr); ok {
+				if m, ok := t.info.Uses[se.Sel].(*types.Func); ok && (t.stdMethodKey(m) == "bytes.Buffer.WriteString" || t.stdMethodKey(m) == "strings.Builder.WriteString") {
+					// `return b.WriteString(s)`: V's Builder.write_string
+					// returns nothing
+					tmp := t.tmp("ws")
+					t.p("%s := %s", tmp, t.expr(c.Args[0]))
+					saved := c.Args[0]
+					c.Args[0] = t.synthIdent(tmp, types.Typ[types.String])
+					t.stmt(&ast.ExprStmt{X: c})
+					c.Args[0] = saved
+					t.p("return %s.len", tmp)
+					return
+				}
+			}
+		}
+	}
 	if ctx != nil && ctx.parent != nil {
 		// `return &f` of a closure-local struct: V refuses the address of
 		// a closure's stack value; f is dead after return, so copy it
@@ -1227,6 +1294,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 					tmps = append(tmps, tmp)
 				}
 				for i, l := range lhs {
+					if _, sl := ctx.named[i].Type().Underlying().(*types.Slice); sl {
+						tmps[i] = "unsafe { " + tmps[i] + " }" // V rejects array = array
+					}
 					t.emitStore(l, tmps[i])
 				}
 			} else {
@@ -1480,8 +1550,14 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 	if s.Init == nil && s.Post == nil {
 		if s.Cond == nil {
 			t.p("%sfor {", lbl)
+		} else if c := t.cond(s.Cond); strings.Contains(strings.ReplaceAll(c, "unsafe {", ""), "{") {
+			// a struct literal in a V for header misparses
+			t.p("%sfor {", lbl)
+			t.p("\tif !(%s) {", c)
+			t.p("\t\tbreak")
+			t.p("\t}")
 		} else {
-			t.p("%sfor %s {", lbl, t.cond(s.Cond))
+			t.p("%sfor %s {", lbl, c)
 		}
 		t.block(s.Body.List)
 		t.p("}")
@@ -1871,7 +1947,7 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 		}
 		pre := t.pre
 		t.pre = saved
-		cond := strings.Join(conds, " || ")
+		cond := joinBalanced(conds, " || ")
 		switch {
 		case first:
 			t.pre = append(t.pre, pre...)
@@ -1933,7 +2009,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 			}
 		}
 		if len(cs) > 0 {
-			conds[cc] = strings.Join(cs, " || ")
+			conds[cc] = joinBalanced(cs, " || ")
 			all = append(all, cs...)
 		}
 	}
@@ -1943,7 +2019,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 		if !ok {
 			cond = "true"
 			if len(all) > 0 {
-				cond = "!(" + strings.Join(all, " || ") + ")"
+				cond = "!(" + joinBalanced(all, " || ") + ")"
 			}
 		}
 		t.p("if %s || (!%s && (%s)) {", fall, matched, cond)
@@ -2240,7 +2316,7 @@ func (t *pkgT) emitDeferSetup(body *ast.BlockStmt) {
 func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	call := s.Call
 	// defer func() { ... }()
-	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) && !containsDefer(fl.Body) {
+	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) && !containsDefer(fl.Body) && !containsLoop(fl.Body) {
 		t.p("defer {")
 		saved := t.fn
 		t.fn = &funcCtx{sig: t.info.Types[fl].Type.(*types.Signature), parent: saved, errRename: saved.errRename}
@@ -2261,6 +2337,15 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 		t.p("%s := %s", tmp, t.expr(inner))
 		fid := t.synthIdent(tmp, ft)
 		fid.NamePos = call.Pos() // keeps the temp outside the call's span for capture analysis
+		nc.Fun = fid
+	} else if fl, ok := call.Fun.(*ast.FuncLit); ok && containsLoop(fl.Body) {
+		// V rejects `break` anywhere inside a defer block, even in a
+		// nested closure: build the closure first, defer only its call
+		tmp := t.tmp("dfn")
+		ft := t.typeOf(fl)
+		t.p("%s := %s", tmp, t.expr(fl))
+		fid := t.synthIdent(tmp, ft)
+		fid.NamePos = call.Pos()
 		nc.Fun = fid
 	}
 	for i, a := range call.Args {
@@ -3032,4 +3117,31 @@ func (t *pkgT) anyFixedArray(lhs []ast.Expr) bool {
 		}
 	}
 	return false
+}
+
+// containsLoop reports a for/range statement in body outside nested
+// function literals: V rejects break (also `or { break }` of a channel
+// range) inside defer blocks, so such deferred literals run as closures.
+func containsLoop(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ForStmt, *ast.RangeStmt:
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// joinBalanced joins conditions with op, nesting long lists as a balanced
+// tree: V's checker stops at 40 nested expression levels.
+func joinBalanced(xs []string, op string) string {
+	if len(xs) <= 16 {
+		return strings.Join(xs, op)
+	}
+	m := len(xs) / 2
+	return "(" + joinBalanced(xs[:m], op) + ")" + op + "(" + joinBalanced(xs[m:], op) + ")"
 }

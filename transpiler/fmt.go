@@ -471,7 +471,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				if f.plain() {
 					return vx + ".str()"
 				}
-				return "'${" + vx + ":" + f.intSpec() + "d}'"
+				return "'${" + vx + ":" + f.intSpec() + "}'"
 			}
 			// 'v' (the + flag never signs %v, even for integers)
 			// precision on integers means minimum digits, zero-padded
@@ -1373,7 +1373,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if f.plain() {
 				return vx + ".str()"
 			}
-			return "'${" + vx + ":" + f.intSpec() + "d}'"
+			return "'${" + vx + ":" + f.intSpec() + "}'"
 		}
 		return t.fmtOf(x, tt, 'd', false, f)
 	case 'f', 'F':

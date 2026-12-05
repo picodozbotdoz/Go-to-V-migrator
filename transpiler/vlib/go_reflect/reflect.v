@@ -493,6 +493,11 @@ pub interface Type {
 	field_by_name(name string) (StructField, bool)
 	field_by_index(index []int) StructField
 	num_method() int
+	num_in() int
+	num_out() int
+	in_(i int) Type
+	out(i int) Type
+	is_variadic() bool
 	implements_(u Type) bool
 	assignable_to(u Type) bool
 	convertible_to(u Type) bool
@@ -503,6 +508,27 @@ pub interface Type {
 
 pub fn (t &RType) go2v_rtype() &RType {
 	return t
+}
+
+// func signatures are not described: funcs report no parameters
+pub fn (t &RType) num_in() int {
+	return 0
+}
+
+pub fn (t &RType) num_out() int {
+	return 0
+}
+
+pub fn (t &RType) in_(i int) Type {
+	panic('reflect: Type.In is not supported by go2v')
+}
+
+pub fn (t &RType) out(i int) Type {
+	panic('reflect: Type.Out is not supported by go2v')
+}
+
+pub fn (t &RType) is_variadic() bool {
+	return false
 }
 
 pub fn (t &RType) go2v_stringer() {}

@@ -268,7 +268,7 @@ func (t *pkgT) reflectInits() []string {
 			return // V cannot name function types in typeof/sizeof
 		}
 		k := t.vType(tt)
-		if strings.Contains(k, "strings.Builder") || strings.Contains(k, "Go2vEmbedFS") {
+		if strings.Contains(k, "strings.Builder") || strings.Contains(k, "EmbedFS") {
 			// V aliases of arrays: boxing them into go2v.Any breaks V's
 			// interface codegen (duplicate union members, array ==)
 			return

@@ -19,10 +19,10 @@ var stdTypes = map[string]string{
 	"bytes.Buffer":     "strings.Builder",
 	"strings.Reader":   "go2v.StrReader",
 	// go:embed: valid in packages that declare an embed.FS variable, whose
-	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
+	// go2v.EmbedFS is in the go2v module (vlib/go2v/embedfs.v).
 	// FileInfo and DirEntry are plain structs in the go2v module.
-	"embed.FS":                   "Go2vEmbedFS",
-	"io/fs.FS":                   "Go2vEmbedFS",
+	"embed.FS":                   "go2v.EmbedFS",
+	"io/fs.FS":                   "go2v.EmbedFS",
 	"io/fs.DirEntry":             "go2v.DirEntry",
 	"io/fs.FileInfo":             "go2v.FileInfo",
 	"io/fs.File":                 "go2v.FsFile",
@@ -38,6 +38,7 @@ var stdTypes = map[string]string{
 	"fmt.Stringer":               "go2v.Stringer",
 	"fmt.State":                  "go2v.FmtState",
 	"io/fs.PathError":            "go2v.PathError",
+	"os.LinkError":               "go2v.LinkError",
 	"runtime.Error":              "go2v.RuntimeError",
 	"runtime/debug.CrashOptions": "go2v.CrashOptions",
 	"os/user.User":               "go2v.OsUser",
@@ -124,6 +125,10 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		_, isSl := x.Elem().(*types.Slice)
 		_, isArr := x.Elem().(*types.Array)
+		if (isSl || isArr) && hasTypeParam(x.Elem()) {
+			// an alias cannot name a type parameter (`type A = []T`)
+			return "&" + t.vType(x.Elem())
+		}
 		if isSl || isArr {
 			// V rejects &[]T and &[N]T outside fn params; an alias is accepted
 			el := t.vType(x.Elem())
@@ -246,6 +251,15 @@ func (t *pkgT) anonType(tt types.Type) string {
 			}
 		}
 	}
+	if it, ok := tt.(*types.Interface); ok && !it.Empty() && interfaceTParams(it) == "" {
+		if opk := t.prog.anonIfaceOwner(it); opk != nil && opk != t.pkg && t.reaches(opk) {
+			if ot := t.prog.pkgTOf(opk); ot != nil {
+				n := t.modRef(opk) + "." + ot.anonType(tt)
+				t.anon[key] = n
+				return n
+			}
+		}
+	}
 	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
 	var tps string
 	if it, ok := tt.(*types.Interface); ok {
@@ -295,7 +309,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		}
 		t.p("}")
 		t.p("")
-		t.emitNilStruct("", name, u)
+		t.emitNilStruct("pub ", name, u) // pub: other modules may use the Anon
 		if tps != "" {
 			// register as a template: substituted copies become
 			// instantiations instead of fresh declarations
@@ -937,6 +951,65 @@ func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
 	for _, as := range p.anonOwnerList {
 		if types.Identical(as, st) {
 			return p.anonOwners[as] // callers check the import (cycles)
+		}
+	}
+	return nil
+}
+
+// anonIfaceOwner returns the translated package whose exported API
+// (function signatures, struct fields) spells the anonymous interface it
+// first: one V type (html.Anon1) instead of a copy per user package, so
+// values cross module boundaries (goldmark's interface{ renderer.Option;
+// html.Option } options).
+func (p *Program) anonIfaceOwner(it *types.Interface) *types.Package {
+	if p.ifaceOwners == nil {
+		p.ifaceOwners = map[*types.Interface]*types.Package{}
+		for _, pk := range p.Pkgs {
+			if pk.Mode != modeTranslate || pk.Types == nil {
+				continue
+			}
+			add := func(ft types.Type) {
+				if ai, ok := ft.(*types.Interface); ok && !ai.Empty() && interfaceTParams(ai) == "" {
+					if _, seen := p.ifaceOwners[ai]; !seen {
+						p.ifaceOwners[ai] = pk.Types
+						p.ifaceOwnerList = append(p.ifaceOwnerList, ai)
+					}
+				}
+			}
+			addSig := func(sig *types.Signature) {
+				for i := 0; i < sig.Params().Len(); i++ {
+					add(sig.Params().At(i).Type())
+				}
+				for i := 0; i < sig.Results().Len(); i++ {
+					add(sig.Results().At(i).Type())
+				}
+			}
+			sc := pk.Types.Scope()
+			for _, n := range sc.Names() {
+				switch o := sc.Lookup(n).(type) {
+				case *types.Func:
+					addSig(o.Type().(*types.Signature))
+				case *types.TypeName:
+					if u, ok := o.Type().Underlying().(*types.Struct); ok {
+						for i := 0; i < u.NumFields(); i++ {
+							add(u.Field(i).Type())
+						}
+					}
+					if nt, ok := o.Type().(*types.Named); ok {
+						for i := 0; i < nt.NumMethods(); i++ {
+							addSig(nt.Method(i).Type().(*types.Signature))
+						}
+					}
+				}
+			}
+		}
+	}
+	if o, ok := p.ifaceOwners[it]; ok {
+		return o
+	}
+	for _, ai := range p.ifaceOwnerList {
+		if types.Identical(ai, it) {
+			return p.ifaceOwners[ai]
 		}
 	}
 	return nil

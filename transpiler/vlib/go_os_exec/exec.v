@@ -407,11 +407,11 @@ pub fn (e &ExitError) pid() int {
 pub struct Error_ {
 pub mut:
 	name string
-	err  IError = IError(none)
+	err_ IError = IError(none)
 }
 
 pub fn (e &Error_) msg() string {
-	return 'exec: "${e.name}": ${e.err.msg()}'
+	return 'exec: "${e.name}": ${e.err_.msg()}'
 }
 
 pub fn (e &Error_) code() int {

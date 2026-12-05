@@ -45,8 +45,8 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 	case *types.Pointer, *types.Interface, *types.Struct, *types.Array, *types.Chan:
 		return m, true
 	case *types.Basic:
-		if m.Key().Underlying().(*types.Basic).Kind() == types.Uintptr {
-			return m, true // V maps reject usize keys
+		if k := m.Key().Underlying().(*types.Basic).Kind(); k == types.Uintptr || k == types.Bool {
+			return m, true // V maps reject usize and bool keys
 		}
 	}
 	if t.prog.refMaps[refMapKey(m)] {
@@ -222,7 +222,18 @@ func (p *Program) recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
 }
 
 func (t *pkgT) pmapArgs(m *types.Map) string {
-	return "[" + t.vType(m.Key()) + ", " + t.elemType(m.Elem()) + "]"
+	return "[" + t.fixedArgAlias(t.vType(m.Key())) + ", " + t.fixedArgAlias(t.elemType(m.Elem())) + "]"
+}
+
+// fixedArgAlias names a fixed-array type argument: V does not parse
+// `f[K, [9]T](...)` as a generic call.
+func (t *pkgT) fixedArgAlias(et string) string {
+	if !strings.HasPrefix(et, "[") || !fixedArrRe.MatchString(et) {
+		return et
+	}
+	alias := "Go2vFixT_" + mangle(et)
+	t.addHelper(alias, "type "+alias+" = "+et+"\n")
+	return alias
 }
 
 func (t *pkgT) pmapType(m *types.Map) string {
@@ -511,8 +522,26 @@ func (t *pkgT) pmapMethodCall(c *ast.CallExpr, sel *ast.SelectorExpr, s *types.S
 		fname += "[" + strings.Join(ta, ", ") + "]"
 	}
 	recv := t.expr(sel.X)
+	recvT := t.typeOf(sel.X)
+	if idx := s.Index(); len(idx) > 1 {
+		// promoted from an embedded named map: call it on that field
+		cur := derefType(recvT)
+		for _, d := range idx[:len(idx)-1] {
+			st, ok := cur.Underlying().(*types.Struct)
+			if !ok || d >= st.NumFields() {
+				return "", false
+			}
+			f := st.Field(d)
+			if isIdentLike(recv) && !strings.Contains(recv, ".") {
+				recv = "(" + recv + ")"
+			}
+			recv += "." + t.objName(f)
+			recvT = f.Type()
+			cur = derefType(recvT)
+		}
+	}
 	if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
-		if _, xPtr := t.typeOf(sel.X).(*types.Pointer); !xPtr {
+		if _, xPtr := recvT.(*types.Pointer); !xPtr {
 			recv = "&" + recv
 		}
 	}

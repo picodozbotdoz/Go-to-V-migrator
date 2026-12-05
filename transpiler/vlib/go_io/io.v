@@ -653,6 +653,31 @@ pub fn (l &GoLogger) println_(args ...go2v.Any) {
 	l.output(2, sprint_args(args, true)) or {}
 }
 
+// method forms, for forwarders of an embedded *log.Logger
+pub fn (l &GoLogger) fatal(args ...go2v.Any) {
+	logger_fatal(l, sprint_args(args, false))
+}
+
+pub fn (l &GoLogger) fatalf(format string, args ...go2v.Any) {
+	logger_fatal(l, go2v.sprintf(format, args))
+}
+
+pub fn (l &GoLogger) fatalln(args ...go2v.Any) {
+	logger_fatal(l, sprint_args(args, true))
+}
+
+pub fn (l &GoLogger) panic_(args ...go2v.Any) {
+	logger_panic(l, sprint_args(args, false))
+}
+
+pub fn (l &GoLogger) panicf(format string, args ...go2v.Any) {
+	logger_panic(l, go2v.sprintf(format, args))
+}
+
+pub fn (l &GoLogger) panicln(args ...go2v.Any) {
+	logger_panic(l, sprint_args(args, true))
+}
+
 pub fn logger_fatal(l &GoLogger, s string) {
 	l.output(2, s) or {}
 	exit(1)
