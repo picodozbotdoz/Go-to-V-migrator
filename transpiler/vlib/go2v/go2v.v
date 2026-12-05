@@ -2250,8 +2250,7 @@ pub fn str_replace_n(s string, old string, new string, n int) string {
 }
 
 pub fn lookup_env(key string) (string, bool) {
-	env := os.environ()
-	if v := env[key] {
+	if v := os.getenv_opt(key) {
 		return v, true
 	}
 	return '', false
@@ -3156,10 +3155,16 @@ pub fn (s &OsProcessState) str() string {
 fn C.kill(pid int, sig int) int
 
 // environ is os.Environ: KEY=value strings.
+// environ is os.Environ: the raw environment in order (no map round trip).
 pub fn environ() []string {
 	mut r := []string{}
-	for k, v in os.environ() {
-		r << '${k}=${v}'
+	start := &&char(voidptr(C.environ))
+	for i := 0; true; i++ {
+		x := unsafe { start[i] }
+		if x == 0 {
+			break
+		}
+		r << unsafe { cstring_to_vstring(x) }
 	}
 	return r
 }

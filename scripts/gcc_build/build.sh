@@ -74,6 +74,8 @@ F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict
 # thirdparty objects and -l libraries from V's #flag lines
 OBJS=$(tr -d '"' < $T/cflags | grep -E '\.o$' | grep -v 'out_' | tr '\n' ' ')
 LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
-# tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr
-gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+# tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr.
+# -no-pie: a PIE needs ~250k start-up relocations (6 MB .rela.dyn) that touch
+# the data pages of every V const/vtable: non-PIE starts faster with 7 MB less RSS.
+gcc -no-pie -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT
