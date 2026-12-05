@@ -25,11 +25,11 @@ cost another 3 to 60 minutes.
 
 | DuoDiscover role | Here |
 |---|---|
-| Sentinel (contract, baseline, noise) | `scripts/optimize/contract.md`: objective, allowed paths, metrics, noise floors. Baseline = `main` built from scratch. |
+| Sentinel (contract, baseline, noise) | This document: the objective is gateway CPU and RSS of the pico-only picoclaw build, the noise floors are 0.5 s CPU and 1 thread, and the baseline is `main` built from scratch. |
 | Workers (own branch, profile, own yardstick) | One target per work item, on its own git branch. Run one after another, not in parallel: a single 15 GB machine cannot hold two picoclaw builds at once (V check alone takes 11 GB). |
 | Orchestrator / Combiner | The thread's main session: picks the next target from the headroom table, merges confirmed wins that compose, and re-checks the combination with the true eval. |
-| Critic (anti-gaming) | Review of each diff before the true eval. It must not special-case the bench (for example the mock LLM, the `bench message` text, or the session ids), and the goldens and parity checks must stay unchanged. |
-| Evaluator (sole ledger writer) | `scripts/optimize/true_eval.sh`: a clean worktree at the candidate commit, a fresh go2v build, a full re-transpile, a gcc build, then bench.sh repeated 3 times. It reports the median. Results are appended to `docs/optimization-ledger.md`. Workers never edit the ledger by hand. |
+| Critic (anti-gaming) | Review of each diff before the true eval. It must not special-case the bench (for example the mock LLM, the `bench message` text, or the session ids), and the goldens and parity checks must stay unchanged. A self-review adds little; the guarantee is the correctness gate inside the true eval. |
+| Evaluator (sole ledger writer) | `scripts/optimize/true_eval.sh`: a clean worktree at the candidate commit, a fresh go2v build, a full re-transpile, a gcc build, the goldens of that revision, the agent and gateway Go-parity runs (`parity_gate.py`), then bench.sh repeated 3 times. It reports the median, appended to `docs/optimization-ledger.tsv` with `correct=1`, or `correct=0` when a gate failed: such a candidate scores ⊥ and is left out of fidelity tests. Workers never edit the ledger by hand. |
 | Victory auditor | Before the PR: goldens (`go test ./transpiler/`), agent and gateway parity (`scripts/picoclaw_agent/cmp.sh`, `scripts/picoclaw_gateway/cmp.sh`), and one more true eval from scratch. |
 
 ## Targets: profile, then headroom
@@ -58,14 +58,23 @@ check), and it prints CPU ms, RSS and thread count. It must:
 ## Fidelity tests
 
 Each time a true eval lands, we pair it with the yardstick score of the same
-candidate and drop pairs whose true difference is inside the bench's noise
-floor. We then compute Kendall's tau over the remaining candidates (the
-baseline, every candidate and the reverted variants). If tau is 0.5 or more,
-the yardstick is *validated*. A rank inversion, a wrong winner, or a candidate
-that passes the yardstick but fails goldens or parity marks it as *drifted*.
-In that case we rebuild the yardstick in place (keeping the branch and its
-lessons) or narrow the target. `scripts/optimize/fidelity.py` computes this
-from the ledger.
+candidate (`scripts/optimize/ledger.py tau`). Only candidates that passed the
+correctness gate count, and the yardstick is tested against the objective it
+is meant to move, never a side metric it happens to see. A pair is resolved
+when its true difference is beyond the noise floor. The yardstick is
+*validated* only when all of these hold:
+
+- at least 6 resolved pairs;
+- Kendall tau of 0.5 or more, with a one-sided permutation test p < 0.05
+  (yardstick scores shuffled across candidates);
+- no false positive: a pair where the yardstick claims a gain beyond its own
+  noise (5% by default) while the true difference is inside the noise. Such
+  a pair is counted, not skipped: it is the drift the test exists to catch.
+
+Tied yardstick scores on a resolved pair count against tau (blind). The tool
+also prints the gain rate, the share of true evals that beat every earlier
+candidate. A drifted yardstick is rebuilt in place (keeping the branch and its
+lessons), or the target is narrowed.
 
 ## Loop
 

@@ -31,7 +31,10 @@ cd $T/c
 # C post-passes. All are idempotent and run in both modes, so a RESUME build
 # never links chunks that miss a pass; a chunk whose text changed loses its
 # stale object and is compiled again.
+# a chunk edited by hand since its object was built is stale too
+for f in out_*.c; do [ ! -f ${f%.c}.o ] || [ ! $f -nt ${f%.c}.o ] || rm -f ${f%.c}.o; done
 for f in out.h out_*.c; do md5sum $f; done > $T/sums.before
+for f in out.h out_*.c; do echo "$f $(stat -c %Y $f)"; done > $T/mtimes.before
 # gcc gives empty structs size 0 (V maps with struct{} values then realloc 0
 # bytes and panic); use the one-byte pad that the tcc build has
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
@@ -41,8 +44,11 @@ python3 $S/typeidx.py out_*.c
 # DROP_INIT=1, drop the init-only code pages afterwards (drop_init.c)
 grep -q go2v_pre_init out_x.c || sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
 python3 $S/bigfn.py out_*.c
-for f in out.h out_*.c; do md5sum $f; done | diff - $T/sums.before | awk '/^</{print $3}' | while read f; do
-  [ "$f" = out.h ] && rm -f out_*.o || rm -f ${f%.c}.o; done
+for f in out.h out_*.c; do md5sum $f; done | diff - $T/sums.before | awk '/^</{print $3}' > $T/changed
+while read f; do [ "$f" = out.h ] && rm -f out_*.o || rm -f ${f%.c}.o; done < $T/changed
+# the passes rewrite files they did not change: give those their old mtime
+# back so the staleness check above stays meaningful on the next RESUME
+while read f m; do grep -qx "$f" $T/changed || touch -d @$m $f; done < $T/mtimes.before
 cd $T/c
 # GC_CLOSURES=1 (default): closures are GC objects (gc_closure.c) instead of
 # V's never-freed trampolines; needs executable GC heap pages
