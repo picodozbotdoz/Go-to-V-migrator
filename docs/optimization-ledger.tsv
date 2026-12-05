@@ -53,3 +53,7 @@ lineage	d1-codegen	review	parent=c6-fixed
 true	main0	a35eb7e	time=2026-12-05T11:28Z	runs=3	correct=1	agent_cpu_ms=53.7	agent_rss_mb=57	final_rss_mb=89.9	gw_cpu_s=11.03	idle_rss_mb=37	peak_rss_mb=90.5	ready_ms=44	startup_cpu_ms=30.3	startup_rss_mb=56.5	threads=27
 true	startup1	a5e28db	time=2026-12-05T11:58Z	runs=3	correct=1	agent_cpu_ms=45.9	agent_rss_mb=48.9	final_rss_mb=83.2	gw_cpu_s=11.95	idle_rss_mb=28.2	peak_rss_mb=83.8	ready_ms=42	startup_cpu_ms=26.6	startup_rss_mb=48.9	threads=27
 true	main0b	a35eb7e	time=2026-12-05T12:10Z	runs=3	correct=1	agent_cpu_ms=57	agent_rss_mb=60.7	final_rss_mb=96.7	gw_cpu_s=12.53	idle_rss_mb=37.9	peak_rss_mb=97.3	ready_ms=65	startup_cpu_ms=32.8	startup_rss_mb=59.8	threads=27
+true	startup2	1ca7168	time=2026-12-05T12:47Z	runs=3	correct=1	agent_cpu_ms=44	agent_rss_mb=50.3	final_rss_mb=95.5	gw_cpu_s=12.16	idle_rss_mb=29.5	peak_rss_mb=95.9	ready_ms=44	startup_cpu_ms=23.8	startup_rss_mb=49.1	threads=27
+true	startup1b	a5e28db	time=2026-12-05T12:57Z	runs=3	correct=1	agent_cpu_ms=42.4	agent_rss_mb=48.5	final_rss_mb=91	gw_cpu_s=12.2	idle_rss_mb=27.8	peak_rss_mb=91.6	ready_ms=42	startup_cpu_ms=27.8	startup_rss_mb=48.5	threads=27
+lineage	startup1	relink-callgrind	parent=main0
+lineage	startup2	relink-callgrind	parent=startup1
