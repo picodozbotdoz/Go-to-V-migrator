@@ -442,7 +442,23 @@ fn utf8_rune(mut out []u8, r_ int) {
 // escapes and replacing invalid UTF-8 with U+FFFD like Go.
 fn (mut p Parser) str_lit() !string {
 	p.pos++
-	mut out := []u8{}
+	// fast path: a plain ASCII literal (no escapes) is one substring
+	start := p.pos
+	for p.pos < p.src.len {
+		c := p.src[p.pos]
+		if c == `"` {
+			p.pos++
+			return p.src[start..p.pos - 1]
+		}
+		if c < 0x20 || c >= 0x80 || c == `\\` {
+			break
+		}
+		p.pos++
+	}
+	mut out := []u8{cap: p.pos - start + 16}
+	if p.pos > start {
+		unsafe { out.push_many(p.src.str + start, p.pos - start) }
+	}
 	for {
 		if p.pos >= p.src.len {
 			return p.char_at_err('')
@@ -593,13 +609,23 @@ pub fn write_str(mut b strings.Builder, s string, html bool) {
 	b.write_u8(`"`)
 	mut i := 0
 	for i < s.len {
+		// copy a run of plain ASCII in one write
+		run := i
+		for i < s.len {
+			ch := s[i]
+			if ch < 0x20 || ch >= 0x80 || ch == `"` || ch == `\\` || (html && (ch == `<` || ch == `>` || ch == `&`)) {
+				break
+			}
+			i++
+		}
+		if i > run {
+			unsafe { b.write_ptr(s.str + run, i - run) }
+			if i >= s.len {
+				break
+			}
+		}
 		c := s[i]
 		if c < 0x80 {
-			if c >= 0x20 && c != `"` && c != `\\` && (!html || (c != `<` && c != `>` && c != `&`)) {
-				b.write_u8(c)
-				i++
-				continue
-			}
 			match c {
 				`\\`, `"` {
 					b.write_u8(`\\`)

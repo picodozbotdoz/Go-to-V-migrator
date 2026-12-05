@@ -740,58 +740,167 @@ pub fn (t Time_) str() string {
 }
 
 // ---- Timer / Ticker ----
+// All timers and tickers share one scheduler thread with a min-heap of
+// deadlines (like Go's runtime timers), instead of one sleeping thread per
+// timer: a stopped timer leaves the heap at once, so a Stop/Reset costs a
+// heap update and no thread start.
+
+@[heap]
+struct TimerNode {
+mut:
+	when i64 // monotonic ns
+	idx  int = -1 // heap index, -1 when not scheduled
+	tm   &Timer  = unsafe { nil }
+	tk   &Ticker = unsafe { nil }
+}
+
+__global gotime_mu = sync.new_mutex()
+__global gotime_heap = []&TimerNode{}
+__global gotime_wake = sync.new_semaphore()
+__global gotime_started = false
+
+@[inline]
+fn mono() i64 {
+	return i64(time.sys_mono_now())
+}
+
+fn heap_swap(i int, j int) {
+	gotime_heap[i], gotime_heap[j] = gotime_heap[j], gotime_heap[i]
+	gotime_heap[i].idx = i
+	gotime_heap[j].idx = j
+}
+
+fn heap_up(i0 int) {
+	mut i := i0
+	for i > 0 {
+		p := (i - 1) / 2
+		if gotime_heap[p].when <= gotime_heap[i].when {
+			break
+		}
+		heap_swap(i, p)
+		i = p
+	}
+}
+
+fn heap_down(i0 int) {
+	mut i := i0
+	n := gotime_heap.len
+	for {
+		l := 2 * i + 1
+		if l >= n {
+			break
+		}
+		mut m := l
+		if l + 1 < n && gotime_heap[l + 1].when < gotime_heap[l].when {
+			m = l + 1
+		}
+		if gotime_heap[i].when <= gotime_heap[m].when {
+			break
+		}
+		heap_swap(i, m)
+		i = m
+	}
+}
+
+// heap_add schedules n (gotime_mu held) and wakes the scheduler when n
+// became the earliest deadline.
+fn heap_add(mut n TimerNode, when i64) {
+	n.when = when
+	n.idx = gotime_heap.len
+	gotime_heap << n
+	heap_up(n.idx)
+	if !gotime_started {
+		gotime_started = true
+		spawn timer_loop()
+	} else if n.idx == 0 {
+		gotime_wake.post()
+	}
+}
+
+// heap_del unschedules n (gotime_mu held); reports whether it was pending.
+fn heap_del(mut n TimerNode) bool {
+	i := n.idx
+	if i < 0 {
+		return false
+	}
+	last := gotime_heap.len - 1
+	if i != last {
+		heap_swap(i, last)
+	}
+	gotime_heap.delete_last()
+	n.idx = -1
+	if i != last {
+		heap_down(i)
+		heap_up(i)
+	}
+	return true
+}
+
+fn timer_loop() {
+	mut due := []&TimerNode{}
+	for {
+		gotime_mu.lock()
+		cur := mono()
+		mut wait := i64(-1)
+		for gotime_heap.len > 0 {
+			mut n := gotime_heap[0]
+			if n.when > cur {
+				wait = n.when - cur
+				break
+			}
+			heap_del(mut n)
+			if n.tk != unsafe { nil } {
+				// keep the ticker's cadence, dropping ticks it fell behind on
+				mut next := n.when + i64(n.tk.period)
+				if next <= cur {
+					next = cur + i64(n.tk.period)
+				}
+				heap_add(mut n, next)
+			}
+			due << n
+		}
+		gotime_mu.unlock()
+		for n in due {
+			if n.tk != unsafe { nil } {
+				_ := n.tk.c.try_push(now())
+				go2v.sel_notify()
+			} else if f := n.tm.f {
+				spawn f()
+			} else {
+				_ := n.tm.c.try_push(now())
+				go2v.sel_notify()
+			}
+		}
+		if due.len > 0 {
+			due.clear()
+			continue
+		}
+		if wait < 0 {
+			gotime_wake.wait()
+		} else {
+			gotime_wake.timed_wait(time.Duration(wait))
+		}
+	}
+}
 
 pub struct Timer {
 pub mut:
 	c chan Time_
 mut:
-	mu     &sync.Mutex = sync.new_mutex()
-	gen    int
-	active bool
-	f      ?fn ()
-	// wake interrupts the waiting thread on stop/reset (no polling)
-	wake &sync.Semaphore = sync.new_semaphore()
+	f    ?fn ()
+	node &TimerNode = unsafe { nil }
 }
 
 fn (mut t Timer) arm(d Duration_) {
-	t.mu.lock()
-	t.gen++
-	g := t.gen
-	t.active = true
-	t.mu.unlock()
-	spawn timer_run(mut t, g, d)
-}
-
-fn timer_run(mut t Timer, g int, d Duration_) {
-	deadline := now().add(d)
-	for {
-		left := until(deadline)
-		if left <= 0 {
-			break
-		}
-		// sleeps until the deadline or a stop/reset (a wake-up meant for an
-		// older run only causes another loop)
-		t.wake.timed_wait(time.Duration(i64(left)))
-		t.mu.lock()
-		stale := t.gen != g
-		t.mu.unlock()
-		if stale {
-			return
+	gotime_mu.lock()
+	if t.node == unsafe { nil } {
+		t.node = &TimerNode{
+			tm: t
 		}
 	}
-	t.mu.lock()
-	if t.gen != g || !t.active {
-		t.mu.unlock()
-		return
-	}
-	t.active = false
-	t.mu.unlock()
-	if f := t.f {
-		spawn f()
-	} else {
-		_ := t.c.try_push(now())
-		go2v.sel_notify()
-	}
+	heap_del(mut t.node)
+	heap_add(mut t.node, mono() + i64(d))
+	gotime_mu.unlock()
 }
 
 pub fn new_timer(d Duration_) &Timer {
@@ -816,12 +925,12 @@ pub fn after(d Duration_) chan Time_ {
 }
 
 pub fn (mut t Timer) stop() bool {
-	t.mu.lock()
-	was := t.active
-	t.active = false
-	t.gen++
-	t.mu.unlock()
-	t.wake.post()
+	if t.node == unsafe { nil } {
+		return false
+	}
+	gotime_mu.lock()
+	was := heap_del(mut t.node)
+	gotime_mu.unlock()
 	return was
 }
 
@@ -838,31 +947,8 @@ pub struct Ticker {
 pub mut:
 	c chan Time_
 mut:
-	mu     &sync.Mutex = sync.new_mutex()
-	gen    int
 	period Duration_
-	wake   &sync.Semaphore = sync.new_semaphore()
-}
-
-fn ticker_run(mut t Ticker, g int, d Duration_) {
-	mut next := now().add(d)
-	for {
-		left := until(next)
-		if left > 0 {
-			t.wake.timed_wait(time.Duration(i64(left)))
-		}
-		t.mu.lock()
-		stale := t.gen != g
-		t.mu.unlock()
-		if stale {
-			return
-		}
-		if until(next) <= 0 {
-			_ := t.c.try_push(now())
-			go2v.sel_notify()
-			next = next.add(d)
-		}
-	}
+	node   &TimerNode = unsafe { nil }
 }
 
 pub fn new_ticker(d Duration_) &Ticker {
@@ -873,8 +959,12 @@ pub fn new_ticker(d Duration_) &Ticker {
 		c:      chan Time_{cap: 1}
 		period: d
 	}
-	t.gen = 1
-	spawn ticker_run(mut t, 1, d)
+	t.node = &TimerNode{
+		tk: t
+	}
+	gotime_mu.lock()
+	heap_add(mut t.node, mono() + i64(d))
+	gotime_mu.unlock()
 	return t
 }
 
@@ -883,20 +973,20 @@ pub fn tick(d Duration_) chan Time_ {
 }
 
 pub fn (mut t Ticker) stop() {
-	t.mu.lock()
-	t.gen++
-	t.mu.unlock()
-	t.wake.post()
+	gotime_mu.lock()
+	heap_del(mut t.node)
+	gotime_mu.unlock()
 }
 
 pub fn (mut t Ticker) reset(d Duration_) {
-	t.mu.lock()
-	t.gen++
-	g := t.gen
+	if d <= 0 {
+		panic('non-positive interval for Ticker.Reset')
+	}
+	gotime_mu.lock()
 	t.period = d
-	t.mu.unlock()
-	t.wake.post()
-	spawn ticker_run(mut t, g, d)
+	heap_del(mut t.node)
+	heap_add(mut t.node, mono() + i64(d))
+	gotime_mu.unlock()
 }
 
 // go2v_stringer marks fmt.Stringer implementers (see go2v.Stringer).

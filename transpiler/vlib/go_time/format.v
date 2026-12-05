@@ -446,7 +446,83 @@ pub fn parse_in_location(layout_ string, value_ string, loc &Location) !Time_ {
 	return parse_in(layout_, value_, loc, false)
 }
 
+struct Rfc3339Parts {
+	year  int
+	month int
+	day   int
+	hour  int
+	min   int
+	sec   int
+	nsec  int
+	off   int
+	z     bool // 'Z' suffix
+}
+
+@[inline]
+fn dig2(v string, i int) int {
+	a, b := v[i], v[i + 1]
+	if a < `0` || a > `9` || b < `0` || b > `9` {
+		return -1
+	}
+	return int(a - `0`) * 10 + int(b - `0`)
+}
+
+// rfc3339_fast parses the canonical RFC 3339 form
+// (2006-01-02T15:04:05[.frac](Z|+07:00)); anything else is left to the
+// general layout-driven parser (as Go's own parseRFC3339 fast path does).
+fn rfc3339_fast(v string) ?Rfc3339Parts {
+	if v.len < 20 || v[4] != `-` || v[7] != `-` || v[10] != `T` || v[13] != `:` || v[16] != `:` {
+		return none
+	}
+	y1, y2 := dig2(v, 0), dig2(v, 2)
+	mo, d, h, mi, sc := dig2(v, 5), dig2(v, 8), dig2(v, 11), dig2(v, 14), dig2(v, 17)
+	if y1 < 0 || y2 < 0 || mo < 1 || mo > 12 || d < 1 || h < 0 || h > 23 || mi < 0 || sc < 0 {
+		return none
+	}
+	mut i := 19
+	mut ns := 0
+	if v[i] == `.` {
+		mut j := i + 1
+		for j < v.len && v[j] >= `0` && v[j] <= `9` {
+			j++
+		}
+		if j == i + 1 {
+			return none
+		}
+		ns = frac_nanos(v[i + 1..j])
+		i = j
+	}
+	if i == v.len - 1 && v[i] == `Z` {
+		return Rfc3339Parts{y1 * 100 + y2, mo, d, h, mi, sc, ns, 0, true}
+	}
+	if i + 6 != v.len || (v[i] != `+` && v[i] != `-`) || v[i + 3] != `:` {
+		return none
+	}
+	hh, mm := dig2(v, i + 1), dig2(v, i + 4)
+	if hh < 0 || mm < 0 {
+		return none
+	}
+	sign := if v[i] == `-` { -1 } else { 1 }
+	return Rfc3339Parts{y1 * 100 + y2, mo, d, h, mi, sc, ns, sign * (hh * 3600 + mm * 60), false}
+}
+
 fn parse_in(layout_ string, value_ string, loc &Location, utc_default bool) !Time_ {
+	if layout_ == rfc3339 || layout_ == rfc3339_nano {
+		if p := rfc3339_fast(value_) {
+			if p.day <= days_in(Month(p.month), p.year) {
+				// same zone choice as the general path below
+				if p.z {
+					return date(p.year, Month(p.month), p.day, p.hour, p.min, p.sec, p.nsec, utc)
+				}
+				zl := if p.off == local.offset && !utc_default {
+					local
+				} else {
+					fixed_zone('', p.off)
+				}
+				return date(p.year, Month(p.month), p.day, p.hour, p.min, p.sec, p.nsec, zl)
+			}
+		}
+	}
 	mut l := layout_
 	mut v := value_
 	mut year := 1

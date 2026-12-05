@@ -1634,7 +1634,7 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 				if strings.HasPrefix(x, "*") {
 					x = "(" + x + ")"
 				}
-				t.p("%sfor %s in %s.runes() {", lbl, v, x)
+				t.p("%sfor %s in %s.runes_iterator() {", lbl, v, x)
 			} else {
 				t.ensureRuneHelper()
 				ra := t.tmp("ra")

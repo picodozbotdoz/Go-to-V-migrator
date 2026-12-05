@@ -170,8 +170,13 @@ pub mut:
 	slice_of  int // index of []T when registered
 }
 
-__global type_registry = map[int]&RType{}
+// type_reg is indexed by V type index (dense small ints): a plain array is
+// much cheaper than a map for the thousands of descriptors registered at
+// startup. type_by_name is filled lazily from named_pending on the first
+// lookup by name (rare: synthesized pointer/slice/array descriptors).
+__global type_reg = []&RType{}
 __global type_by_name = map[string]&RType{}
+__global named_pending = []&RType{}
 __global unlinked = []&RType{}
 __global fields_mu = &sync.Mutex{}
 
@@ -310,14 +315,14 @@ fn (d &RType) call0_(p voidptr, s string) ?[]go2v.Any {
 
 // register records d (first registration of an index wins).
 pub fn register(d &RType) {
-	if d.idx != 0 && d.idx !in type_registry {
-		type_registry[d.idx] = d
+	if d.idx != 0 && !reg_has(d.idx) {
+		reg_set(d.idx, d)
 	}
-	if d.box_idx != 0 && d.box_idx !in type_registry {
-		type_registry[d.box_idx] = d
+	if d.box_idx != 0 && !reg_has(d.box_idx) {
+		reg_set(d.box_idx, d)
 	}
-	if d.str_ != '' && d.str_ !in type_by_name {
-		type_by_name[d.str_] = d
+	if d.str_ != '' {
+		named_pending << d
 	}
 	if d.kind == k_ptr || d.kind == k_slice {
 		if !link_one(d) {
@@ -326,10 +331,52 @@ pub fn register(d &RType) {
 	}
 }
 
+@[inline]
+fn reg_has(idx int) bool {
+	return idx > 0 && idx < type_reg.len && type_reg[idx] != unsafe { nil }
+}
+
+fn reg_get(idx int) ?&RType {
+	if reg_has(idx) {
+		return type_reg[idx]
+	}
+	return none
+}
+
+fn reg_set(idx int, d &RType) {
+	if idx >= type_reg.len {
+		mut n := if type_reg.len == 0 { 1024 } else { type_reg.len }
+		for n <= idx {
+			n *= 2
+		}
+		for type_reg.len < n {
+			type_reg << unsafe { &RType(nil) }
+		}
+	}
+	type_reg[idx] = d
+}
+
+// name_get looks a descriptor up by its Go type string (registered ones win
+// over synthesized ones, as with eager registration).
+fn name_get(key string) ?&RType {
+	if named_pending.len > 0 {
+		for d in named_pending {
+			if d.str_ !in type_by_name {
+				type_by_name[d.str_] = d
+			}
+		}
+		named_pending.clear()
+	}
+	if d := type_by_name[key] {
+		return d
+	}
+	return none
+}
+
 // link_one sets the element's ptr_to/slice_of (false: element not yet
 // registered).
 fn link_one(d &RType) bool {
-	if e := type_registry[d.elem_idx] {
+	if e := reg_get(d.elem_idx) {
 		unsafe {
 			mut em := e
 			if d.kind == k_ptr {
@@ -361,7 +408,7 @@ fn link() {
 
 // by_idx is the descriptor registered for V type index idx.
 pub fn by_idx(idx int) &RType {
-	if d := type_registry[idx] {
+	if d := reg_get(idx) {
 		return d
 	}
 	panic('reflect: no type information for V type index ${idx} (go2v did not register it)')
@@ -369,11 +416,11 @@ pub fn by_idx(idx int) &RType {
 
 // known_idx: go2v registered type information for V type index idx.
 pub fn known_idx(idx int) bool {
-	return idx in type_registry
+	return reg_has(idx)
 }
 
 fn opt_idx(idx int) ?&RType {
-	if d := type_registry[idx] {
+	if d := reg_get(idx) {
 		return d
 	}
 	return none
@@ -1113,7 +1160,7 @@ fn pointer_desc(d &RType) &RType {
 		return by_idx(d.ptr_to)
 	}
 	key := '*' + d.str_
-	if pd := type_by_name[key] {
+	if pd := name_get(key) {
 		return pd
 	}
 	pd := &RType{
@@ -1968,7 +2015,7 @@ pub fn slice_of(t Type) Type {
 		return Type(by_idx(d.slice_of))
 	}
 	key := '[]' + d.str_
-	if sd := type_by_name[key] {
+	if sd := name_get(key) {
 		return Type(sd)
 	}
 	sd := &RType{
@@ -1985,7 +2032,7 @@ pub fn slice_of(t Type) Type {
 pub fn array_of(n int, t Type) Type {
 	d := t.go2v_rtype()
 	key := '[${n}]' + d.str_
-	if ad := type_by_name[key] {
+	if ad := name_get(key) {
 		return Type(ad)
 	}
 	ad := &RType{
