@@ -106,7 +106,7 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			if _, isFn := st.Underlying().(*types.Signature); isFn {
 				// a push iterator body for a lowered iter.Seq: run it eagerly
 				t.imports["go2v"] = true
-				el := t.vType(types.Unalias(target).(*types.Named).TypeArgs().At(0))
+				el := t.elemType(types.Unalias(target).(*types.Named).TypeArgs().At(0))
 				return "go2v.seq_collect[" + el + "](" + t.expr(e) + ")"
 			}
 		}
@@ -704,6 +704,28 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				t.needImportsFor(v)
 				return v
 			}
+			if fn, ok := obj.(*types.Func); ok && t.isMapped(pn.Imported().Path()) && stdResultFuncs[key] {
+				if tmpl, ok := stdFuncs[key]; ok {
+					// an error-returning mapped function used as a value
+					// (var readFile = os.ReadFile): a closure propagating
+					// the template's result
+					sig := fn.Type().(*types.Signature)
+					if !sig.Variadic() {
+						var ps, args []string
+						for i := 0; i < sig.Params().Len(); i++ {
+							a := fmt.Sprintf("a%d", i)
+							args = append(args, a)
+							ps = append(ps, a+" "+t.vType(sig.Params().At(i).Type()))
+						}
+						body := t.applyTemplate(tmpl, args) + "!"
+						t.needImportsFor(body)
+						if sig.Results().Len() > 1 {
+							body = "return " + body
+						}
+						return "fn (" + strings.Join(ps, ", ") + ") " + t.resultString(sig) + " { " + body + " }"
+					}
+				}
+			}
 			if fn, ok := obj.(*types.Func); ok && t.isMapped(pn.Imported().Path()) && !stdResultFuncs[key] {
 				if tmpl, ok := stdFuncs[key]; ok {
 					// a mapped function used as a value (strings.FieldsFunc(s,
@@ -1002,15 +1024,15 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 		}
 		if at, ok := t.typeOf(x.X).Underlying().(*types.Array); ok && !t.loweredArray(at) {
 			// V cannot reference a stack fixed array outside unsafe
-			return "unsafe { &" + t.expr(x.X) + " }"
+			return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
 		}
 		if ix, ok := ast.Unparen(x.X).(*ast.IndexExpr); ok {
 			switch t.typeOf(ix.X).Underlying().(type) {
 			case *types.Slice, *types.Array:
-				return "unsafe { &" + t.expr(x.X) + " }"
+				return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
 			case *types.Pointer:
 				if isArrayPtr(t.typeOf(ix.X)) {
-					return "unsafe { &" + t.expr(x.X) + " }"
+					return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
 				}
 			}
 		}
@@ -1324,6 +1346,13 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 	sig, _ := ftv.Type.Underlying().(*types.Signature)
 	t.callFun = fun
 	f := t.expr(fun)
+	if ix, ok := fun.(*ast.IndexExpr); ok {
+		switch t.typeOf(ix.X).Underlying().(type) {
+		case *types.Slice, *types.Array, *types.Map, *types.Pointer:
+			// fns[i](x): V reads name[expr](...) as a generic call
+			f = "(" + f + ")"
+		}
+	}
 	if strings.HasPrefix(f, "*") {
 		// V cannot call `(*p)(args)` (it reads `(*p)` then `(args)`)
 		tmp := t.tmp("fp")
@@ -1436,7 +1465,7 @@ func (t *pkgT) inferredTypeArgs(fun ast.Expr, c *ast.CallExpr) string {
 		if shim && i < tps.Len() && isSliceConstraint(tps.At(i)) {
 			continue
 		}
-		as = append(as, t.vType(inst.TypeArgs.At(i)))
+		as = append(as, t.elemType(inst.TypeArgs.At(i))) // `[fn ()]` misparses
 	}
 	if d := t.duckTypeArgs(fun, c); d != "" {
 		as = append(as, strings.TrimPrefix(d, ", "))
@@ -2944,7 +2973,7 @@ func (t *pkgT) explicitInst(fun ast.Expr) string {
 	}
 	var args []string
 	for i := 0; i < inst.TypeArgs.Len(); i++ {
-		args = append(args, t.vType(inst.TypeArgs.At(i)))
+		args = append(args, t.elemType(inst.TypeArgs.At(i)))
 	}
 	return base + "[" + strings.Join(args, ", ") + "]"
 }

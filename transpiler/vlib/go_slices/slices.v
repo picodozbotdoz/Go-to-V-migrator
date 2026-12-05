@@ -294,3 +294,24 @@ pub fn chunk[E](s []E, n int) [][]E {
 	}
 	return out
 }
+
+// values is slices.Values (iter.Seq lowers to a slice).
+pub fn values[E](s []E) []E {
+	return s.clone()
+}
+
+// backward is slices.Backward: an iter.Seq2 push iterator.
+pub fn backward[E](s []E) fn (fn (int, E) bool) {
+	return fn [s] [E](yield fn (int, E) bool) {
+		for i := s.len - 1; i >= 0; i-- {
+			if !yield(i, s[i]) {
+				return
+			}
+		}
+	}
+}
+
+// clip is slices.Clip: appending to the result never overwrites s.
+pub fn clip[E](s []E) []E {
+	return s.clone()
+}

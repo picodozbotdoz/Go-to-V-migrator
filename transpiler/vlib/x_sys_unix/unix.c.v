@@ -53,11 +53,8 @@ pub mut:
 
 // errno_err renders errno like Go's syscall.Errno.Error.
 fn errno_err() IError {
-	m := unsafe { cstring_to_vstring(C.strerror(C.errno)) }
-	if m.len > 0 && m[0] >= `A` && m[0] <= `Z` {
-		return error(m[..1].to_lower() + m[1..])
-	}
-	return error(m)
+	// an Errno, so errors.Is(err, unix.EINTR) and err == unix.EAGAIN work
+	return go_syscall.ErrnoErrBox{go_syscall.Errno(C.errno)}
 }
 
 pub fn ioctl_get_termios(fd int, req u64) !&Termios {
@@ -186,6 +183,173 @@ pub fn mmap_ptr(fd int, offset i64, addr voidptr, length usize, prot int, flags 
 
 pub fn munmap_ptr(addr voidptr, length usize) ! {
 	if C.munmap(addr, length) != 0 {
+		return errno_err()
+	}
+}
+
+// ---- reasonix: flock, *at, epoll, inotify, mmap/madvise/mlock ----
+
+#include <sys/file.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
+#include <stdio.h>
+
+fn C.flock(int, int) int
+fn C.openat(int, &char, int, ...int) int
+fn C.unlinkat(int, &char, int) int
+fn C.renameat(int, &char, int, &char) int
+fn C.mkdirat(int, &char, u32) int
+fn C.epoll_create1(int) int
+fn C.epoll_ctl(int, int, int, voidptr) int
+fn C.epoll_wait(int, voidptr, int, int) int
+fn C.inotify_init1(int) int
+fn C.inotify_add_watch(int, &char, u32) int
+fn C.inotify_rm_watch(int, int) int
+fn C.madvise(voidptr, usize, int) int
+fn C.mlock(voidptr, usize) int
+fn C.munlock(voidptr, usize) int
+
+// EpollEvent matches the kernel's packed struct epoll_event on amd64.
+pub struct EpollEvent {
+pub mut:
+	events u32
+	fd     i32
+	pad    i32
+}
+
+pub struct InotifyEvent {
+pub mut:
+	wd     i32
+	mask   u32
+	cookie u32
+	len    u32
+}
+
+pub fn flock(fd int, how int) ! {
+	if C.flock(fd, how) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn openat(dirfd int, path string, flags int, mode u32) !int {
+	fd := C.openat(dirfd, &char(path.str), flags, int(mode))
+	if fd < 0 {
+		return errno_err()
+	}
+	return fd
+}
+
+pub fn unlinkat(dirfd int, path string, flags int) ! {
+	if C.unlinkat(dirfd, &char(path.str), flags) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn renameat(olddirfd int, oldpath string, newdirfd int, newpath string) ! {
+	if C.renameat(olddirfd, &char(oldpath.str), newdirfd, &char(newpath.str)) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn renameat2(olddirfd int, oldpath string, newdirfd int, newpath string, flags u64) ! {
+	// SYS_renameat2 = 316 on amd64
+	r := C.go2v_raw_syscall(316, olddirfd, i64(oldpath.str), newdirfd, i64(newpath.str), i64(flags), 0)
+	if r < 0 {
+		return errno_err()
+	}
+}
+
+pub fn mkdirat(dirfd int, path string, mode u32) ! {
+	if C.mkdirat(dirfd, &char(path.str), mode) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn fcntl_int(fd usize, cmd int, arg int) !int {
+	r := C.fcntl(int(fd), cmd, arg)
+	if r < 0 {
+		return errno_err()
+	}
+	return r
+}
+
+pub fn epoll_create1(flag int) !int {
+	fd := C.epoll_create1(flag)
+	if fd < 0 {
+		return errno_err()
+	}
+	return fd
+}
+
+pub fn epoll_ctl(epfd int, op int, fd int, event &EpollEvent) ! {
+	if C.epoll_ctl(epfd, op, fd, voidptr(event)) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn epoll_wait(epfd int, events []EpollEvent, msec int) !int {
+	n := C.epoll_wait(epfd, events.data, events.len, msec)
+	if n < 0 {
+		return errno_err()
+	}
+	return n
+}
+
+pub fn inotify_init1(flags int) !int {
+	fd := C.inotify_init1(flags)
+	if fd < 0 {
+		return errno_err()
+	}
+	return fd
+}
+
+pub fn inotify_add_watch(fd int, path string, mask u32) !int {
+	wd := C.inotify_add_watch(fd, &char(path.str), mask)
+	if wd < 0 {
+		return errno_err()
+	}
+	return wd
+}
+
+pub fn inotify_rm_watch(fd int, wd u32) !int {
+	r := C.inotify_rm_watch(fd, int(wd))
+	if r < 0 {
+		return errno_err()
+	}
+	return r
+}
+
+pub fn mmap(fd int, offset i64, length int, prot int, flags int) ![]u8 {
+	p := C.mmap(unsafe { nil }, usize(length), prot, flags, fd, offset)
+	if i64(p) == -1 {
+		return errno_err()
+	}
+	return unsafe { (&u8(p)).vbytes(length) }
+}
+
+pub fn munmap(b []u8) ! {
+	if b.len == 0 {
+		return
+	}
+	if C.munmap(b.data, usize(b.len)) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn madvise(b []u8, advice int) ! {
+	if C.madvise(b.data, usize(b.len), advice) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn mlock(b []u8) ! {
+	if C.mlock(b.data, usize(b.len)) != 0 {
+		return errno_err()
+	}
+}
+
+pub fn munlock(b []u8) ! {
+	if C.munlock(b.data, usize(b.len)) != 0 {
 		return errno_err()
 	}
 }

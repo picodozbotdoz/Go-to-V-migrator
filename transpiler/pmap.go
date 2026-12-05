@@ -42,7 +42,7 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 		return nil, false
 	}
 	switch m.Key().Underlying().(type) {
-	case *types.Pointer, *types.Interface, *types.Struct, *types.Array:
+	case *types.Pointer, *types.Interface, *types.Struct, *types.Array, *types.Chan:
 		return m, true
 	case *types.Basic:
 		if m.Key().Underlying().(*types.Basic).Kind() == types.Uintptr {

@@ -280,6 +280,13 @@ pub fn with_cancel_cause(parent Context) (Context, CancelCauseFunc) {
 }
 
 pub fn with_deadline(parent Context, d go_time.Time_) (Context, CancelFunc) {
+	return with_deadline_cause(parent, d, IError(none))
+}
+
+// with_deadline_cause is context.WithDeadlineCause: cause (when not nil)
+// becomes context.Cause on expiry.
+pub fn with_deadline_cause(parent Context, d go_time.Time_, cause IError) (Context, CancelFunc) {
+	dl_cause := if cause is none { IError(deadline_exceeded) } else { cause }
 	mut p := parent
 	cur, ok := p.deadline()
 	if ok {
@@ -294,7 +301,7 @@ pub fn with_deadline(parent Context, d go_time.Time_) (Context, CancelFunc) {
 	c.deadline_ = d
 	left := go_time.until(d)
 	if left <= 0 {
-		c.cancel(deadline_exceeded, deadline_exceeded)
+		c.cancel(deadline_exceeded, dl_cause)
 		return c, fn [mut c] () {
 			c.cancel(canceled, canceled)
 		}
@@ -302,8 +309,8 @@ pub fn with_deadline(parent Context, d go_time.Time_) (Context, CancelFunc) {
 	c.mu.lock()
 	if _ := c.err_v {
 	} else {
-		c.timer = go_time.after_func(left, fn [mut c] () {
-			c.cancel(deadline_exceeded, deadline_exceeded)
+		c.timer = go_time.after_func(left, fn [mut c, dl_cause] () {
+			c.cancel(deadline_exceeded, dl_cause)
 		})
 	}
 	c.mu.unlock()
@@ -314,6 +321,10 @@ pub fn with_deadline(parent Context, d go_time.Time_) (Context, CancelFunc) {
 
 pub fn with_timeout(parent Context, timeout go_time.Duration_) (Context, CancelFunc) {
 	return with_deadline(parent, go_time.now().add(timeout))
+}
+
+pub fn with_timeout_cause(parent Context, timeout go_time.Duration_, cause IError) (Context, CancelFunc) {
+	return with_deadline_cause(parent, go_time.now().add(timeout), cause)
 }
 
 pub fn with_value(parent Context, key go2v.Any, val go2v.Any) Context {

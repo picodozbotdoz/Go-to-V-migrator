@@ -923,6 +923,37 @@ pub mut:
 	force_attempt_http2     bool
 	proxy                   fn (&Request) !&go_net_url.URL = unsafe { nil }
 	dial_context            fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
+	protocols               &Protocols = unsafe { nil } // go2v speaks HTTP/1.1 only
+}
+
+// Protocols is http.Protocols (recorded, not acted on: go2v is HTTP/1.1).
+pub struct Protocols {
+mut:
+	bits int
+}
+
+pub fn (p &Protocols) http1() bool {
+	return p.bits & 1 != 0
+}
+
+pub fn (mut p Protocols) set_http1(ok bool) {
+	p.bits = if ok { p.bits | 1 } else { p.bits & ~1 }
+}
+
+pub fn (p &Protocols) http2() bool {
+	return p.bits & 2 != 0
+}
+
+pub fn (mut p Protocols) set_http2(ok bool) {
+	p.bits = if ok { p.bits | 2 } else { p.bits & ~2 }
+}
+
+pub fn (p &Protocols) unencrypted_http2() bool {
+	return p.bits & 4 != 0
+}
+
+pub fn (mut p Protocols) set_unencrypted_http2(ok bool) {
+	p.bits = if ok { p.bits | 4 } else { p.bits & ~4 }
 }
 
 pub fn (mut t Transport) round_trip(r &Request) !&Response {
@@ -1329,8 +1360,46 @@ pub mut:
 	unparsed    []string
 }
 
+// str is Cookie.String: the Set-Cookie serialization (or the Cookie
+// header form when only name and value are set).
 pub fn (c &Cookie) str() string {
-	return c.name + '=' + c.value
+	mut b := c.name + '=' + c.value
+	if c.path.len > 0 {
+		b += '; Path=' + c.path
+	}
+	if c.domain.len > 0 {
+		b += '; Domain=' + c.domain.trim_left('.')
+	}
+	if !c.expires.is_zero() {
+		b += '; Expires=' + c.expires.utc().format('Mon, 02 Jan 2006 15:04:05 GMT')
+	}
+	if c.max_age > 0 {
+		b += '; Max-Age=' + c.max_age.str()
+	} else if c.max_age < 0 {
+		b += '; Max-Age=0'
+	}
+	if c.http_only {
+		b += '; HttpOnly'
+	}
+	if c.secure {
+		b += '; Secure'
+	}
+	match c.same_site {
+		2 { b += '; SameSite=Lax' }
+		3 { b += '; SameSite=Strict' }
+		4 { b += '; SameSite=None' }
+		else {}
+	}
+	if c.partitioned {
+		b += '; Partitioned'
+	}
+	return b
+}
+
+// set_cookie is http.SetCookie.
+pub fn set_cookie(w ResponseWriter, c &Cookie) {
+	mut ww := w
+	ww.header().add('Set-Cookie', c.str())
 }
 
 fn cookie_line(cs []&Cookie) string {

@@ -7,6 +7,7 @@ import strings
 import go2v
 import go_context
 import go_time
+import go_io
 
 pub type Level = int
 
@@ -493,9 +494,51 @@ pub mut:
 	attrs  []Attr
 	prefix string
 	min    Level
+	// set by new_text_handler: slog.TextHandler's key=value format on w
+	w     ?go_io.Writer
+	level ?Leveler
+}
+
+// Leveler is slog.Leveler.
+pub interface Leveler {
+	level() Level
+}
+
+// HandlerOptions is slog.HandlerOptions.
+pub struct HandlerOptions {
+pub mut:
+	add_source   bool
+	level        ?Leveler
+	replace_attr ?fn ([]string, Attr) Attr
+}
+
+// new_text_handler is slog.NewTextHandler.
+pub fn new_text_handler(w go_io.Writer, opts &HandlerOptions) &TextHandler {
+	mut h := &TextHandler{
+		w: w
+	}
+	if !isnil(opts) {
+		h.level = opts.level
+	}
+	return h
+}
+
+fn text_quote(s string) string {
+	if s.len == 0 {
+		return '""'
+	}
+	for c in s {
+		if c <= ` ` || c == `=` || c == `"` || c >= 0x7f {
+			return '"' + s.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n').replace('\t', '\\t') + '"'
+		}
+	}
+	return s
 }
 
 pub fn (h &TextHandler) enabled(ctx go_context.Context, level Level) bool {
+	if lv := h.level {
+		return level >= lv.level()
+	}
 	return level >= h.min
 }
 
@@ -511,6 +554,24 @@ fn (h &TextHandler) put(mut b strings.Builder, a Attr, prefix string) {
 }
 
 pub fn (mut h TextHandler) handle(ctx go_context.Context, r Record) ! {
+	if mut w := h.w {
+		mut b := strings.new_builder(64)
+		if !r.time_.is_zero() {
+			b.write_string('time=' + r.time_.format('2006-01-02T15:04:05.000Z07:00') + ' ')
+		}
+		b.write_string('level=' + r.level.str() + ' msg=' + text_quote(r.message))
+		for a in h.attrs {
+			v := a.value.resolve()
+			b.write_string(' ' + a.key + '=' + text_quote(v.str()))
+		}
+		for a in r.attrs_ {
+			v := a.value.resolve()
+			b.write_string(' ' + h.prefix + a.key + '=' + text_quote(v.str()))
+		}
+		b.write_string('\n')
+		w.write(b.str().bytes())!
+		return
+	}
 	mut b := strings.new_builder(64)
 	b.write_string(r.level.str() + ' ' + r.message)
 	for a in h.attrs {
@@ -527,6 +588,8 @@ pub fn (h &TextHandler) with_attrs(attrs []Attr) Handler {
 		attrs:  h.attrs.clone()
 		prefix: h.prefix
 		min:    h.min
+		w:      h.w
+		level:  h.level
 	}
 	for a in attrs {
 		h2.attrs << Attr{h.prefix + a.key, a.value}
@@ -539,6 +602,8 @@ pub fn (h &TextHandler) with_group(name string) Handler {
 		attrs:  h.attrs.clone()
 		prefix: h.prefix + name + '.'
 		min:    h.min
+		w:      h.w
+		level:  h.level
 	}
 }
 
@@ -644,6 +709,10 @@ __global slog_default_logger = &Logger{
 }
 
 pub fn default_() &Logger {
+	return slog_default_logger
+}
+
+pub fn default() &Logger {
 	return slog_default_logger
 }
 

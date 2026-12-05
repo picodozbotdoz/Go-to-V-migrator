@@ -36,6 +36,13 @@ var stdTypes = map[string]string{
 	"sort.IntSlice":              "[]int",
 	"sort.Float64Slice":          "[]f64",
 	"fmt.Stringer":               "go2v.Stringer",
+	"fmt.State":                  "go2v.FmtState",
+	"io/fs.PathError":            "go2v.PathError",
+	"runtime.Error":              "go2v.RuntimeError",
+	"runtime/debug.CrashOptions": "go2v.CrashOptions",
+	"os/user.User":               "go2v.OsUser",
+	"fmt.Formatter":              "go2v.Formatter",
+	"fmt.GoStringer":             "go2v.GoStringer",
 	"runtime.Func":               "go2v.RuntimeFunc",
 	"runtime.Cleanup":            "go2v.RuntimeCleanup",
 	"sort.Interface":             "go2v.SortInterface",
@@ -663,7 +670,7 @@ func (t *pkgT) typeArgs(x *types.Named) string {
 	}
 	var as []string
 	for i := 0; i < x.TypeArgs().Len(); i++ {
-		as = append(as, t.vType(x.TypeArgs().At(i)))
+		as = append(as, t.elemType(x.TypeArgs().At(i)))
 	}
 	return "[" + strings.Join(as, ", ") + "]"
 }

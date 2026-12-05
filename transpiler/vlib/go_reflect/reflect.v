@@ -2293,3 +2293,36 @@ pub fn (v Value) seq() fn (fn (Value) bool) {
 pub fn make_func(typ Type, f fn ([]Value) []Value) Value {
 	panic('reflect.MakeFunc is not supported')
 }
+
+// map_of is reflect.MapOf: the registered map type when the program has
+// one, else a descriptor that cannot be instantiated.
+pub fn map_of(k Type, e Type) Type {
+	kd := k.go2v_rtype()
+	ed := e.go2v_rtype()
+	key := 'map[' + kd.str_ + ']' + ed.str_
+	if sd := name_get(key) {
+		return Type(sd)
+	}
+	sd := &RType{
+		kind:     k_map
+		str_:     key
+		size:     int(sizeof(voidptr))
+		elem_idx: ed.idx
+		key_idx:  kd.idx
+	}
+	type_by_name[key] = sd
+	return Type(sd)
+}
+
+// type_assert is reflect.TypeAssert (Go 1.25): v's value as a T.
+pub fn type_assert[T](v Value) (T, bool) {
+	a := v.interface_()
+	if go2v.any_tix(a) == typeof[T]().idx {
+		return unsafe { (&go2v.Cell[T](go2v.ikey(a))).v }, true
+	}
+	$if T is $pointer {
+		return unsafe { nil }, false
+	} $else {
+		return T{}, false
+	}
+}

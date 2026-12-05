@@ -311,7 +311,14 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		t.p("_ := %s", t.expr(e))
 		return
 	}
-	t.p("%s", t.expr(e))
+	x := t.expr(e)
+	if isIdentLike(x) && !strings.HasSuffix(x, ")") {
+		// a call lowered to a value (errors.As -> its ok temp): V rejects
+		// an unused expression
+		t.p("_ = %s", x)
+		return
+	}
+	t.p("%s", x)
 }
 
 func (t *pkgT) resultZeros(sig *types.Signature) string {
@@ -731,7 +738,7 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 			t.p("%s := %s", tmp, target)
 			target = tmp
 		}
-		t.p("unsafe { *%s = %s }", strings.ReplaceAll(target, "unsafe { nil }", "nil"), strings.ReplaceAll(val, "unsafe { nil }", "nil"))
+		t.p("unsafe { *%s = %s }", stripUnsafe(strings.ReplaceAll(target, "unsafe { nil }", "nil")), stripUnsafe(strings.ReplaceAll(val, "unsafe { nil }", "nil")))
 		return
 	}
 	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
@@ -1486,14 +1493,23 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 		// braces (a struct literal) in a V for header misparse
 		simpleInit = false
 	}
-	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost && lbl == "" {
+	if s.Cond != nil && (s.Init != nil || s.Post != nil) && simpleInit && simplePost {
+		// a cond with a struct literal misparses too (only when the
+		// three-clause header is used; `for cond {` parses fine)
+		saved := t.pre
+		if strings.Contains(stripUnsafe(t.cond(s.Cond)), "{") {
+			simpleInit = false
+		}
+		t.pre = saved
+	}
+	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost {
 		// V's for-init must declare; hoist a plain assignment
 		t.p("%s", init)
 		init = ""
 	}
 	_, isExprInit := s.Init.(*ast.ExprStmt)
 	_, isIncInit := s.Init.(*ast.IncDecStmt)
-	if (isExprInit || isIncInit) && simpleInit && simplePost && lbl == "" {
+	if (isExprInit || isIncInit) && simpleInit && simplePost {
 		t.p("%s", init) // for f(); cond; post: V's for-init must declare
 		init = ""
 	}
@@ -1695,10 +1711,10 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		case ys == nil || ys.Params().Len() == 0:
 			t.p("%sfor _ in go2v.seq0_collect(%s) {", lbl, x)
 		case ys.Params().Len() == 1:
-			t.p("%sfor %s in go2v.seq_collect[%s](%s) {", lbl, k, t.vType(ys.Params().At(0).Type()), x)
+			t.p("%sfor %s in go2v.seq_collect[%s](%s) {", lbl, k, t.elemType(ys.Params().At(0).Type()), x)
 		default:
 			pr := t.tmp("kv")
-			t.p("%sfor %s in go2v.seq2_collect[%s, %s](%s) {", lbl, pr, t.vType(ys.Params().At(0).Type()), t.vType(ys.Params().At(1).Type()), x)
+			t.p("%sfor %s in go2v.seq2_collect[%s, %s](%s) {", lbl, pr, t.elemType(ys.Params().At(0).Type()), t.elemType(ys.Params().At(1).Type()), x)
 			var bind []string
 			if k != "_" {
 				bind = append(bind, k+" := "+pr+".k")

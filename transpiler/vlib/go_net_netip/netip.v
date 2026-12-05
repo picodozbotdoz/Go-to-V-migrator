@@ -135,3 +135,86 @@ pub fn addr_from_slice(s []u8) (Addr, bool) {
 		ip: s.clone()
 	}, true
 }
+
+pub fn (a Addr) is_link_local_unicast() bool {
+	if a.ip.len == 4 {
+		return a.ip[0] == 169 && a.ip[1] == 254
+	}
+	return a.ip.len == 16 && a.ip[0] == 0xfe && a.ip[1] & 0xc0 == 0x80
+}
+
+pub fn (a Addr) is_multicast() bool {
+	if a.ip.len == 4 {
+		return a.ip[0] & 0xf0 == 0xe0
+	}
+	return a.ip.len == 16 && a.ip[0] == 0xff
+}
+
+// Prefix is netip.Prefix: an address and a prefix length.
+pub struct Prefix {
+pub:
+	ip_   Addr
+	bits_ int = -1
+}
+
+pub fn parse_prefix(s string) !Prefix {
+	i := s.last_index('/') or { return error('netip.ParsePrefix("${s}"): no \'/\'') }
+	ip := parse_addr(s[..i]) or { return error('netip.ParsePrefix("${s}"): ${err.msg()}') }
+	if ip.zone_ != '' {
+		return error('netip.ParsePrefix("${s}"): IPv6 zones cannot be present in a prefix')
+	}
+	bs := s[i + 1..]
+	if bs.len == 0 || bs.len > 3 || !bs.is_int() || (bs.len > 1 && bs[0] == `0`) {
+		return error('netip.ParsePrefix("${s}"): bad bits after slash: "${bs}"')
+	}
+	bits := bs.int()
+	if bits > ip.bit_len() {
+		return error('netip.ParsePrefix("${s}"): prefix length out of range')
+	}
+	return Prefix{
+		ip_:   ip
+		bits_: bits
+	}
+}
+
+pub fn must_parse_prefix(s string) Prefix {
+	return parse_prefix(s) or { panic(err.msg()) }
+}
+
+pub fn (p Prefix) addr() Addr {
+	return p.ip_
+}
+
+pub fn (p Prefix) bits() int {
+	return p.bits_
+}
+
+pub fn (p Prefix) is_valid() bool {
+	return p.bits_ >= 0 && p.ip_.is_valid() && p.bits_ <= p.ip_.bit_len()
+}
+
+// contains reports whether ip is in p (no 4-in-6 matching, like Go).
+pub fn (p Prefix) contains(ip Addr) bool {
+	if !p.is_valid() || ip.zone_ != '' || ip.ip.len != p.ip_.ip.len {
+		return false
+	}
+	mut n := p.bits_
+	for i in 0 .. ip.ip.len {
+		if n <= 0 {
+			break
+		}
+		m := if n >= 8 { u8(0xff) } else { u8(0xff) << (8 - n) }
+		if ip.ip[i] & m != p.ip_.ip[i] & m {
+			return false
+		}
+		n -= 8
+	}
+	return true
+}
+
+pub fn (p Prefix) str() string {
+	if !p.is_valid() {
+		return 'invalid Prefix'
+	}
+	return p.ip_.str() + '/' + p.bits_.str()
+}

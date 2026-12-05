@@ -240,3 +240,135 @@ pub fn flock(fd int, how int) ! {
 		return ErrnoErrBox{errno()}
 	}
 }
+
+// ---- stat/statfs (fs.FileInfo.Sys returns a *Stat_t) ----
+
+#include <sys/statfs.h>
+#include <sys/resource.h>
+
+pub struct Timespec {
+pub mut:
+	sec  i64
+	nsec i64
+}
+
+// Statt is syscall.Stat_t (linux/amd64 field set).
+pub struct Statt {
+pub mut:
+	dev     u64
+	ino     u64
+	nlink   u64
+	mode    u32
+	uid     u32
+	gid     u32
+	x__pad0 i32
+	rdev    u64
+	size    i64
+	blksize i64
+	blocks  i64
+	atim    Timespec
+	mtim    Timespec
+	ctim    Timespec
+}
+
+// Statfst is syscall.Statfs_t.
+pub struct Statfst {
+pub mut:
+	type_   i64
+	bsize   i64
+	blocks  u64
+	bfree   u64
+	bavail  u64
+	files   u64
+	ffree   u64
+	fsid    [2]i32
+	namelen i64
+	frsize  i64
+	flags   i64
+	spare   [4]i64
+}
+
+struct C.statfs {
+	f_type    i64
+	f_bsize   i64
+	f_blocks  u64
+	f_bfree   u64
+	f_bavail  u64
+	f_files   u64
+	f_ffree   u64
+	f_namelen i64
+	f_frsize  i64
+	f_flags   i64
+}
+
+fn C.statfs(&char, &C.statfs) int
+fn C.fdatasync(int) int
+fn C.setpriority(int, u32, int) int
+
+pub fn statfs(path string, buf_ &Statfst) ! {
+	mut buf := unsafe { buf_ }
+	mut s := C.statfs{}
+	if C.statfs(&char(path.str), &s) != 0 {
+		return ErrnoErrBox{errno()}
+	}
+	buf.type_ = s.f_type
+	buf.bsize = s.f_bsize
+	buf.blocks = s.f_blocks
+	buf.bfree = s.f_bfree
+	buf.bavail = s.f_bavail
+	buf.files = s.f_files
+	buf.ffree = s.f_ffree
+	buf.namelen = s.f_namelen
+	buf.frsize = s.f_frsize
+	buf.flags = s.f_flags
+}
+
+pub fn fdatasync(fd int) ! {
+	if C.fdatasync(fd) != 0 {
+		return ErrnoErrBox{errno()}
+	}
+}
+
+pub fn setpriority(which int, who int, prio int) ! {
+	if C.setpriority(which, u32(who), prio) != 0 {
+		return ErrnoErrBox{errno()}
+	}
+}
+
+// ---- unix socket credentials (godbus): not supported by go2v's net ----
+
+pub struct Ucred {
+pub mut:
+	pid i32
+	uid u32
+	gid u32
+}
+
+pub struct SocketControlMessage {
+pub mut:
+	header Cmsghdr
+	data   []u8
+}
+
+pub struct Cmsghdr {
+pub mut:
+	len   u64
+	level i32
+	type_ i32
+}
+
+pub fn unix_credentials(ucred &Ucred) []u8 {
+	return []u8{}
+}
+
+pub fn unix_rights(fds ...int) []u8 {
+	return []u8{}
+}
+
+pub fn parse_socket_control_message(b []u8) ![]SocketControlMessage {
+	return error('go2v: socket control messages are not supported')
+}
+
+pub fn parse_unix_rights(m &SocketControlMessage) ![]int {
+	return error('go2v: socket control messages are not supported')
+}

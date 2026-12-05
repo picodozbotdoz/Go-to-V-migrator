@@ -183,6 +183,9 @@ var stdFuncs = map[string]string{
 	"maps.Clone":                           "$0.clone()",
 	"os.Exit":                              "exit($0)",
 	"os.Getenv":                            "os.getenv($0)",
+	"fmt.FormatString":                     "go2v.fmt_format_string($0, $1)",
+	"runtime/debug.SetCrashOutput":         "go2v.set_crash_output($0, $1)",
+	"os/user.Current":                      "go2v.os_user_current()",
 	"os.ReadFile":                          "go2v.os_read_file($0)",
 	"os.WriteFile":                         "go2v.write_file($0, $1, u32($2))",
 	"os.MkdirAll":                          "go2v.mkdir_all($0, u32($1))",
@@ -391,7 +394,14 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 					if u, ok := ast.Unparen(target).(*ast.UnaryExpr); ok && u.Op == token.AND {
 						target = u.X
 					}
-					return t.expr(target) + ".write_string(" + s + ")", true
+					tv := t.expr(target)
+					if _, isCall := ast.Unparen(target).(*ast.CallExpr); isCall {
+						// a temporary (bytes.NewBuffer(b)): V needs a mut variable
+						tmp := t.tmp("wb")
+						t.pre = append(t.pre, "mut "+tmp+" := "+tv)
+						tv = tmp
+					}
+					return tv + ".write_string(" + s + ")", true
 				}
 			}
 		}
@@ -402,7 +412,11 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			t.imports["go2v"] = true
 			return "go2v.fwrite(" + t.expr(c.Args[0]) + ", (" + s + ").bytes())", true
 		}
-		return t.expr(c.Args[0]) + ".write((" + s + ").bytes()) or { 0 }", true
+		w0 := c.Args[0]
+		if u, ok := ast.Unparen(w0).(*ast.UnaryExpr); ok && u.Op == token.AND {
+			w0 = u.X // Fprintf(&b, ...): V auto-references the receiver
+		}
+		return t.expr(w0) + ".write((" + s + ").bytes()) or { 0 }", true
 	case "slices.Contains", "slices.Index":
 		// identity semantics for pointers and interfaces (V == compares pointees)
 		st, _ := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
@@ -713,7 +727,7 @@ var stdMethods = map[string]string{
 	"io/fs.FileInfo.Name":      "$r.name",
 	"io/fs.FileInfo.Mode":      "$r.mode",
 	"io/fs.FileInfo.ModTime":   "go_time.unix($r.mtime_sec, $r.mtime_nsec)",
-	"io/fs.FileInfo.Sys":       "go2v.Any(go2v.Empty{})",
+	"io/fs.FileInfo.Sys":       "$r.sys()",
 	"io/fs.FileMode.IsDir":     "($r & go2v.mode_dir != 0)",
 	"io/fs.FileMode.IsRegular": "($r & go2v.mode_type == 0)",
 	"io/fs.FileMode.Perm":      "($r & 0o777)",
@@ -748,6 +762,13 @@ var stdMethods = map[string]string{
 	"os.File.Name":                 "$r.name()",
 	"os.File.ReadFrom":             "go_io.copy_(go_io.Writer($r), $0)",
 	"os.File.Fd":                   "$r.fd()",
+	"fmt.Stringer.String":          "$r.str()",
+	"fmt.GoStringer.GoString":      "$r.go_string()",
+	"fmt.Formatter.Format":         "$r.format($0, $1)",
+	"fmt.State.Write":              "$r.write($0)",
+	"fmt.State.Width":              "$r.width()",
+	"fmt.State.Precision":          "$r.precision()",
+	"fmt.State.Flag":               "$r.flag($0)",
 	"os.File.Close":                "$r.close()",
 	"os.File.Sync":                 "$r.sync()",
 	"os.File.Chmod":                "$r.chmod(u32($0))",
@@ -846,6 +867,8 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 // stdResultFuncs lists Go stdlib functions returning error whose V mapping
 // is a V result (!T) expression. Others (like fmt.Println) ignore errors.
 var stdResultFuncs = map[string]bool{
+	"fmt.State.Write":              true,
+	"runtime/debug.SetCrashOutput": true, "os/user.Current": true,
 	"os.FindProcess": true, "os.Process.Signal": true, "os.Process.Kill": true, "os.Process.Release": true,
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,

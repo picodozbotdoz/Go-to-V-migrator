@@ -6,6 +6,7 @@ import time
 import runtime
 import strings
 import os
+import go_syscall
 import rand
 import crypto.rand as crand
 import encoding.base64 as vbase64
@@ -2525,8 +2526,8 @@ pub fn (f &File) name() string {
 	return f.name
 }
 
-pub fn (f &File) fd() u64 {
-	return u64(f.fd)
+pub fn (f &File) fd() usize {
+	return usize(f.fd)
 }
 
 pub fn (mut f File) read(mut p []u8) !int {
@@ -2696,6 +2697,15 @@ pub:
 	mode       u32
 	mtime_sec  i64
 	mtime_nsec i64
+	st         &go_syscall.Statt = unsafe { nil } // Sys()
+}
+
+// sys is fs.FileInfo.Sys: a *syscall.Stat_t for stat results.
+pub fn (fi FileInfo) sys() Any {
+	if isnil(fi.st) {
+		return Any(Empty{})
+	}
+	return Any(fi.st)
 }
 
 pub fn (fi FileInfo) is_dir() bool {
@@ -2759,6 +2769,25 @@ fn info_of(path string, st os.Stat) FileInfo {
 		size:      i64(st.size)
 		mode:      go_mode(st)
 		mtime_sec: st.mtime
+		st:        &go_syscall.Statt{
+			dev:   st.dev
+			ino:   st.inode
+			nlink: st.nlink
+			mode:  st.mode
+			uid:   st.uid
+			gid:   st.gid
+			rdev:  st.rdev
+			size:  i64(st.size)
+			atim:  go_syscall.Timespec{
+				sec: st.atime
+			}
+			mtim:  go_syscall.Timespec{
+				sec: st.mtime
+			}
+			ctim:  go_syscall.Timespec{
+				sec: st.ctime
+			}
+		}
 	}
 }
 
@@ -4016,4 +4045,118 @@ pub fn fmt_reg(idx int, f FmtFn) {
 pub fn fmt_any_tab(v Any) ?string {
 	f := fmt_tab[any_tix(v)] or { return none }
 	return f(v)
+}
+
+// FmtState is fmt.State. go2v's fmt never calls Format methods, so this
+// only lets fmt.Formatter implementations compile.
+pub interface FmtState {
+	write(p []u8) !int
+	width() (int, bool)
+	precision() (int, bool)
+	flag(c int) bool
+}
+
+// Formatter is fmt.Formatter.
+pub interface Formatter {
+	format(f FmtState, verb rune)
+}
+
+// GoStringer is fmt.GoStringer.
+pub interface GoStringer {
+	go_string() string
+}
+
+// fmt_format_string is fmt.FormatString: the directive that produced state.
+pub fn fmt_format_string(state FmtState, verb rune) string {
+	mut s := '%'
+	for c in '+-# 0' {
+		if state.flag(int(c)) {
+			s += c.ascii_str()
+		}
+	}
+	w, wok := state.width()
+	if wok {
+		s += w.str()
+	}
+	p, pok := state.precision()
+	if pok {
+		s += '.' + p.str()
+	}
+	return s + verb.str()
+}
+
+// PathError is fs.PathError / os.PathError. go2v's own file errors are
+// plain messages, so errors.As(err, &pe) finds one only when Go code
+// builds it.
+pub struct PathError {
+pub mut:
+	op   string
+	path string
+	err_ IError = none
+}
+
+pub fn (e &PathError) msg() string {
+	if isnil(e) {
+		return '<nil>'
+	}
+	return e.op + ' ' + e.path + ': ' + e.err_.msg()
+}
+
+pub fn (e &PathError) code() int {
+	return 0
+}
+
+pub fn (e &PathError) unwrap() IError {
+	return e.err_
+}
+
+pub fn (e &PathError) timeout() bool {
+	return false
+}
+
+// RuntimeError is runtime.Error (go2v panics are V panics, never values).
+pub interface RuntimeError {
+	msg() string
+	code() int
+	runtime_error()
+}
+
+// CrashOptions is runtime/debug.CrashOptions.
+pub struct CrashOptions {}
+
+// set_crash_output is debug.SetCrashOutput: V reports its own panics.
+pub fn set_crash_output(f &File, opts CrashOptions) ! {}
+
+// OsUser is os/user.User.
+pub struct OsUser {
+pub mut:
+	uid      string
+	gid      string
+	username string
+	name     string
+	home_dir string
+}
+
+// os_user_current is os/user.Current from the environment and passwd.
+pub fn os_user_current() !&OsUser {
+	mut u := &OsUser{
+		uid:      os.getuid().str()
+		gid:      os.getgid().str()
+		home_dir: os.home_dir()
+	}
+	lines := os.read_lines('/etc/passwd') or { []string{} }
+	for l in lines {
+		f := l.split(':')
+		if f.len >= 7 && f[2] == u.uid {
+			u.username = f[0]
+			u.name = f[4].all_before(',')
+			u.home_dir = f[5]
+			return u
+		}
+	}
+	u.username = os.getenv('USER')
+	if u.username == '' {
+		return error('user: Current requires cgo or \$USER set in environment')
+	}
+	return u
 }

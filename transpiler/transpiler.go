@@ -442,6 +442,21 @@ func (t *pkgT) analyze() {
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok {
 				t.assignLocals(fd)
+			} else if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				// func literals in package var initializers name their
+				// locals too (V rejects a nested redeclaration that Go's
+				// if-init scoping allows)
+				for _, sp := range gd.Specs {
+					for _, v := range sp.(*ast.ValueSpec).Values {
+						ast.Inspect(v, func(n ast.Node) bool {
+							if fl, ok := n.(*ast.FuncLit); ok {
+								t.assignLocals(fl)
+								return false
+							}
+							return true
+						})
+					}
+				}
 			}
 		}
 	}
@@ -1706,7 +1721,9 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 				t.p("}")
 				t.p("")
 			}
-		} else if len(t.pre) > 0 || fixedOfDyn(obj.Type()) {
+		} else if len(t.pre) > 0 || fixedOfDyn(obj.Type()) || strings.HasPrefix(val, "fn ") {
+			// (V rejects a fn literal as a const initializer:
+			// var splitFuncString = splitFunc[string])
 			// (V emits a fixed-array const of slices as a static C
 			// initializer with calls, which C rejects)
 			// the initializer needs statements first (e.g. a mut receiver
@@ -1905,6 +1922,12 @@ var bodylessFuncs = map[string]string{
 	"internal/chacha8rand.block":                "fn block(seed &Go2vSlicearr_u64, blocks &Go2vSlicearr_u64, counter u32) {\n\tblock_generic(seed, blocks, counter)\n}",
 	"crypto/internal/boring/sig.FIPSOnly":       "pub fn fips_only() {}",
 	"crypto/internal/boring/sig.StandardCrypto": "pub fn standard_crypto() {}",
+	// Go 1.26 runtime hooks: no FIPS bypass, no DIT (data-independent timing)
+	"crypto/fips140.setBypass":     "fn set_bypass() {}",
+	"crypto/fips140.isBypassed":    "fn is_bypassed() bool {\n\treturn false\n}",
+	"crypto/fips140.unsetBypass":   "fn unset_bypass() {}",
+	"crypto/subtle.setDITEnabled":  "fn set_dit_enabled() bool {\n\treturn true\n}",
+	"crypto/subtle.setDITDisabled": "fn set_dit_disabled() {}",
 	// hash/crc32 amd64 assembly: unreachable, internal/cpu reports no SSE4.2/CLMUL
 	"hash/crc32.castagnoliSSE42":       "fn castagnoli_sse42(crc u32, p []u8) u32 {\n\tpanic('go2v: no SSE4.2')\n}",
 	"hash/crc32.castagnoliSSE42Triple": "fn castagnoli_sse42_triple(crc_a u32, crc_b u32, crc_c u32, a []u8, b []u8, c []u8, rounds u32) (u32, u32, u32) {\n\tpanic('go2v: no SSE4.2')\n}",
