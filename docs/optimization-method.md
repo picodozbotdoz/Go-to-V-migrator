@@ -182,8 +182,9 @@ Follow-ups from the review of PR #24:
   index, instead of V's chain over every implementer. The clean-room eval
   `d1-codegen` built with `TYPEIDX=0` (no post-pass) scores gateway CPU
   12.2 s against 11.8 s for c6-fixed: within the 0.5 s noise floor, parity OK.
-  `build.sh` still runs `typeidx.py` unless `TYPEIDX=0`, as a fallback for the
-  few `.type_idx()` calls left on named interfaces.
+  `build.sh` ran `typeidx.py` by default until 2026-12-05, as a fallback for
+  the few `.type_idx()` calls left on named interfaces; it is now opt-in
+  (`TYPEIDX=1`).
 - **Time zones with DST.** Won't fix for now: `go_time.Location` is a fixed
   offset (`name`, `offset`), with no tzdata, so a zone with DST keeps one
   offset all year. It is consistent across `Format`, `Date` and `In`.

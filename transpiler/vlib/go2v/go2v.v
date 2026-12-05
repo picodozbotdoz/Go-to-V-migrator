@@ -10,6 +10,23 @@ import rand
 import crypto.rand as crand
 import encoding.base64 as vbase64
 
+// GC settings and GC-collected closures (go2v_gc.h)
+#include "@DIR/go2v_gc.h"
+
+fn C.GC_expand_hp(usize) int
+
+// init grows the GC heap to 12 MB at once: package inits (reflect
+// descriptors, tables) allocate ~10 MB, and growing from libgc's small
+// default heap runs several collections on the way. The
+// GC_INITIAL_HEAP_SIZE env var, read by GC_INIT, wins when set.
+fn init() {
+	$if gcboehm ? {
+		if C.getenv(c'GC_INITIAL_HEAP_SIZE') == unsafe { nil } {
+			C.GC_expand_hp(usize(12) << 20)
+		}
+	}
+}
+
 // Any is Go's empty interface (`any` / `interface{}`).
 pub interface Any {}
 
