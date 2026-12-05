@@ -12,9 +12,10 @@
 // (the most recently idle one is woken first, so the others can expire).
 //
 // GC: each carrier tells libgc the stack bottom of the G it runs
-// (GC_set_stackbottom, under the allocator lock, which also keeps collections
-// out of a switch), and a push_other_roots hook scans the live part
-// [saved sp, top) of every G that is not running. G records are
+// (GC_set_stackbottom, with the collector's suspend signal blocked so a
+// collection never sees half a switch), and a push_other_roots hook scans
+// the live part [saved sp, top) of every G that is not running; the list of
+// G's changes under the allocator lock, which collections hold. G records are
 // uncollectable GC objects, so the spawn argument stays reachable.
 #define GC_THREADS 1
 #define _GNU_SOURCE
@@ -35,6 +36,7 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/select.h>
+#include <signal.h>
 #include <stdio.h>
 
 #define STACK_SIZE (8u << 20) /* same as V's spawn */
@@ -227,19 +229,28 @@ static void ready(G *g) {
 	pthread_mutex_unlock(&sl);
 }
 
-// ---- switching. Every switch: GC lock, stack bottom, swap, GC unlock.
+// ---- switching. The collector stops a thread with its suspend signal and
+// then scans [sp at the signal, stack bottom]; blocking that signal around
+// "set stack bottom + swap" makes the pair atomic for the collector, which
+// simply waits for the switch to end. (Taking the allocator lock instead
+// works too, but every switch then contends with allocation on the other
+// carriers: +10-20% gateway CPU.)
+static sigset_t gc_sigs;
+static inline void gc_block(void) { pthread_sigmask(SIG_BLOCK, &gc_sigs, NULL); }
+static inline void gc_unblock(void) { pthread_sigmask(SIG_UNBLOCK, &gc_sigs, NULL); }
+
 static void switch_out(G *g, int state) {
 	Carrier *c = getself();
-	GC_alloc_lock();
+	gc_block();
 	GC_set_stackbottom(c->gch, &c->sb);
 	g->state = state;
 	c->cur = NULL;
 	go2v_gswap(&g->sp, c->sched_sp);
-	GC_alloc_unlock();
+	gc_unblock();
 }
 
 void go2v_gmain(G *g) {
-	GC_alloc_unlock();
+	gc_unblock();
 	g->fn(g->arg);
 	switch_out(g, G_EXITED);
 	__builtin_unreachable();
@@ -267,12 +278,12 @@ static void stack_put(char *s) {
 
 static void run_g(Carrier *c, G *g) {
 	ST(switch);
-	GC_alloc_lock();
+	gc_block();
 	GC_set_stackbottom(c->gch, &g->sb);
 	g->state = G_RUNNING;
 	c->cur = g;
 	go2v_gswap(&c->sched_sp, g->sp);
-	GC_alloc_unlock();
+	gc_unblock();
 	if (g->unlock_after) {
 		__atomic_store_n(g->unlock_after, 0, __ATOMIC_RELEASE);
 		g->unlock_after = NULL;
@@ -459,6 +470,8 @@ int go2v_gspawn(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), v
 		need_mon = 1;
 		epfd = epoll_create1(EPOLL_CLOEXEC);
 		evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		sigemptyset(&gc_sigs);
+		sigaddset(&gc_sigs, GC_get_suspend_signal());
 		struct epoll_event ev = {.events = EPOLLIN, .data.ptr = NULL};
 		if (epfd < 0 || evfd < 0 || epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &ev)) abort();
 		if (getenv("GO2V_GSCHED_TRACE")) {
