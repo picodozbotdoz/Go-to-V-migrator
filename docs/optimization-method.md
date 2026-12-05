@@ -26,8 +26,8 @@ cost another 3 to 60 minutes.
 | DuoDiscover role | Here |
 |---|---|
 | Sentinel (contract, baseline, noise) | This document: the objective is gateway CPU and RSS of the pico-only picoclaw build, the noise floors are 0.5 s CPU and 1 thread, and the baseline is `main` built from scratch. |
-| Workers (own branch, profile, own yardstick) | One target per work item, on its own git branch. Run one after another, not in parallel: a single 15 GB machine cannot hold two picoclaw builds at once (V check alone takes 11 GB). |
-| Orchestrator / Combiner | The thread's main session: picks the next target from the headroom table, merges confirmed wins that compose, and re-checks the combination with the true eval. |
+| Workers (own branch, profile, own yardstick) | One project thread per target, each on its own machine and git branch (one 15 GB machine cannot hold two picoclaw builds: V check alone takes 11 GB). See "Orchestrator protocol" below. |
+| Orchestrator / Combiner | The project coordinator. It spawns the worker threads, terminates stalled ones, transfers findings between them, and combines confirmed wins with a final clean-room true eval on merged `main`. |
 | Critic (anti-gaming) | Review of each diff before the true eval. It must not special-case the bench (for example the mock LLM, the `bench message` text, or the session ids), and the goldens and parity checks must stay unchanged. A self-review adds little; the guarantee is the correctness gate inside the true eval. |
 | Evaluator (sole ledger writer) | `scripts/optimize/true_eval.sh`: a clean worktree at the candidate commit, a fresh go2v build, a full re-transpile, a gcc build, the goldens of that revision, the agent and gateway Go-parity runs (`parity_gate.py`), then bench.sh repeated 3 times. It reports the median, appended to `docs/optimization-ledger.tsv` with `correct=1`, or `correct=0` when a gate failed: such a candidate scores ⊥ and is left out of fidelity tests. Workers never edit the ledger by hand. |
 | Victory auditor | Before the PR: goldens (`go test ./transpiler/`), agent and gateway parity (`scripts/picoclaw_agent/cmp.sh`, `scripts/picoclaw_gateway/cmp.sh`), and one more true eval from scratch. |
@@ -73,7 +73,16 @@ when its true difference is beyond the noise floor. The yardstick is
 
 Tied yardstick scores on a resolved pair count against tau (blind). The tool
 also prints the gain rate, the share of true evals that beat every earlier
-candidate. A drifted yardstick is rebuilt in place (keeping the branch and its
+candidate.
+
+A second view, `ledger.py gains LEDGER METRIC`, asks how often a yardstick's
+promotions were real: of the candidates that a yardstick sent to a true eval,
+what share beat their parent (the candidate they were built on, recorded as
+a `lineage` row) by more than the noise floor. A build that fails the
+correctness gate counts as not a gain. On the first run, for gateway CPU:
+gw_short 2 of 4, jsonl 1 of 2, timers 0 of 1, all 3 of 7 (43%). The timers
+yardstick moved thread count, not CPU, so its 0 of 1 is expected; for CPU
+the hit rate is low enough that every promotion still needs its true eval. A drifted yardstick is rebuilt in place (keeping the branch and its
 lessons), or the target is narrowed.
 
 ## Loop
@@ -88,10 +97,39 @@ yardstick + affected goldens, keep wins above noise, revert losses)
 Pacing: after each milestone (a confirmed true eval, a PR), pause for 2
 minutes before resuming.
 
+## Orchestrator protocol
+
+The project coordinator plays the orchestrator; each worker is a project
+thread on its own machine.
+
+1. **Spawn.** The coordinator spawns one worker per target (for example RSS
+   under load, agent CPU and startup, thread count), with the target, the
+   Go floor and the current ledger.
+2. **Co-discover.** Each worker profiles its target and builds its own
+   yardstick, then runs the fast loop. Target and yardstick are refined
+   together: when a fidelity test fails, the worker rebuilds the yardstick or
+   narrows the target.
+3. **Ledger.** Each worker appends its true evals to
+   `docs/optimization-ledger.tsv` only through `true_eval.sh`, in its own PR
+   (with `PARENT=<label> VIA=<yardstick>` so `ledger.py gains` can attribute
+   it). Ledger conflicts between PRs are append-only and resolved by keeping
+   both sides.
+4. **Terminate.** The coordinator terminates a worker that stalls: no
+   confirmed gain over its parent after its yardstick was validated, or no
+   progress report within its agreed window.
+5. **Transfer.** When one worker finds something another can use (a
+   profiler recipe, a vlib fix, a dead end), the coordinator passes it on as
+   a short brief.
+6. **Combine.** Confirmed wins merge to `main` one PR at a time. The
+   coordinator then runs one final clean-room true eval on merged `main`;
+   only that row counts as the combined result, since wins found in
+   isolation can overlap or cancel.
+
 ## What we change from the paper
 
-- **Sequential workers.** Memory, not agent count, is the bottleneck.
-  The paper also finds that fast feedback matters more than the number of agents.
+- **One machine per worker.** Memory, not agent count, limits a machine, so
+  parallel workers each get their own thread and machine. The paper also finds
+  that fast feedback matters more than the number of agents.
 - **Go is the floor.** Every target's headroom is measured against the Go
   build of the same picoclaw commit (bbf6893).
 - **Correctness is part of the score.** A candidate that changes any golden
@@ -135,6 +173,24 @@ part of the score. Now it is part of the score: `true_eval.sh` runs the
 goldens and `parity_gate.py`, and a failing build is recorded as
 `correct=0`. The broken rows stay in the ledger with a `verdict` row and are
 left out of the fidelity tests.
+
+Follow-ups from the review of PR #24:
+
+- **Type index in codegen.** The `typeidx.py` C post-pass is no longer
+  needed for picoclaw: go2v emits `go2v.any_tix(x)` for values of static type
+  `Any`, which reads the interface's local type number and caches its global
+  index, instead of V's chain over every implementer. The clean-room eval
+  `d1-codegen` built with `TYPEIDX=0` (no post-pass) scores gateway CPU
+  12.2 s against 11.8 s for c6-fixed: within the 0.5 s noise floor, parity OK.
+  `build.sh` still runs `typeidx.py` unless `TYPEIDX=0`, as a fallback for the
+  few `.type_idx()` calls left on named interfaces.
+- **Time zones with DST.** Won't fix for now: `go_time.Location` is a fixed
+  offset (`name`, `offset`), with no tzdata, so a zone with DST keeps one
+  offset all year. It is consistent across `Format`, `Date` and `In`.
+  Picoclaw formats in UTC and local time only.
+- **Timers under stress.** Golden `timer_stress`: 20 goroutines with 50
+  timers each (Stop, Reset, fire), 2000 `AfterFunc`, and tickers with Reset.
+  It prints only counts that do not depend on timing.
 
 Targets, in the order the profile ranked them:
 

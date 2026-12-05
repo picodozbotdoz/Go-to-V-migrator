@@ -59,7 +59,10 @@ void go2v_drop_init_text(void) {
 // go2v_pre_init runs right before _vinit: it grows the GC heap to 12 MB at
 // once. Package inits allocate ~10 MB; growing from libgc's small default
 // heap collects many times on the way (a fifth of the startup instructions
-// of picoclaw), for +2.5 MB idle RSS. GC_INITIAL_HEAP_SIZE still overrides.
+// of picoclaw), for +2.5 MB idle RSS. 12 MB still leaves one collection in
+// picoclaw's inits; 24 MB removes it (startup 27.8 -> 23.8 ms CPU) but the
+// bigger heap keeps 4.5 MB more RSS after gateway load, and the one-shot
+// agent CPU did not move: kept at 12 MB. GC_INITIAL_HEAP_SIZE still overrides.
 extern int GC_expand_hp(size_t);
 void go2v_pre_init(void) {
 	if (!getenv("GC_INITIAL_HEAP_SIZE")) GC_expand_hp((size_t)12 << 20);

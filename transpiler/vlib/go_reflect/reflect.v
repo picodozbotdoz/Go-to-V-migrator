@@ -195,6 +195,7 @@ __global type_reg_len = 0
 __global type_keep = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
+__global name_scans = 0
 __global unlinked = []&RType{}
 __global fields_mu = &sync.Mutex{}
 
@@ -363,7 +364,9 @@ fn reg_get(idx int) ?&RType {
 
 fn reg_set(idx int, d &RType) {
 	if idx >= type_reg_len {
-		mut n := if type_reg_len == 0 { 1024 } else { type_reg_len }
+		// the first table has 1<<18 slots (2 MB): type indexes reach ~200k, so
+		// big programs never regrow and copy
+		mut n := if type_reg_len == 0 { 1 << 18 } else { type_reg_len }
 		for n <= idx {
 			n *= 2
 		}
@@ -388,15 +391,32 @@ fn reg_set(idx int, d &RType) {
 
 // name_get looks a descriptor up by its Go type string (registered ones win
 // over synthesized ones, as with eager registration).
+// The first few misses scan named_pending linearly (first registered wins,
+// as in the full flush), so a handful of lookups at init do not build the
+// map of all ~10k names; later misses flush it once.
 fn name_get(key string) ?&RType {
-	if named_pending.len > 0 {
+	if d := type_by_name[key] {
+		return d
+	}
+	if named_pending.len == 0 {
+		return none
+	}
+	name_scans++
+	if name_scans <= 32 {
 		for d in named_pending {
-			if d.str_ !in type_by_name {
-				type_by_name[d.str_] = d
+			if d.str_ == key {
+				type_by_name[key] = d
+				return d
 			}
 		}
-		named_pending.clear()
+		return none
 	}
+	for d in named_pending {
+		if d.str_ !in type_by_name {
+			type_by_name[d.str_] = d
+		}
+	}
+	named_pending.clear()
 	if d := type_by_name[key] {
 		return d
 	}
@@ -786,7 +806,7 @@ fn value_from_any(a go2v.Any) Value {
 	if a is go2v.Nil {
 		return Value{}
 	}
-	d := by_idx(a.type_idx())
+	d := by_idx(go2v.any_tix(a))
 	p := new_zero(d)
 	d.unbox_into(a, p)
 	return Value{
@@ -803,7 +823,7 @@ pub fn type_of(a go2v.Any) Type {
 	if a is go2v.Nil {
 		return Type(&RType{})
 	}
-	return Type(by_idx(a.type_idx()))
+	return Type(by_idx(go2v.any_tix(a)))
 }
 
 // type_of_idx is TypeOf for a statically known type (no boxing).
@@ -1858,7 +1878,7 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 			k_int8 { *(&i8(p)) = go2v.unbox[i8](a) }
 			k_int16 { *(&i16(p)) = go2v.unbox[i16](a) }
 			k_int32 {
-				if a.type_idx() == typeof[rune]().idx {
+				if go2v.any_tix(a) == typeof[rune]().idx {
 					*(&rune(p)) = go2v.unbox[rune](a)
 				} else {
 					*(&i32(p)) = go2v.unbox[i32](a)
