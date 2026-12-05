@@ -933,7 +933,7 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 			b.write_u8(`]`)
 		}
 		else {
-			if go_reflect.known_idx(v.type_idx()) {
+			if go_reflect.known_idx(go2v.any_tix(v)) {
 				return enc_reflect(mut b, go_reflect.value_of(v), mut st)
 			}
 			return IError(&UnsupportedTypeError{

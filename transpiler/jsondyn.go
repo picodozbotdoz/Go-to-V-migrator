@@ -285,7 +285,7 @@ func (t *pkgT) jsonDynCall(data string, target ast.Expr, recv string) string {
 			if t.ptrBoxName(ct) != "" && !strings.Contains(test, "||") {
 				// pointers converted inside generic bodies keep V's
 				// value index (a value target is a Go error anyway)
-				test = "(" + test + " || x.type_idx() == typeof[" + t.vType(el) + "]().idx)"
+				test = "(" + test + " || " + t.tix("x", st) + " == typeof[" + t.vType(el) + "]().idx)"
 			}
 			fmt.Fprintf(&b, "\tif %s {\n\t\tmut p := %s\n", test, t.ifaceExtract("x", st, ct))
 			arg := "mut p"

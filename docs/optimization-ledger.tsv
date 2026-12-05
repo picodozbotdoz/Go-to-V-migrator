@@ -41,3 +41,12 @@ yard	c4fix	jsonl	score=129.9
 yard	c6-fixed	gw_short	score=17.00
 yard	c6-fixed	jsonl	score=80.1
 yard	base	jsonl	score=129.9
+lineage	c1-typeidx	gw_short	parent=base
+lineage	c1fix	gw_short	parent=base
+lineage	c2-timers	timers	parent=c1-typeidx
+lineage	c4-mem	gw_short	parent=c2-timers
+lineage	c4fix	gw_short	parent=c1fix
+lineage	c5-json	jsonl	parent=c4-mem
+lineage	c6-fixed	jsonl	parent=c4fix
+true	d1-codegen	1c965fb	time=2026-12-05T11:37Z	runs=3	correct=1	agent_cpu_ms=61	agent_rss_mb=56.2	final_rss_mb=97.4	gw_cpu_s=12.18	idle_rss_mb=36.1	peak_rss_mb=97.9	ready_ms=59	startup_cpu_ms=35.5	startup_rss_mb=55.9	threads=27
+lineage	d1-codegen	review	parent=c6-fixed
