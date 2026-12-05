@@ -1039,7 +1039,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 	tn := vStrLit(jsonTypeName(tt))
 	switch {
 	case isNamedFrom(tt, jsonPkg, "RawMessage"):
-		w.p("%s = %s.RawMessage(%s.raw.bytes())", lv, jmod, j)
+		w.p("%s = %s.RawMessage(%s.raw().bytes())", lv, jmod, j)
 		return
 	case isNamedFrom(tt, jsonPkg, "Number"):
 		w.p("if %s.kind == .number { %s = %s.Number(%s.s) } else if %s.kind == .string_ { %s = %s.Number(%s.s) } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, jmod, j, j, lv, jmod, j, j, j, tn)
@@ -1052,7 +1052,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 	}
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
 		if m, ok := jsonMethod(tt, "UnmarshalJSON", 1, 1); ok && t.isTranslatedObj(m) {
-			w.p("%s.%s(%s.raw.bytes()) or { st.set_err(err) }", lv, t.objName(m), j)
+			w.p("%s.%s(%s.raw().bytes()) or { st.set_err(err) }", lv, t.objName(m), j)
 			return
 		}
 		if m, ok := jsonMethod(tt, "UnmarshalText", 1, 1); ok && t.isTranslatedObj(m) {

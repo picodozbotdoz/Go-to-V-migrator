@@ -31,7 +31,16 @@ pub:
 	arr  []JVal
 	keys []string
 	vals []JVal
-	raw  string // the value's source text
+	// the value's source text is src[start..end]: the parser shares one
+	// source string instead of copying every subtree's text (see raw())
+	src   string
+	start int
+	end   int
+}
+
+// raw is the value's source text.
+pub fn (j &JVal) raw() string {
+	return j.src[j.start..j.end]
 }
 
 // Go2vJson is implemented by every type go2v generates JSON code for, so
@@ -219,16 +228,18 @@ fn (mut p Parser) value() !JVal {
 	match c {
 		`{` {
 			p.pos++
-			mut keys := []string{}
-			mut vals := []JVal{}
 			p.skip_ws()
 			if p.pos < p.src.len && p.src[p.pos] == `}` {
 				p.pos++
 				return JVal{
-					kind: .object
-					raw:  p.src[start..p.pos]
+					kind:  .object
+					src:   p.src
+					start: start
+					end:   p.pos
 				}
 			}
+			mut keys := []string{}
+			mut vals := []JVal{}
 			for {
 				p.skip_ws()
 				if p.pos >= p.src.len || p.src[p.pos] != `"` {
@@ -258,23 +269,27 @@ fn (mut p Parser) value() !JVal {
 				return p.char_at_err('after object key:value pair')
 			}
 			return JVal{
-				kind: .object
-				keys: keys
-				vals: vals
-				raw:  p.src[start..p.pos]
+				kind:  .object
+				keys:  keys
+				vals:  vals
+				src:   p.src
+				start: start
+				end:   p.pos
 			}
 		}
 		`[` {
 			p.pos++
-			mut arr := []JVal{}
 			p.skip_ws()
 			if p.pos < p.src.len && p.src[p.pos] == `]` {
 				p.pos++
 				return JVal{
-					kind: .array
-					raw:  p.src[start..p.pos]
+					kind:  .array
+					src:   p.src
+					start: start
+					end:   p.pos
 				}
 			}
+			mut arr := []JVal{}
 			for {
 				arr << p.value()!
 				p.skip_ws()
@@ -292,48 +307,60 @@ fn (mut p Parser) value() !JVal {
 				return p.char_at_err('after array element')
 			}
 			return JVal{
-				kind: .array
-				arr:  arr
-				raw:  p.src[start..p.pos]
+				kind:  .array
+				arr:   arr
+				src:   p.src
+				start: start
+				end:   p.pos
 			}
 		}
 		`"` {
 			s := p.str_lit()!
 			return JVal{
-				kind: .string_
-				s:    s
-				raw:  p.src[start..p.pos]
+				kind:  .string_
+				s:     s
+				src:   p.src
+				start: start
+				end:   p.pos
 			}
 		}
 		`t` {
 			p.literal('true')!
 			return JVal{
-				kind: .bool_
-				b:    true
-				raw:  'true'
+				kind:  .bool_
+				b:     true
+				src:   p.src
+				start: start
+				end:   p.pos
 			}
 		}
 		`f` {
 			p.literal('false')!
 			return JVal{
-				kind: .bool_
-				raw:  'false'
+				kind:  .bool_
+				src:   p.src
+				start: start
+				end:   p.pos
 			}
 		}
 		`n` {
 			p.literal('null')!
 			return JVal{
-				kind: .null
-				raw:  'null'
+				kind:  .null
+				src:   p.src
+				start: start
+				end:   p.pos
 			}
 		}
 		else {
 			if c == `-` || (c >= `0` && c <= `9`) {
 				p.number()!
 				return JVal{
-					kind: .number
-					s:    p.src[start..p.pos]
-					raw:  p.src[start..p.pos]
+					kind:  .number
+					s:     p.src[start..p.pos]
+					src:   p.src
+					start: start
+					end:   p.pos
 				}
 			}
 			return p.char_at_err('looking for beginning of value')
@@ -933,7 +960,7 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 			b.write_u8(`]`)
 		}
 		else {
-			if go_reflect.known_idx(v.type_idx()) {
+			if go_reflect.known_idx(go2v.any_tix(v)) {
 				return enc_reflect(mut b, go_reflect.value_of(v), mut st)
 			}
 			return IError(&UnsupportedTypeError{
@@ -1066,7 +1093,7 @@ pub fn (st &DecState) to_any(j JVal) go2v.Any {
 fn to_any_num(j JVal) go2v.Any {
 	match j.kind {
 		.number {
-			return go2v.Any(Number(j.raw))
+			return go2v.Any(Number(j.raw()))
 		}
 		.array {
 			mut out := []go2v.Any{cap: j.arr.len}
@@ -1508,7 +1535,7 @@ pub fn (mut d Decoder) token() !go2v.Any {
 	}
 	v := d.next_value()!
 	if d.use_num && v.kind == .number {
-		return go2v.Any(Number(v.raw))
+		return go2v.Any(Number(v.raw()))
 	}
 	return to_any(v)
 }
@@ -1531,6 +1558,6 @@ pub fn (mut r BufferedReader) read(mut p []u8) !int {
 
 pub fn (d &Decoder) buffered() go_io.Reader {
 	return &BufferedReader{
-		b: d.buf[d.pos..].clone()
+		b:     d.buf[d.pos..].clone()
 	}
 }

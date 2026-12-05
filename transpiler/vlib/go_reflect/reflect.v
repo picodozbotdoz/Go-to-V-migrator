@@ -137,22 +137,12 @@ pub mut:
 	funpacked bool
 	methods   []string // exported method signatures "Name(params) results", sorted
 	comparable_ bool
-	zero_fn   fn (voidptr)                    = unsafe { nil }
-	to_any    fn (voidptr) go2v.Any           = unsafe { nil }
-	from_any  fn (go2v.Any, voidptr)          = unsafe { nil }
-	map_len   fn (voidptr) int                = unsafe { nil }
-	map_get   fn (voidptr, voidptr, voidptr) bool = unsafe { nil }
-	map_set   fn (voidptr, voidptr, voidptr)  = unsafe { nil }
-	map_del   fn (voidptr, voidptr)           = unsafe { nil }
-	map_keys  fn (voidptr) []voidptr          = unsafe { nil }
-	map_new   fn (voidptr)                    = unsafe { nil }
-	iface_get fn (voidptr) go2v.Any           = unsafe { nil }
-	iface_set fn (voidptr, go2v.Any) bool     = unsafe { nil }
-	// call0 calls an exported zero-argument method by name on the value
-	// at p (none: no such method); results are boxed
-	call0     fn (voidptr, string) ?[]go2v.Any = unsafe { nil }
+	// fn fields of hand-written descriptors (generated ones use the *_id
+	// fields below): one pointer instead of 12 per descriptor keeps ~1 MB
+	// of the ~9,000 descriptors out of the scanned heap
+	fns &RFns = unsafe { nil }
 	// generated descriptors set rtd (the module dispatcher) and the *_id
-	// fields instead of the fn fields; register builds the fn fields
+	// fields instead of the fn fields
 	rtd          RtDispatch = unsafe { nil }
 	zero_fn_id   int
 	to_any_id    int
@@ -170,15 +160,42 @@ pub mut:
 	slice_of  int // index of []T when registered
 }
 
+// RFns holds the fn fields of a hand-written descriptor.
+pub struct RFns {
+pub mut:
+	zero_fn   fn (voidptr)                    = unsafe { nil }
+	to_any    fn (voidptr) go2v.Any           = unsafe { nil }
+	from_any  fn (go2v.Any, voidptr)          = unsafe { nil }
+	map_len   fn (voidptr) int                = unsafe { nil }
+	map_get   fn (voidptr, voidptr, voidptr) bool = unsafe { nil }
+	map_set   fn (voidptr, voidptr, voidptr)  = unsafe { nil }
+	map_del   fn (voidptr, voidptr)           = unsafe { nil }
+	map_keys  fn (voidptr) []voidptr          = unsafe { nil }
+	map_new   fn (voidptr)                    = unsafe { nil }
+	iface_get fn (voidptr) go2v.Any           = unsafe { nil }
+	iface_set fn (voidptr, go2v.Any) bool     = unsafe { nil }
+	// call0 calls an exported zero-argument method by name on the value
+	// at p (none: no such method); results are boxed
+	call0     fn (voidptr, string) ?[]go2v.Any = unsafe { nil }
+}
+
 // type_reg is indexed by V type index (dense small ints): a plain array is
 // much cheaper than a map for the thousands of descriptors registered at
 // startup. type_by_name is filled lazily from named_pending on the first
 // lookup by name (rare: synthesized pointer/slice/array descriptors), so
 // read it only through name_get. named_pending holds at most one entry per
-// registered descriptor (all of which type_reg keeps alive anyway).
-__global type_reg = []&RType{}
+// registered descriptor (all of which type_keep keeps alive anyway).
+// type_reg's buffer is pointer-free GC memory: it has a slot for every V
+// type index up to the largest registered one (~200k slots, 2 MB for
+// picoclaw), almost all empty. As a scanned array it was marked on every
+// collection and counted twice in Boehm's collection trigger, which let
+// the heap grow by 4 MB more; type_keep keeps the descriptors alive.
+__global type_reg = unsafe { &voidptr(nil) }
+__global type_reg_len = 0
+__global type_keep = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
+__global name_scans = 0
 __global unlinked = []&RType{}
 __global fields_mu = &sync.Mutex{}
 
@@ -207,106 +224,106 @@ fn (d &RType) rt(id int, p voidptr, q voidptr, r voidptr, a go2v.Any, s string) 
 }
 
 fn (d &RType) has_zero() bool {
-	return d.zero_fn != unsafe { nil } || d.zero_fn_id != 0
+	return (d.fns != unsafe { nil } && d.fns.zero_fn != unsafe { nil }) || d.zero_fn_id != 0
 }
 
 fn (d &RType) zero_(p voidptr) {
-	if d.zero_fn != unsafe { nil } {
-		d.zero_fn(p)
+	if (d.fns != unsafe { nil } && d.fns.zero_fn != unsafe { nil }) {
+		d.fns.zero_fn(p)
 	} else if d.zero_fn_id != 0 {
 		d.rt(d.zero_fn_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '')
 	}
 }
 
 fn (d &RType) has_to_any() bool {
-	return d.to_any != unsafe { nil } || d.to_any_id != 0
+	return (d.fns != unsafe { nil } && d.fns.to_any != unsafe { nil }) || d.to_any_id != 0
 }
 
 fn (d &RType) to_any_(p voidptr) go2v.Any {
-	if d.to_any != unsafe { nil } {
-		return d.to_any(p)
+	if (d.fns != unsafe { nil } && d.fns.to_any != unsafe { nil }) {
+		return d.fns.to_any(p)
 	}
 	return d.rt(d.to_any_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').any
 }
 
 fn (d &RType) has_from_any() bool {
-	return d.from_any != unsafe { nil } || d.from_any_id != 0
+	return (d.fns != unsafe { nil } && d.fns.from_any != unsafe { nil }) || d.from_any_id != 0
 }
 
 fn (d &RType) from_any_(a go2v.Any, p voidptr) {
-	if d.from_any != unsafe { nil } {
-		d.from_any(a, p)
+	if (d.fns != unsafe { nil } && d.fns.from_any != unsafe { nil }) {
+		d.fns.from_any(a, p)
 	} else {
 		d.rt(d.from_any_id, p, unsafe { nil }, unsafe { nil }, a, '')
 	}
 }
 
 fn (d &RType) map_len_(p voidptr) int {
-	if d.map_len != unsafe { nil } {
-		return d.map_len(p)
+	if (d.fns != unsafe { nil } && d.fns.map_len != unsafe { nil }) {
+		return d.fns.map_len(p)
 	}
 	return d.rt(d.map_len_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').n
 }
 
 fn (d &RType) map_get_(p voidptr, q voidptr, r voidptr) bool {
-	if d.map_get != unsafe { nil } {
-		return d.map_get(p, q, r)
+	if (d.fns != unsafe { nil } && d.fns.map_get != unsafe { nil }) {
+		return d.fns.map_get(p, q, r)
 	}
 	return d.rt(d.map_get_id, p, q, r, rt_nil, '').b
 }
 
 fn (d &RType) map_set_(p voidptr, q voidptr, r voidptr) {
-	if d.map_set != unsafe { nil } {
-		d.map_set(p, q, r)
+	if (d.fns != unsafe { nil } && d.fns.map_set != unsafe { nil }) {
+		d.fns.map_set(p, q, r)
 	} else {
 		d.rt(d.map_set_id, p, q, r, rt_nil, '')
 	}
 }
 
 fn (d &RType) map_del_(p voidptr, q voidptr) {
-	if d.map_del != unsafe { nil } {
-		d.map_del(p, q)
+	if (d.fns != unsafe { nil } && d.fns.map_del != unsafe { nil }) {
+		d.fns.map_del(p, q)
 	} else {
 		d.rt(d.map_del_id, p, q, unsafe { nil }, rt_nil, '')
 	}
 }
 
 fn (d &RType) map_keys_(p voidptr) []voidptr {
-	if d.map_keys != unsafe { nil } {
-		return d.map_keys(p)
+	if (d.fns != unsafe { nil } && d.fns.map_keys != unsafe { nil }) {
+		return d.fns.map_keys(p)
 	}
 	return d.rt(d.map_keys_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').ptrs
 }
 
 fn (d &RType) map_new_(p voidptr) {
-	if d.map_new != unsafe { nil } {
-		d.map_new(p)
+	if (d.fns != unsafe { nil } && d.fns.map_new != unsafe { nil }) {
+		d.fns.map_new(p)
 	} else {
 		d.rt(d.map_new_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '')
 	}
 }
 
 fn (d &RType) iface_get_(p voidptr) go2v.Any {
-	if d.iface_get != unsafe { nil } {
-		return d.iface_get(p)
+	if (d.fns != unsafe { nil } && d.fns.iface_get != unsafe { nil }) {
+		return d.fns.iface_get(p)
 	}
 	return d.rt(d.iface_get_id, p, unsafe { nil }, unsafe { nil }, rt_nil, '').any
 }
 
 fn (d &RType) iface_set_(p voidptr, a go2v.Any) bool {
-	if d.iface_set != unsafe { nil } {
-		return d.iface_set(p, a)
+	if (d.fns != unsafe { nil } && d.fns.iface_set != unsafe { nil }) {
+		return d.fns.iface_set(p, a)
 	}
 	return d.rt(d.iface_set_id, p, unsafe { nil }, unsafe { nil }, a, '').b
 }
 
 fn (d &RType) has_call0() bool {
-	return d.call0 != unsafe { nil } || d.call0_id != 0
+	return (d.fns != unsafe { nil } && d.fns.call0 != unsafe { nil }) || d.call0_id != 0
 }
 
 fn (d &RType) call0_(p voidptr, s string) ?[]go2v.Any {
-	if d.call0 != unsafe { nil } {
-		return d.call0(p, s)
+	if (d.fns != unsafe { nil } && d.fns.call0 != unsafe { nil }) {
+		return d.fns.call0(p, s)
 	}
 	r := d.rt(d.call0_id, p, unsafe { nil }, unsafe { nil }, rt_nil, s)
 	if !r.ok {
@@ -335,40 +352,71 @@ pub fn register(d &RType) {
 
 @[inline]
 fn reg_has(idx int) bool {
-	return idx > 0 && idx < type_reg.len && type_reg[idx] != unsafe { nil }
+	return idx > 0 && idx < type_reg_len && unsafe { type_reg[idx] } != unsafe { nil }
 }
 
 fn reg_get(idx int) ?&RType {
 	if reg_has(idx) {
-		return type_reg[idx]
+		return unsafe { &RType(type_reg[idx]) }
 	}
 	return none
 }
 
 fn reg_set(idx int, d &RType) {
-	if idx >= type_reg.len {
-		mut n := if type_reg.len == 0 { 1024 } else { type_reg.len }
+	if idx >= type_reg_len {
+		// the first table has 1<<18 slots (2 MB): type indexes reach ~200k, so
+		// big programs never regrow and copy
+		mut n := if type_reg_len == 0 { 1 << 18 } else { type_reg_len }
 		for n <= idx {
 			n *= 2
 		}
-		for type_reg.len < n {
-			type_reg << unsafe { &RType(nil) }
+		size := n * int(sizeof(voidptr))
+		unsafe {
+			nb := &voidptr(malloc_noscan(size))
+			vmemset(nb, 0, size)
+			if type_reg_len > 0 {
+				vmemcpy(nb, type_reg, type_reg_len * int(sizeof(voidptr)))
+			}
+			type_reg = nb
 		}
+		type_reg_len = n
 	}
-	type_reg[idx] = d
+	unsafe {
+		type_reg[idx] = voidptr(d)
+	}
+	if type_keep.len == 0 || voidptr(type_keep.last()) != voidptr(d) {
+		type_keep << d
+	}
 }
 
 // name_get looks a descriptor up by its Go type string (registered ones win
 // over synthesized ones, as with eager registration).
+// The first few misses scan named_pending linearly (first registered wins,
+// as in the full flush), so a handful of lookups at init do not build the
+// map of all ~10k names; later misses flush it once.
 fn name_get(key string) ?&RType {
-	if named_pending.len > 0 {
+	if d := type_by_name[key] {
+		return d
+	}
+	if named_pending.len == 0 {
+		return none
+	}
+	name_scans++
+	if name_scans <= 32 {
 		for d in named_pending {
-			if d.str_ !in type_by_name {
-				type_by_name[d.str_] = d
+			if d.str_ == key {
+				type_by_name[key] = d
+				return d
 			}
 		}
-		named_pending.clear()
+		return none
 	}
+	for d in named_pending {
+		if d.str_ !in type_by_name {
+			type_by_name[d.str_] = d
+		}
+	}
+	named_pending.clear()
 	if d := type_by_name[key] {
 		return d
 	}
@@ -758,7 +806,7 @@ fn value_from_any(a go2v.Any) Value {
 	if a is go2v.Nil {
 		return Value{}
 	}
-	d := by_idx(a.type_idx())
+	d := by_idx(go2v.any_tix(a))
 	p := new_zero(d)
 	d.unbox_into(a, p)
 	return Value{
@@ -775,7 +823,7 @@ pub fn type_of(a go2v.Any) Type {
 	if a is go2v.Nil {
 		return Type(&RType{})
 	}
-	return Type(by_idx(a.type_idx()))
+	return Type(by_idx(go2v.any_tix(a)))
 }
 
 // type_of_idx is TypeOf for a statically known type (no boxing).
@@ -1830,7 +1878,7 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 			k_int8 { *(&i8(p)) = go2v.unbox[i8](a) }
 			k_int16 { *(&i16(p)) = go2v.unbox[i16](a) }
 			k_int32 {
-				if a.type_idx() == typeof[rune]().idx {
+				if go2v.any_tix(a) == typeof[rune]().idx {
 					*(&rune(p)) = go2v.unbox[rune](a)
 				} else {
 					*(&i32(p)) = go2v.unbox[i32](a)
@@ -1901,21 +1949,23 @@ fn init() {
 		idx:       typeof[go2v.Any]().idx
 		str_:      'interface {}'
 		size:      int(sizeof(go2v.Any))
-		zero_fn:   fn (p voidptr) {
-			store[go2v.Any](p, go2v.Any(go2v.Nil{}))
-		}
-		iface_get: fn (p voidptr) go2v.Any {
-			return load[go2v.Any](p)
-		}
-		iface_set: fn (p voidptr, a go2v.Any) bool {
-			store[go2v.Any](p, a)
-			return true
-		}
-		from_any:  fn (a go2v.Any, p voidptr) {
-			store[go2v.Any](p, a)
-		}
-		to_any:    fn (p voidptr) go2v.Any {
-			return load[go2v.Any](p)
+		fns:       &RFns{
+			zero_fn:   fn (p voidptr) {
+				store[go2v.Any](p, go2v.Any(go2v.Nil{}))
+			}
+			iface_get: fn (p voidptr) go2v.Any {
+				return load[go2v.Any](p)
+			}
+			iface_set: fn (p voidptr, a go2v.Any) bool {
+				store[go2v.Any](p, a)
+				return true
+			}
+			from_any:  fn (a go2v.Any, p voidptr) {
+				store[go2v.Any](p, a)
+			}
+			to_any:    fn (p voidptr) go2v.Any {
+				return load[go2v.Any](p)
+			}
 		}
 	})
 	// error: reflect.TypeOf((*error)(nil)).Elem()

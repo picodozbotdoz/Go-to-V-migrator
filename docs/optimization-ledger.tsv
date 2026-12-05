@@ -41,6 +41,44 @@ yard	c4fix	jsonl	score=129.9
 yard	c6-fixed	gw_short	score=17.00
 yard	c6-fixed	jsonl	score=80.1
 yard	base	jsonl	score=129.9
+true	main-a35eb7e	a35eb7e	time=2026-12-05T11:23Z	runs=3	correct=1	agent_cpu_ms=48.1	agent_rss_mb=57.2	final_rss_mb=89.4	gw_cpu_s=11.4	idle_rss_mb=36.5	peak_rss_mb=90.1	ready_ms=46	startup_cpu_ms=30.6	startup_rss_mb=56.6	threads=27
+true	typereg	74f4f98	time=2026-12-05T12:47Z	runs=3	correct=1	agent_cpu_ms=43.5	agent_rss_mb=57.1	final_rss_mb=89.5	gw_cpu_s=10.72	idle_rss_mb=35.3	peak_rss_mb=89.9	ready_ms=48	startup_cpu_ms=26.2	startup_rss_mb=57.1	threads=27
+true	typereg-div2-env	74f4f98	time=2026-12-05T12:59Z	runs=3	correct=1	agent_cpu_ms=47.5	agent_rss_mb=52.4	final_rss_mb=68.2	gw_cpu_s=12.27	idle_rss_mb=34.2	peak_rss_mb=68.6	ready_ms=46	startup_cpu_ms=28.9	startup_rss_mb=52.5	threads=27
+true	typereg-div3-env	74f4f98	time=2026-12-05T13:03Z	runs=3	correct=1	agent_cpu_ms=39.8	agent_rss_mb=52.4	final_rss_mb=62.7	gw_cpu_s=12.45	idle_rss_mb=32.2	peak_rss_mb=63.1	ready_ms=43	startup_cpu_ms=25.6	startup_rss_mb=52.5	threads=27
+true	main-div2-env	a35eb7e	time=2026-12-05T13:08Z	runs=3	correct=1	agent_cpu_ms=50.4	agent_rss_mb=53	final_rss_mb=76.5	gw_cpu_s=11.78	idle_rss_mb=34.7	peak_rss_mb=77	ready_ms=58	startup_cpu_ms=33.7	startup_rss_mb=53	threads=27
+yard	main-a35eb7e	session_rss	score=88.5
+yard	typereg	session_rss	score=88.5
+yard	main-div2-env	session_rss	score=61.9
+yard	typereg-div2-env	session_rss	score=62.1
+yard	typereg-div3-env	session_rss	score=57.1
+true	rfns-div3	6fd6b80	time=2026-12-05T13:36Z	runs=3	correct=1	agent_cpu_ms=56.7	agent_rss_mb=56.5	final_rss_mb=65.1	gw_cpu_s=14.26	idle_rss_mb=33.1	peak_rss_mb=65.7	ready_ms=41	startup_cpu_ms=29.3	startup_rss_mb=56.6	threads=27
+true	main-rerun	a35eb7e	time=2026-12-05T13:47Z	runs=3	correct=1	agent_cpu_ms=55	agent_rss_mb=54.2	final_rss_mb=87	gw_cpu_s=10.76	idle_rss_mb=35.8	peak_rss_mb=87.5	ready_ms=46	startup_cpu_ms=31.6	startup_rss_mb=53	threads=27
+true	rfns-div3-rerun	6fd6b80	time=2026-12-05T13:52Z	runs=3	correct=1	agent_cpu_ms=42.1	agent_rss_mb=52.2	final_rss_mb=62.5	gw_cpu_s=13.66	idle_rss_mb=32.4	peak_rss_mb=63.2	ready_ms=40	startup_cpu_ms=27.7	startup_rss_mb=52.2	threads=27
+true	rfns-div2-env	6fd6b80	time=2026-12-05T13:56Z	runs=3	correct=1	agent_cpu_ms=44	agent_rss_mb=52.2	final_rss_mb=76.3	gw_cpu_s=12.1	idle_rss_mb=32.9	peak_rss_mb=76.8	ready_ms=41	startup_cpu_ms=28.3	startup_rss_mb=52.2	threads=27
+yard	rfns-div3	session_rss	score=57.2
+yard	main-rerun	session_rss	score=88.5
+yard	rfns-div3-rerun	session_rss	score=57.2
+yard	rfns-div2-env	session_rss	score=62.1
+true	final-div2	8c9d1ca	time=2026-12-05T14:21Z	runs=3	correct=1	agent_cpu_ms=44.8	agent_rss_mb=56.6	final_rss_mb=70.6	gw_cpu_s=12.43	idle_rss_mb=33.7	peak_rss_mb=71.1	ready_ms=40	startup_cpu_ms=29.1	startup_rss_mb=56.6	threads=27
+yard	final-div2	session_rss	score=62.1
+lineage	c1-typeidx	gw_short	parent=base
+lineage	c1fix	gw_short	parent=base
+lineage	c2-timers	timers	parent=c1-typeidx
+lineage	c4-mem	gw_short	parent=c2-timers
+lineage	c4fix	gw_short	parent=c1fix
+lineage	c5-json	jsonl	parent=c4-mem
+lineage	c6-fixed	jsonl	parent=c4fix
+true	d1-codegen	1c965fb	time=2026-12-05T11:37Z	runs=3	correct=1	agent_cpu_ms=61	agent_rss_mb=56.2	final_rss_mb=97.4	gw_cpu_s=12.18	idle_rss_mb=36.1	peak_rss_mb=97.9	ready_ms=59	startup_cpu_ms=35.5	startup_rss_mb=55.9	threads=27
+lineage	d1-codegen	review	parent=c6-fixed
+true	main0	a35eb7e	time=2026-12-05T11:28Z	runs=3	correct=1	agent_cpu_ms=53.7	agent_rss_mb=57	final_rss_mb=89.9	gw_cpu_s=11.03	idle_rss_mb=37	peak_rss_mb=90.5	ready_ms=44	startup_cpu_ms=30.3	startup_rss_mb=56.5	threads=27
+true	startup1	a5e28db	time=2026-12-05T11:58Z	runs=3	correct=1	agent_cpu_ms=45.9	agent_rss_mb=48.9	final_rss_mb=83.2	gw_cpu_s=11.95	idle_rss_mb=28.2	peak_rss_mb=83.8	ready_ms=42	startup_cpu_ms=26.6	startup_rss_mb=48.9	threads=27
+true	main0b	a35eb7e	time=2026-12-05T12:10Z	runs=3	correct=1	agent_cpu_ms=57	agent_rss_mb=60.7	final_rss_mb=96.7	gw_cpu_s=12.53	idle_rss_mb=37.9	peak_rss_mb=97.3	ready_ms=65	startup_cpu_ms=32.8	startup_rss_mb=59.8	threads=27
+true	startup2	1ca7168	time=2026-12-05T12:47Z	runs=3	correct=1	agent_cpu_ms=44	agent_rss_mb=50.3	final_rss_mb=95.5	gw_cpu_s=12.16	idle_rss_mb=29.5	peak_rss_mb=95.9	ready_ms=44	startup_cpu_ms=23.8	startup_rss_mb=49.1	threads=27
+true	startup1b	a5e28db	time=2026-12-05T12:57Z	runs=3	correct=1	agent_cpu_ms=42.4	agent_rss_mb=48.5	final_rss_mb=91	gw_cpu_s=12.2	idle_rss_mb=27.8	peak_rss_mb=91.6	ready_ms=42	startup_cpu_ms=27.8	startup_rss_mb=48.5	threads=27
+lineage	startup1	relink-callgrind	parent=main0
+lineage	startup2	relink-callgrind	parent=startup1
+true	pr29-merged	a38aa5c	time=2026-12-05T14:50Z	runs=3	correct=1	agent_cpu_ms=40.9	agent_rss_mb=47.5	final_rss_mb=64.5	gw_cpu_s=12.29	idle_rss_mb=25.1	peak_rss_mb=65.2	ready_ms=43	startup_cpu_ms=19.4	startup_rss_mb=47.5	threads=27
+lineage	pr29-merged	none	parent=main-a35eb7e
 true	gsched-c1	7159997	time=2026-12-05T15:07Z	runs=3	correct=1	agent_cpu_ms=49.7	agent_rss_mb=57.2	final_rss_mb=98.1	gw_cpu_s=9.9	idle_rss_mb=36.7	peak_rss_mb=98.3	ready_ms=51	startup_cpu_ms=30.8	startup_rss_mb=56.8	threads=5
 true	base-a35eb7e	a35eb7e	time=2026-12-05T15:07Z	runs=3	correct=1	agent_cpu_ms=48.6	agent_rss_mb=57.2	final_rss_mb=98.2	gw_cpu_s=10.62	idle_rss_mb=36.7	peak_rss_mb=98.8	ready_ms=41	startup_cpu_ms=28.2	startup_rss_mb=56.6	threads=27
 yard	base-a35eb7e	goroutines	score=934.0

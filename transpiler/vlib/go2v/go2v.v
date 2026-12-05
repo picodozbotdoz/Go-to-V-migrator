@@ -219,12 +219,12 @@ pub fn pmap_of[K, V](keys []K, vals []V) &PMap[K, V] {
 // static type the translator asks for.
 
 pub fn is_type[T](x Any) bool {
-	return x.type_idx() == typeof[T]().idx
+	return any_tix(x) == typeof[T]().idx
 }
 
 // unbox returns the value of dynamic type T held by x.
 pub fn unbox[T](x Any) T {
-	if x.type_idx() != typeof[T]().idx {
+	if any_tix(x) != typeof[T]().idx {
 		panic('interface conversion: interface {} is ${x.type_name()}, not ${typeof[T]().name}')
 	}
 	p := ikey(x)
@@ -234,7 +234,7 @@ pub fn unbox[T](x Any) T {
 
 // unref returns the pointer of dynamic type &T held by x.
 pub fn unref[T](x Any) &T {
-	if x.type_idx() != typeof[T]().idx {
+	if any_tix(x) != typeof[T]().idx {
 		panic('interface conversion: interface {} is ${x.type_name()}, not *${typeof[T]().name}')
 	}
 	return unsafe { &T(ikey(x)) }
@@ -624,7 +624,7 @@ pub fn sprintf(format string, args []Any) string {
 // and flags are applied here so bad-verb markers can pad inside the
 // %!verb(...) parentheses exactly like Go.
 fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool) string {
-	if a.type_idx() == typeof[Nil]().idx {
+	if any_tix(a) == typeof[Nil]().idx {
 		if verb == `v` || verb == `T` {
 			return fmt_pad('<nil>', width, minus, false)
 		}
@@ -642,52 +642,52 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 	if a is Stringer && (verb == `v` || verb == `s`) {
 		return fmt_string_arg((a as Stringer).str(), verb, prec, width, minus, zero)
 	}
-	if a.type_idx() == typeof[string]().idx {
+	if any_tix(a) == typeof[string]().idx {
 		return fmt_string_arg(unbox2[Any, string](a), verb, prec, width, minus, zero)
 	}
-	if a.type_idx() == typeof[bool]().idx {
+	if any_tix(a) == typeof[bool]().idx {
 		return fmt_bool_arg(unbox2[Any, bool](a), verb, width, minus, zero)
 	}
-	if a.type_idx() == typeof[f64]().idx {
+	if any_tix(a) == typeof[f64]().idx {
 		return fmt_float_arg(unbox2[Any, f64](a), 'float64', verb, plus, prec, width, minus, zero)
 	}
-	if a.type_idx() == typeof[f32]().idx {
+	if any_tix(a) == typeof[f32]().idx {
 		return fmt_float_arg(f64(unbox2[Any, f32](a)), 'float32', verb, plus, prec, width, minus,
 			zero)
 	}
-	if a.type_idx() == typeof[u64]().idx {
+	if any_tix(a) == typeof[u64]().idx {
 		return fmt_uint_arg(unbox2[Any, u64](a), 'uint64', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[int]().idx {
+	if any_tix(a) == typeof[int]().idx {
 		return fmt_int_arg(i64(unbox2[Any, int](a)), 'int', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[i64]().idx {
+	if any_tix(a) == typeof[i64]().idx {
 		return fmt_int_arg(unbox2[Any, i64](a), 'int64', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[i8]().idx {
+	if any_tix(a) == typeof[i8]().idx {
 		return fmt_int_arg(i64(unbox2[Any, i8](a)), 'int8', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[i16]().idx {
+	if any_tix(a) == typeof[i16]().idx {
 		return fmt_int_arg(i64(unbox2[Any, i16](a)), 'int16', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[rune]().idx {
+	if any_tix(a) == typeof[rune]().idx {
 		return fmt_int_arg(i64(unbox2[Any, rune](a)), 'int32', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[i32]().idx {
+	if any_tix(a) == typeof[i32]().idx {
 		return fmt_int_arg(i64(unbox2[Any, i32](a)), 'int32', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[u8]().idx {
+	if any_tix(a) == typeof[u8]().idx {
 		return fmt_uint_arg(u64(unbox2[Any, u8](a)), 'uint8', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[u16]().idx {
+	if any_tix(a) == typeof[u16]().idx {
 		return fmt_uint_arg(u64(unbox2[Any, u16](a)), 'uint16', verb, plus, width, minus, zero)
 	}
-	if a.type_idx() == typeof[u32]().idx {
+	if any_tix(a) == typeof[u32]().idx {
 		return fmt_uint_arg(u64(unbox2[Any, u32](a)), 'uint32', verb, plus, width, minus, zero)
 	}
 	if verb == `v` {
 		// generic JSON-shaped containers: []any and map[string]any
-		if a.type_idx() == typeof[[]Any]().idx {
+		if any_tix(a) == typeof[[]Any]().idx {
 			xs := unbox2[Any, []Any](a)
 			mut parts := []string{cap: xs.len}
 			for x in xs {
@@ -695,7 +695,7 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 			}
 			return fmt_pad('[' + parts.join(' ') + ']', width, minus, false)
 		}
-		if a.type_idx() == typeof[map[string]Any]().idx {
+		if any_tix(a) == typeof[map[string]Any]().idx {
 			m := unbox2[Any, map[string]Any](a)
 			mut keys := m.keys()
 			keys.sort()
@@ -715,7 +715,7 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 			}
 			return fmt_pad('map[' + parts.join(' ') + ']', width, minus, false)
 		}
-		if a.type_idx() == typeof[[]string]().idx {
+		if any_tix(a) == typeof[[]string]().idx {
 			return fmt_pad('[' + unbox2[Any, []string](a).join(' ') + ']', width, minus, false)
 		}
 	}
@@ -724,7 +724,7 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 
 // fmt_arg_type names an Any operand's dynamic Go type for %!(EXTRA ...).
 fn fmt_arg_type(a Any) string {
-	if a.type_idx() == typeof[Nil]().idx {
+	if any_tix(a) == typeof[Nil]().idx {
 		return '<nil>'
 	}
 	if a is DynFormatter {
@@ -733,52 +733,52 @@ fn fmt_arg_type(a Any) string {
 	if is_error(a) {
 		return '?'
 	}
-	if a.type_idx() == typeof[string]().idx {
+	if any_tix(a) == typeof[string]().idx {
 		return 'string'
 	}
-	if a.type_idx() == typeof[bool]().idx {
+	if any_tix(a) == typeof[bool]().idx {
 		return 'bool'
 	}
-	if a.type_idx() == typeof[f64]().idx {
+	if any_tix(a) == typeof[f64]().idx {
 		return 'float64'
 	}
-	if a.type_idx() == typeof[f32]().idx {
+	if any_tix(a) == typeof[f32]().idx {
 		return 'float32'
 	}
-	if a.type_idx() == typeof[int]().idx {
+	if any_tix(a) == typeof[int]().idx {
 		return 'int'
 	}
-	if a.type_idx() == typeof[i8]().idx {
+	if any_tix(a) == typeof[i8]().idx {
 		return 'int8'
 	}
-	if a.type_idx() == typeof[i16]().idx {
+	if any_tix(a) == typeof[i16]().idx {
 		return 'int16'
 	}
-	if a.type_idx() == typeof[i64]().idx {
+	if any_tix(a) == typeof[i64]().idx {
 		return 'int64'
 	}
-	if a.type_idx() == typeof[rune]().idx {
+	if any_tix(a) == typeof[rune]().idx {
 		return 'int32'
 	}
-	if a.type_idx() == typeof[i32]().idx {
+	if any_tix(a) == typeof[i32]().idx {
 		return 'int32'
 	}
-	if a.type_idx() == typeof[u8]().idx {
+	if any_tix(a) == typeof[u8]().idx {
 		return 'uint8'
 	}
-	if a.type_idx() == typeof[u16]().idx {
+	if any_tix(a) == typeof[u16]().idx {
 		return 'uint16'
 	}
-	if a.type_idx() == typeof[u32]().idx {
+	if any_tix(a) == typeof[u32]().idx {
 		return 'uint32'
 	}
-	if a.type_idx() == typeof[u64]().idx {
+	if any_tix(a) == typeof[u64]().idx {
 		return 'uint64'
 	}
-	if a.type_idx() == typeof[[]Any]().idx {
+	if any_tix(a) == typeof[[]Any]().idx {
 		return '[]interface {}'
 	}
-	if a.type_idx() == typeof[map[string]Any]().idx || a is &PMap[string, Any] {
+	if any_tix(a) == typeof[map[string]Any]().idx || a is &PMap[string, Any] {
 		return 'map[string]interface {}'
 	}
 	return '?'
@@ -2250,8 +2250,7 @@ pub fn str_replace_n(s string, old string, new string, n int) string {
 }
 
 pub fn lookup_env(key string) (string, bool) {
-	env := os.environ()
-	if v := env[key] {
+	if v := os.getenv_opt(key) {
 		return v, true
 	}
 	return '', false
@@ -3156,10 +3155,16 @@ pub fn (s &OsProcessState) str() string {
 fn C.kill(pid int, sig int) int
 
 // environ is os.Environ: KEY=value strings.
+// environ is os.Environ: the raw environment in order (no map round trip).
 pub fn environ() []string {
 	mut r := []string{}
-	for k, v in os.environ() {
-		r << '${k}=${v}'
+	start := &&char(voidptr(C.environ))
+	for i := 0; true; i++ {
+		x := unsafe { start[i] }
+		if x == 0 {
+			break
+		}
+		r << unsafe { cstring_to_vstring(x) }
 	}
 	return r
 }
@@ -3436,8 +3441,49 @@ pub fn any_ptr[T](p &T) Any {
 	return Any(p)
 }
 
-// any_tix is x.type_idx() as a plain function (see transpiler/erased.go).
+// any_tix is x.type_idx(): the V type index of the value in x. V lowers
+// x.type_idx() on an interface to a chain that compares x's interface-local
+// type number against every implementer (thousands for Any). The local
+// number sits right after the object pointer in V's interface struct
+// (`union { void* _object; ... }; u32 _typ;`), so any_tix reads it and
+// caches the global index per local number: O(1) after the first value of
+// each type. tix_layout_ok guards the layout assumption (checked once at
+// init against the slow path); without it every call takes the slow path.
+// Benign races: concurrent first lookups store the same int.
+const any_tix_cap = 1 << 16
+
+__global any_tix_tab = [any_tix_cap]int{}
+__global tix_layout_ok = tix_layout_check()
+
+fn any_local_typ(x &Any) int {
+	return int(unsafe { *(&u32(voidptr(usize(voidptr(x)) + sizeof(voidptr)))) })
+}
+
+fn tix_layout_check() bool {
+	if sizeof(Any) != 3 * sizeof(voidptr) {
+		return false
+	}
+	a, b, c := Any(Nil{}), Any(42), Any('s')
+	la, lb, lc := any_local_typ(&a), any_local_typ(&b), any_local_typ(&c)
+	return la != lb && lb != lc && la != lc && la > 0 && la < any_tix_cap && lb > 0
+		&& lb < any_tix_cap && lc > 0 && lc < any_tix_cap
+}
+
 pub fn any_tix(x Any) int {
+	if tix_layout_ok {
+		l := any_local_typ(&x)
+		if l > 0 && l < any_tix_cap {
+			g := unsafe { any_tix_tab[l] }
+			if g != 0 {
+				return g
+			}
+			g2 := x.type_idx()
+			unsafe {
+				any_tix_tab[l] = g2
+			}
+			return g2
+		}
+	}
 	return x.type_idx()
 }
 

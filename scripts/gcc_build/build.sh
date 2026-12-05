@@ -10,6 +10,7 @@
 # startup, see drop_init.c; off by default), V (default v), VJOBS (16), GC_INITIAL_HEAP_SIZE (10 GB; lower it on
 # machines with 16 GB RAM), JOBS (parallel gcc, 3; each needs ~3-10 GB),
 # STRIP (1: drop the symbol table; 0 keeps it for gdb and panic backtraces),
+# GC_DIVISOR (Boehm free-space divisor baked into main, 2; V's default is 1).
 # GSCHED (1, the default on x86-64: M:N goroutines, see gsched.c; 0: one OS
 # thread per goroutine).
 # No unwind tables: V code does not unwind (saves ~18 MB).
@@ -42,7 +43,10 @@ for f in out.h out_*.c; do echo "$f $(stat -c %Y $f)"; done > $T/mtimes.before
 # bytes and panic); use the one-byte pad that the tcc build has
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
-python3 $S/typeidx.py out_*.c
+# TYPEIDX=0 skips the type-index tables: go2v's own code no longer calls
+# V's type_idx() chains on any (go2v.any_tix); this pass only speeds up the
+# calls left in V's runtime
+[ "${TYPEIDX:-1}" = 0 ] || python3 $S/typeidx.py out_*.c
 # size the GC heap for the package inits up front (go2v_pre_init) and, with
 # DROP_INIT=1, drop the init-only code pages afterwards (drop_init.c)
 grep -q go2v_pre_init out_x.c || sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
@@ -50,6 +54,13 @@ python3 $S/bigfn.py out_*.c
 # GSCHED=1: goroutines are green threads on a few carrier threads (gsched.c).
 # The pass rewrites chunks in place, so switching it off needs a non-RESUME build.
 [ "$GSCHED" != 1 ] || python3 $S/gsched.py out_*.c
+# GC headroom: V's main sets free-space divisor 1, so Boehm lets the heap
+# grow by about twice the live pointer data before it collects. With 2 the
+# picoclaw gateway's RSS after load is 68 to 76 MB instead of 87 to 89, for
+# about 1 s (10%) more CPU over 600 replies; 3 gives 63 MB for 2 to 3 s
+# more (docs/optimization-method.md). The GC_FREE_SPACE_DIVISOR env var
+# still overrides it at run time.
+sed -i -E "s/GC_set_free_space_divisor\([0-9]+\);/GC_set_free_space_divisor(${GC_DIVISOR:-2});/" out_x.c
 for f in out.h out_*.c; do md5sum $f; done | diff - $T/sums.before | awk '/^</{print $3}' > $T/changed
 while read f; do [ "$f" = out.h ] && rm -f out_*.o || rm -f ${f%.c}.o; done < $T/changed
 # the passes rewrite files they did not change: give those their old mtime
@@ -78,6 +89,8 @@ if [ "$GSCHED" = 1 ]; then gcc -O2 -w $INC -c $S/gsched.c -o gsched.o; else rm -
 # thirdparty objects and -l libraries from V's #flag lines
 OBJS=$(tr -d '"' < $T/cflags | grep -E '\.o$' | grep -v 'out_' | tr '\n' ' ')
 LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
-# tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr
-gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) $([ "$GSCHED" = 1 ] && echo -Wl,--wrap=select) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o gsched.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+# tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr.
+# -no-pie: a PIE needs ~250k start-up relocations (6 MB .rela.dyn) that touch
+# the data pages of every V const/vtable: non-PIE starts faster with 7 MB less RSS.
+gcc -no-pie -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) $([ "$GSCHED" = 1 ] && echo -Wl,--wrap=select) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o gsched.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT

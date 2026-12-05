@@ -1693,7 +1693,7 @@ func (t *pkgT) sprintC(c *ast.CallExpr, args []ast.Expr, ln bool) string {
 		sep := "\t\tif i > 0 {\n\t\t\tb.write_string(' ')\n\t\t}\n"
 		if !ln {
 			// Print adds spaces only between operands that are not strings
-			sep = "\t\tis_str := x.type_idx() == typeof[string]().idx\n" +
+			sep = "\t\tis_str := go2v.any_tix(x) == typeof[string]().idx\n" +
 				"\t\tif i > 0 && !is_str && !prev_str {\n\t\t\tb.write_string(' ')\n\t\t}\n" +
 				"\t\tprev_str = is_str\n"
 		}
