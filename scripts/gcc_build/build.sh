@@ -9,7 +9,8 @@
 # DROP_INIT=1 (long-running servers: release the init-only code pages after
 # startup, see drop_init.c; off by default), V (default v), VJOBS (16), GC_INITIAL_HEAP_SIZE (10 GB; lower it on
 # machines with 16 GB RAM), JOBS (parallel gcc, 3; each needs ~3-10 GB),
-# STRIP (1: drop the symbol table; 0 keeps it for gdb and panic backtraces).
+# STRIP (1: drop the symbol table; 0 keeps it for gdb and panic backtraces),
+# GSCHED=1 (M:N goroutines, see gsched.c; off by default).
 # No unwind tables: V code does not unwind (saves ~18 MB).
 set -e
 S=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$1" && pwd); OUT=$(realpath -m "$2")
@@ -44,6 +45,9 @@ python3 $S/typeidx.py out_*.c
 # DROP_INIT=1, drop the init-only code pages afterwards (drop_init.c)
 grep -q go2v_pre_init out_x.c || sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
 python3 $S/bigfn.py out_*.c
+# GSCHED=1: goroutines are green threads on a few carrier threads (gsched.c).
+# The pass rewrites chunks in place, so switching it off needs a non-RESUME build.
+[ "${GSCHED:-0}" != 1 ] || python3 $S/gsched.py out_*.c
 for f in out.h out_*.c; do md5sum $f; done | diff - $T/sums.before | awk '/^</{print $3}' > $T/changed
 while read f; do [ "$f" = out.h ] && rm -f out_*.o || rm -f ${f%.c}.o; done < $T/changed
 # the passes rewrite files they did not change: give those their old mtime
@@ -66,11 +70,12 @@ F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict
 # HANDLE_FORK: os/exec forks from a multithreaded program and the child
 # allocates before execve; without the GC's atfork handlers it can deadlock
 [ -f gc.o ] || gcc $F -O2 -DHANDLE_FORK=1 -c $VROOT/thirdparty/libgc/gc.c -o gc.o
+if [ "${GSCHED:-0}" = 1 ]; then gcc -O2 -w $INC -c $S/gsched.c -o gsched.o; else rm -f gsched.o; fi
 # biggest chunk first so it never shares memory with many others
 [ -z "$TODO" ] || ls -S $TODO | xargs -P${JOBS:-3} -I{} sh -c "gcc $F -c {} -o \$(basename {} .c).o 2> \$(basename {} .c).err || { echo FAIL {}; head -5 \$(basename {} .c).err; }"
 # thirdparty objects and -l libraries from V's #flag lines
 OBJS=$(tr -d '"' < $T/cflags | grep -E '\.o$' | grep -v 'out_' | tr '\n' ' ')
 LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
 # tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr
-gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o gsched.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT
