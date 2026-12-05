@@ -7,10 +7,15 @@ Kendall tau fidelity test (docs/optimization-method.md).
   ledger.py tau LEDGER YARDSTICK METRIC [NOISE] [YARD_NOISE_PCT]
                                                  fidelity of YARDSTICK vs METRIC (see tau_cmd)
   ledger.py verdict LEDGER LABEL 0|1 REASON...   retroactive correctness verdict
+  ledger.py lineage LEDGER LABEL PARENT YARDSTICK candidate LABEL was derived
+                                                 from PARENT and promoted to a
+                                                 true eval on YARDSTICK's say-so
+  ledger.py gains LEDGER METRIC [NOISE]          second fidelity view: share of
+                                                 true evals that beat their parent
 
 Rows are tab-separated: kind label sha_or_yardstick key=value...
 """
-import os, random, re, statistics, sys, itertools, time
+import collections, os, random, re, statistics, sys, itertools, time
 
 PATTERNS = {
     'startup_cpu_ms': r'startup \(version\):.*cpu_ms=([\d.]+)',
@@ -84,6 +89,11 @@ def main():
         # retroactive correctness verdict on a true row (append-only ledger)
         label, correct, reason = sys.argv[3], sys.argv[4], ' '.join(sys.argv[5:])
         append(ledger, ['verdict', label, '-', 'correct=' + correct, 'reason=' + reason.replace('\t', ' ')])
+    elif cmd == 'lineage':
+        label, parent, yard = sys.argv[3:6]
+        append(ledger, ['lineage', label, yard, 'parent=' + parent])
+    elif cmd == 'gains':
+        gains_cmd(ledger, sys.argv[3], float(sys.argv[4]) if len(sys.argv) > 4 else 0.0)
     elif cmd == 'tau':
         tau_cmd(ledger, sys.argv[3:])
 
@@ -150,6 +160,31 @@ def tau_cmd(ledger, args):
         print(f'  {l}: true={true[l]:g} yard={ys[l]:g}')
     for l in sorted(bad & set(ys)):
         print(f'  {l}: excluded (failed the correctness gate)')
+
+
+def gains_cmd(ledger, metric, noise):
+    """The paper's second view of proxy fidelity: of the candidates a
+    yardstick promoted to a true eval, how many turned out to be real gains
+    (true METRIC better than the parent's by more than NOISE). A candidate
+    that failed the correctness gate counts as promoted and not a gain."""
+    r = rows(ledger)
+    bad = {l for k, l, _, kv in r if k in ('verdict', 'true') and kv.get('correct') == '0'}
+    true = {l: float(kv[metric]) for k, l, _, kv in r if k == 'true' and metric in kv}
+    per = collections.defaultdict(lambda: [0, 0])
+    for k, l, y, kv in r:
+        if k != 'lineage':
+            continue
+        p = kv['parent']
+        per[y][0] += 1
+        ok = l not in bad and l in true and p in true and true[l] < true[p] - noise
+        per[y][1] += ok
+        print(f'  {l} <- {p} via {y}: ' + ('gain' if ok else 'failed gate' if l in bad else 'no gain') +
+              (f' ({true[p]:g} -> {true[l]:g})' if l in true and p in true else ''))
+    tot = [sum(v[0] for v in per.values()), sum(v[1] for v in per.values())]
+    for y, (n, g) in sorted(per.items()):
+        print(f'{y}: {g}/{n} promoted candidates were gains')
+    if tot[0]:
+        print(f'all: {tot[1]}/{tot[0]} = {tot[1] / tot[0]:.0%} of true evals were gains')
 
 
 def perm_p(cands, true, ys, resolved, tau_obs):

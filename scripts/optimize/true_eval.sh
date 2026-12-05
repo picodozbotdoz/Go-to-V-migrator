@@ -13,7 +13,7 @@
 # ledger row gets correct=0 and counts as a failed candidate (score ⊥).
 set -e
 S=$(cd "$(dirname "$0")" && pwd); REPO=$(cd $S/../.. && pwd)
-REV=$1; LABEL=$2; W=${W:-/home/user/eval/$LABEL}; RUNS=${RUNS:-3}
+REV=$1; LABEL=$2; PARENT=${PARENT:-}; W=${W:-/home/user/eval/$LABEL}; RUNS=${RUNS:-3}
 PICOCLAW=${PICOCLAW:-/home/user/picoclaw}
 GO125=${GO125:-$(ls -d /root/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.25.*.linux-amd64 | tail -1)}
 V=${V:-v}; DROP=${DROP:-/home/user/tools/drop.txt}
@@ -43,3 +43,5 @@ echo "goldens=$G parity=$P"; tail -1 $W/parity.txt
 [ $G = ok ] && [ $P = ok ] && export CORRECT=1 || export CORRECT=0
 for i in $(seq $RUNS); do WORK=$W/bench bash $S/../picoclaw_bench/bench.sh $W/pc_v v > $W/bench_$i.txt 2>&1; done
 python3 $S/ledger.py add $LEDGER $LABEL $(cat $W/sha) $W/bench_*.txt
+# PARENT=label VIA=yardstick: record which yardstick promoted this candidate
+[ -z "$PARENT" ] || python3 $S/ledger.py lineage $LEDGER $LABEL $PARENT ${VIA:-none}

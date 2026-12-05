@@ -120,6 +120,16 @@ var shimNamedBasics = []string{
 
 // ifaceTest renders the condition "dynamic type of subj (static interface
 // type st) is ct". ct == nil tests for nil.
+// tix renders the V type index of interface value subj. For go2v.Any it is
+// go2v.any_tix (a cached O(1) lookup); V's own x.type_idx() walks every
+// implementer of the interface in turn (thousands for Any).
+func (t *pkgT) tix(subj string, st types.Type) string {
+	if t.vType(st) == "go2v.Any" {
+		return "go2v.any_tix(" + subj + ")"
+	}
+	return subj + ".type_idx()"
+}
+
 func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 	t.imports["go2v"] = true
 	if ct == nil {
@@ -132,7 +142,7 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 		return "false"
 	}
 	if box, ok := t.errBoxOf(ct); ok && isErrorType(st) {
-		return subj + ".type_idx() == typeof[" + box + "]().idx"
+		return t.tix(subj, st) + " == typeof[" + box + "]().idx"
 	}
 	if p, ok := ct.(*types.Pointer); ok {
 		// wrapped pointers carry their own type index. V's own conversions
@@ -155,14 +165,14 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 				}
 			}
 			if valueForm {
-				return subj + ".type_idx() == typeof[" + name + "]().idx"
+				return t.tix(subj, st) + " == typeof[" + name + "]().idx"
 			}
-			return "(" + subj + ".type_idx() == typeof[" + name + "]().idx || " + subj + ".type_idx() == typeof[" + t.vType(p.Elem()) + "]().idx)"
+			return "(" + t.tix(subj, st) + " == typeof[" + name + "]().idx || " + t.tix(subj, st) + " == typeof[" + t.vType(p.Elem()) + "]().idx)"
 		}
-		return subj + ".type_idx() == typeof[" + t.vType(p.Elem()) + "]().idx"
+		return t.tix(subj, st) + " == typeof[" + t.vType(p.Elem()) + "]().idx"
 	}
 	if at, ok := ct.(*types.Array); ok {
-		return subj + ".type_idx() == typeof[" + t.arrBoxName(at) + "]().idx"
+		return t.tix(subj, st) + " == typeof[" + t.arrBoxName(at) + "]().idx"
 	}
 	if it, ok := ct.Underlying().(*types.Interface); ok {
 		if it.Empty() {
@@ -176,7 +186,7 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 	}
 	// reference types (&go2v.PMap...) box under their value index
 	vt = strings.TrimPrefix(vt, "&")
-	return subj + ".type_idx() == typeof[" + vt + "]().idx"
+	return t.tix(subj, st) + " == typeof[" + vt + "]().idx"
 }
 
 // ifaceExtract renders subj converted to ct (after ifaceTest succeeded).
@@ -191,7 +201,7 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 			// prefer the wrapper; fall back to V's canonicalized boxing
 			// (values converted inside generic bodies)
 			elem := t.vType(p.Elem())
-			return "if " + subj + ".type_idx() == typeof[" + name + "]().idx { go2v.unbox2[" + sv + ", " + name + "](" + subj + ").p } else { go2v.unref2[" + sv + ", " + elem + "](" + subj + ") }"
+			return "if " + t.tix(subj, st) + " == typeof[" + name + "]().idx { go2v.unbox2[" + sv + ", " + name + "](" + subj + ").p } else { go2v.unref2[" + sv + ", " + elem + "](" + subj + ") }"
 		}
 		return "go2v.unref2[" + sv + ", " + t.vType(p.Elem()) + "](" + subj + ")"
 	}
@@ -564,7 +574,7 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 	t.addHelper(name, "")
 	t.imports["go2v"] = true
 	var b, ptrCases strings.Builder
-	b.WriteString("\tif a.type_idx() != b.type_idx() {\n\t\treturn false\n\t}\n")
+	b.WriteString("\tif ta != " + t.tix("b", it) + " {\n\t\treturn false\n\t}\n")
 	b.WriteString("\tif " + t.ifaceTest("a", it, nil) + " {\n\t\treturn true\n\t}\n")
 	if iv == "go2v.OsSignal" {
 		// os.Signal values are shim syscall.Signal numbers
@@ -591,7 +601,7 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 				continue
 			}
 			pp := t.pptrHelper(it)
-			cond := "a.type_idx() == typeof[" + box + "]().idx"
+			cond := "ta == typeof[" + box + "]().idx"
 			if !types.Implements(nt, iface) {
 				cond = t.ifaceTest("a", it, types.NewPointer(nt))
 			}
@@ -617,7 +627,7 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 	// read a's type index once: each arm would otherwise call V's
 	// type_idx lookup again (thousands of arms for any in big programs)
 	body := strings.NewReplacer("go2v.any_tix(a)", "ta", "a.type_idx()", "ta").Replace(b.String())
-	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n\tta := a.type_idx()\n" + body + "}\n"
+	t.helpers[name] = "fn " + name + "(a " + iv + ", b " + iv + ") bool {\n\tta := " + t.tix("a", it) + "\n" + body + "}\n"
 	return name
 }
 

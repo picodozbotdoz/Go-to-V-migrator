@@ -41,6 +41,15 @@ yard	c4fix	jsonl	score=129.9
 yard	c6-fixed	gw_short	score=17.00
 yard	c6-fixed	jsonl	score=80.1
 yard	base	jsonl	score=129.9
+lineage	c1-typeidx	gw_short	parent=base
+lineage	c1fix	gw_short	parent=base
+lineage	c2-timers	timers	parent=c1-typeidx
+lineage	c4-mem	gw_short	parent=c2-timers
+lineage	c4fix	gw_short	parent=c1fix
+lineage	c5-json	jsonl	parent=c4-mem
+lineage	c6-fixed	jsonl	parent=c4fix
+true	d1-codegen	1c965fb	time=2026-12-05T11:37Z	runs=3	correct=1	agent_cpu_ms=61	agent_rss_mb=56.2	final_rss_mb=97.4	gw_cpu_s=12.18	idle_rss_mb=36.1	peak_rss_mb=97.9	ready_ms=59	startup_cpu_ms=35.5	startup_rss_mb=55.9	threads=27
+lineage	d1-codegen	review	parent=c6-fixed
 true	main0	a35eb7e	time=2026-12-05T11:28Z	runs=3	correct=1	agent_cpu_ms=53.7	agent_rss_mb=57	final_rss_mb=89.9	gw_cpu_s=11.03	idle_rss_mb=37	peak_rss_mb=90.5	ready_ms=44	startup_cpu_ms=30.3	startup_rss_mb=56.5	threads=27
 true	startup1	a5e28db	time=2026-12-05T11:58Z	runs=3	correct=1	agent_cpu_ms=45.9	agent_rss_mb=48.9	final_rss_mb=83.2	gw_cpu_s=11.95	idle_rss_mb=28.2	peak_rss_mb=83.8	ready_ms=42	startup_cpu_ms=26.6	startup_rss_mb=48.9	threads=27
 true	main0b	a35eb7e	time=2026-12-05T12:10Z	runs=3	correct=1	agent_cpu_ms=57	agent_rss_mb=60.7	final_rss_mb=96.7	gw_cpu_s=12.53	idle_rss_mb=37.9	peak_rss_mb=97.3	ready_ms=65	startup_cpu_ms=32.8	startup_rss_mb=59.8	threads=27

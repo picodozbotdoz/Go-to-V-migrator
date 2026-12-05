@@ -453,7 +453,7 @@ fn any_same(a go2v.Any, b go2v.Any) bool {
 	if an || bn {
 		return an && bn
 	}
-	return a.type_idx() == b.type_idx() && go2v.ikey(a) == go2v.ikey(b)
+	return go2v.any_tix(a) == go2v.any_tix(b) && go2v.ikey(a) == go2v.ikey(b)
 }
 
 pub fn (mut a Value) swap(x go2v.Any) go2v.Any {

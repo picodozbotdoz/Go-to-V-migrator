@@ -39,7 +39,10 @@ for f in out.h out_*.c; do echo "$f $(stat -c %Y $f)"; done > $T/mtimes.before
 # bytes and panic); use the one-byte pad that the tcc build has
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
-python3 $S/typeidx.py out_*.c
+# TYPEIDX=0 skips the type-index tables: go2v's own code no longer calls
+# V's type_idx() chains on any (go2v.any_tix); this pass only speeds up the
+# calls left in V's runtime
+[ "${TYPEIDX:-1}" = 0 ] || python3 $S/typeidx.py out_*.c
 # size the GC heap for the package inits up front (go2v_pre_init) and, with
 # DROP_INIT=1, drop the init-only code pages afterwards (drop_init.c)
 grep -q go2v_pre_init out_x.c || sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c

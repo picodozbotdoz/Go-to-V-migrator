@@ -781,7 +781,7 @@ fn value_from_any(a go2v.Any) Value {
 	if a is go2v.Nil {
 		return Value{}
 	}
-	d := by_idx(a.type_idx())
+	d := by_idx(go2v.any_tix(a))
 	p := new_zero(d)
 	d.unbox_into(a, p)
 	return Value{
@@ -798,7 +798,7 @@ pub fn type_of(a go2v.Any) Type {
 	if a is go2v.Nil {
 		return Type(&RType{})
 	}
-	return Type(by_idx(a.type_idx()))
+	return Type(by_idx(go2v.any_tix(a)))
 }
 
 // type_of_idx is TypeOf for a statically known type (no boxing).
@@ -1853,7 +1853,7 @@ fn basic_from_any(d &RType, a go2v.Any, p voidptr) {
 			k_int8 { *(&i8(p)) = go2v.unbox[i8](a) }
 			k_int16 { *(&i16(p)) = go2v.unbox[i16](a) }
 			k_int32 {
-				if a.type_idx() == typeof[rune]().idx {
+				if go2v.any_tix(a) == typeof[rune]().idx {
 					*(&rune(p)) = go2v.unbox[rune](a)
 				} else {
 					*(&i32(p)) = go2v.unbox[i32](a)
