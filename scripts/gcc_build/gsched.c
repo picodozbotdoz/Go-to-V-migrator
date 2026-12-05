@@ -124,7 +124,8 @@ static char *stack_cache[STACK_CACHE];
 static int n_stack_cache;
 static GC_push_other_roots_proc old_push;
 static long long mon_deadline; // when the monitor wakes next (0: never)
-static long long last_deq_ns;  // last time a carrier took a G (or one was added)
+static long long last_deq_ns;
+static GC_word mon_gc_no;  // last time a carrier took a G (or one was added)
 
 static long long now_ns(void) {
 	struct timespec t;
@@ -386,6 +387,12 @@ static void *monitor_main(void *unused) {
 		// is blocked (syscall, lock, long computation). A collection stops
 		// all carriers too, so at most one carrier per HANDOFF_NS.
 		if (rq_head) {
+			// a collection stops every carrier: not a reason for another
+			GC_word gn = GC_get_gc_no();
+			if (gn != mon_gc_no) {
+				mon_gc_no = gn;
+				last_deq_ns = t;
+			}
 			long long since = rq_head->enq_ns > last_deq_ns ? rq_head->enq_ns : last_deq_ns;
 			if (n_idle == 0 && t - since >= HANDOFF_NS) {
 				n_carriers++;
