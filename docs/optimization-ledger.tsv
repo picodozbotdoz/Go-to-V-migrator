@@ -17,3 +17,7 @@ yard	go-pico	jsonl	score=77.7
 true	c4-mem	af184c9	time=2026-12-05T04:39Z	runs=3	agent_cpu_ms=53.5	agent_rss_mb=56.9	final_rss_mb=105.8	gw_cpu_s=13.95	idle_rss_mb=52.5	peak_rss_mb=106.3	ready_ms=60	startup_cpu_ms=33.2	startup_rss_mb=57.2	threads=27
 yard	c4-mem	gw_short	score=21.38
 true	c5-json	c9cd08f	time=2026-12-05T05:04Z	runs=3	agent_cpu_ms=62.4	agent_rss_mb=68.7	final_rss_mb=89.5	gw_cpu_s=12.48	idle_rss_mb=36.7	peak_rss_mb=90.1	ready_ms=49	startup_cpu_ms=34.2	startup_rss_mb=57.4	threads=27
+true	c6-final	7ad23bc	time=2026-12-05T05:09Z	runs=3	agent_cpu_ms=50.8	agent_rss_mb=57.2	final_rss_mb=97.6	gw_cpu_s=11.61	idle_rss_mb=36.6	peak_rss_mb=98.1	ready_ms=50	startup_cpu_ms=31.2	startup_rss_mb=56.6	threads=27
+yard	c6-final	gw_short	score=17.62
+yard	c5-json	jsonl	score=80.1
+yard	c6-final	jsonl	score=80.1

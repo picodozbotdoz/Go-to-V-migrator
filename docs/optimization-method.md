@@ -90,3 +90,56 @@ minutes before resuming.
 - **Small fidelity sets.** We have only a few true evals per session, so tau
   is computed over all ledger points of a yardstick, including deliberately
   reverted (negative) variants, to give enough pairs.
+
+## First run (2026-12-05)
+
+Every number below comes from a clean-room true eval in
+`docs/optimization-ledger.tsv`: the median of 3 bench runs of the pico-only
+build. c1 and c6 reuse an earlier build's C, changed only by a C post-pass or
+a relinked object.
+
+| | base | c1 | c2 | c4 | c6 (final) | Go |
+|---|---|---|---|---|---|---|
+| gateway CPU, 600 replies (s) | 29.5 | 15.0 | 15.2 | 14.0 | **11.6** | 11.8 |
+| gateway idle RSS (MB) | 59 | 59 | 60 | 52.5 | **36.6** | 24.8 |
+| gateway RSS after load (MB) | 110 | 111 | 111 | 106 | **98** | 29 |
+| threads | 40 | 40 | 27 | 27 | **27** | 11 |
+| agent one-shot CPU (ms) | 80 | 48 | 50 | 54 | **51** | 27 |
+| `version` CPU (ms) | 32 | 32 | 29 | 33 | **31** | 10 |
+
+Targets, in the order the profile ranked them:
+
+1. **c1: type-index tables** (`scripts/gcc_build/typeidx.py`). V lowers
+   `x.type_idx()` on an interface to a chain of compares over every
+   implementer: about 9,700 for `any` in picoclaw, built at -O0. The pass
+   rewrites each chain as an array lookup. This halved gateway CPU.
+2. **c2: timers** (`vlib/go_time`). All timers and tickers now share one
+   scheduler thread with a deadline heap, and Stop removes a timer from the
+   heap. Before, each timer had its own sleeping thread. Threads went from 40
+   to 27; CPU did not change, which the timers yardstick could not show
+   (see below).
+3. **c4: memory and startup**. `drop_init.c` drops the code pages that only
+   ran once (MADV_DONTNEED), right after the package inits and again 2 s
+   later. `any` equality reads the type index once, and the reflect registry
+   is an array with a lazily built by-name index.
+4. **c5/c6: session history**. Callgrind showed that 40% of each reply
+   re-reads the session JSONL. The changes are a substring fast path for JSON
+   string literals, ASCII runs written in one call by the encoder, an RFC
+   3339 parse fast path, a range over a string that no longer allocates
+   (`runes_iterator`), and a GC heap pre-sized to 12 MB for the inits.
+
+Fidelity (`ledger.py tau`, noise floor 0.5 s CPU and 1 thread):
+
+- `gw_short` vs gateway CPU: tau 1.00 over 9 pairs. Validated.
+- `timers` vs threads: tau 1.00 over 2 pairs. Validated. But it was **blind**
+  to gateway CPU: it scored c2 6.5x faster and the true eval showed no CPU
+  change. Use it only for thread counts.
+- `jsonl` vs gateway CPU: tau 1.00 over 2 pairs, with 1 blind pair (c1).
+  It is a narrow yardstick for its own target.
+
+Not adopted: a higher `GC_FREE_SPACE_DIVISOR` (CPU +25 to 50% for 6 to 8 MB
+less RSS).
+
+What is left against Go: RSS after load (Boehm's heap does not shrink, and V
+allocates more per reply), 27 vs 11 threads (one OS thread per goroutine),
+and startup (reflect registration and regexp compiles at init).
