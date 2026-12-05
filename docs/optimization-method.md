@@ -305,6 +305,7 @@ Changes:
 | typereg + rfns, divisor 2 | 76.3 | 12.1 |
 | typereg + rfns, divisor 3 (2 runs) | 62.5 to 65.1 | 13.7 to 14.3 |
 | **final-div2** (this branch, clean room) | **70.6** | **12.4** |
+| **pr29-merged** (merged with main after PR 27/28, clean room; runs 64.4, 64.5, 80.9) | **64.5** | **12.3** |
 | Go | 29 | 11.8 |
 
 With divisor 1 the smaller registry only moves the heap inside the same
