@@ -324,7 +324,7 @@ func (t *pkgT) pptrHelper(tt types.Type) string {
 		if box == "" {
 			continue
 		}
-		b.WriteString("\tif x.type_idx() == typeof[" + box + "]().idx {\n\t\treturn unsafe { voidptr(go2v.unbox2[" + iv + ", " + box + "](x).p) }\n\t}\n")
+		b.WriteString("\tif " + t.tix("x", tt) + " == typeof[" + box + "]().idx {\n\t\treturn unsafe { voidptr(go2v.unbox2[" + iv + ", " + box + "](x).p) }\n\t}\n")
 	}
 	b.WriteString("\treturn go2v.ikey(x)\n")
 	t.helpers[name] = "fn " + name + "(x " + iv + ") voidptr {\n" + b.String() + "}\n"

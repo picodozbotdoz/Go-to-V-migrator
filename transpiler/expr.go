@@ -571,7 +571,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 				t.addHelper(fn, "")
 				tn := tpName(tp)
 				// (T may be instantiated with an interface: no unboxing then)
-				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\t$if " + tn + " is $interface {\n\t\treturn unsafe { *(&" + tn + "(voidptr(&x))) }\n\t} $else {\n\t\tif x.type_idx() == typeof[" + tn + "]().idx || go2v.box_of[" + tn + ", " + t.vType(st) + "](x) {\n\t\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t\t}\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
+				t.helpers[fn] = "fn " + fn + gen + "(x " + t.vType(st) + ") " + tn + " {\n\t$if " + tn + " is $interface {\n\t\treturn unsafe { *(&" + tn + "(voidptr(&x))) }\n\t} $else {\n\t\tif " + t.tix("x", st) + " == typeof[" + tn + "]().idx || go2v.box_of[" + tn + ", " + t.vType(st) + "](x) {\n\t\t\treturn go2v.unbox2[" + t.vType(st) + ", " + tn + "](x)\n\t\t}\n\t}\n\tpanic(" + vQuote("interface conversion: interface is not "+ct.String()) + ")\n}\n"
 				t.imports["go2v"] = true
 			}
 			return fn + gen + "(" + sv + ")"

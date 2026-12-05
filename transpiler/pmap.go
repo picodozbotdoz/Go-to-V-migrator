@@ -662,7 +662,7 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 				// without a wrapper keep the legacy representation and stay
 				// on the identity fallback below.
 				if box := t.ptrBoxName(types.NewPointer(nt)); box != "" {
-					cond := "k.type_idx() == typeof[" + box + "]().idx"
+					cond := t.tix("k", tt) + " == typeof[" + box + "]().idx"
 					key := "u64(unsafe { voidptr(go2v.unbox2[" + t.vType(tt) + ", " + box + "](k).p) }).str()"
 					cases = append(cases, "\tif "+cond+" {\n\t\treturn "+key+"\n\t}\n")
 				}
