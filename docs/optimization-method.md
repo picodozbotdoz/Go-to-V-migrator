@@ -267,8 +267,8 @@ does not change CPU.
 Yardstick `session_rss` (`SCORE=rss yard.sh session_rss`, 13 s, RSS
 deterministic to 0.1 MB): ~10 MB of live pointer data plus a session log that
 is re-read and decoded four times a turn. Against `final_rss_mb` with noise
-2 MB: tau 0.82 over 33 resolved pairs, p = 0.001, validated. It tracks the GC
-policy, not the registry: 4 pairs (typereg vs main at the same divisor) are
+2 MB: tau 0.76 over 42 resolved pairs, p = 0.001, validated. It tracks the GC
+policy, not the registry: 6 pairs (typereg vs main at the same divisor) are
 blind, so registry or live-data changes still need the true eval.
 
 What is left: the binary text (28 vs 19 MB), the remaining descriptors
