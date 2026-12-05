@@ -14,3 +14,5 @@ yard	go-pico	timers	score=12.6
 yard	c2-timers	gw_short	score=22.83
 yard	c4-mem	jsonl	score=129.9
 yard	go-pico	jsonl	score=77.7
+true	c4-mem	af184c9	time=2026-12-05T04:39Z	runs=3	agent_cpu_ms=53.5	agent_rss_mb=56.9	final_rss_mb=105.8	gw_cpu_s=13.95	idle_rss_mb=52.5	peak_rss_mb=106.3	ready_ms=60	startup_cpu_ms=33.2	startup_rss_mb=57.2	threads=27
+yard	c4-mem	gw_short	score=21.38
