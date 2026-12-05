@@ -10,7 +10,7 @@
 # startup, see drop_init.c; off by default), V (default v), VJOBS (16), GC_INITIAL_HEAP_SIZE (10 GB; lower it on
 # machines with 16 GB RAM), JOBS (parallel gcc, 3; each needs ~3-10 GB),
 # STRIP (1: drop the symbol table; 0 keeps it for gdb and panic backtraces),
-# GC_DIVISOR (Boehm free-space divisor baked into main, 3; V's default is 1).
+# GC_DIVISOR (Boehm free-space divisor baked into main, 2; V's default is 1).
 # No unwind tables: V code does not unwind (saves ~18 MB).
 set -e
 S=$(cd "$(dirname "$0")" && pwd); SRC=$(cd "$1" && pwd); OUT=$(realpath -m "$2")
@@ -46,11 +46,12 @@ python3 $S/typeidx.py out_*.c
 grep -q go2v_pre_init out_x.c || sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
 python3 $S/bigfn.py out_*.c
 # GC headroom: V's main sets free-space divisor 1, so Boehm lets the heap
-# grow by about twice the live pointer data before it collects. With 3 the
-# picoclaw gateway's RSS after load is 63 MB instead of 89, for about 1 s
-# more CPU over 600 replies (docs/optimization-method.md). The
-# GC_FREE_SPACE_DIVISOR env var still overrides it at run time.
-sed -i -E "s/GC_set_free_space_divisor\([0-9]+\);/GC_set_free_space_divisor(${GC_DIVISOR:-3});/" out_x.c
+# grow by about twice the live pointer data before it collects. With 2 the
+# picoclaw gateway's RSS after load is 68 to 76 MB instead of 87 to 89, for
+# about 1 s (10%) more CPU over 600 replies; 3 gives 63 MB for 2 to 3 s
+# more (docs/optimization-method.md). The GC_FREE_SPACE_DIVISOR env var
+# still overrides it at run time.
+sed -i -E "s/GC_set_free_space_divisor\([0-9]+\);/GC_set_free_space_divisor(${GC_DIVISOR:-2});/" out_x.c
 for f in out.h out_*.c; do md5sum $f; done | diff - $T/sums.before | awk '/^</{print $3}' > $T/changed
 while read f; do [ "$f" = out.h ] && rm -f out_*.o || rm -f ${f%.c}.o; done < $T/changed
 # the passes rewrite files they did not change: give those their old mtime
