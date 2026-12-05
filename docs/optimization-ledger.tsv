@@ -21,3 +21,4 @@ true	c6-final	7ad23bc	time=2026-12-05T05:09Z	runs=3	agent_cpu_ms=50.8	agent_rss_
 yard	c6-final	gw_short	score=17.62
 yard	c5-json	jsonl	score=80.1
 yard	c6-final	jsonl	score=80.1
+true	c6-fixed	7ad23bc	time=2026-12-05T05:24Z	runs=3	agent_cpu_ms=52.1	agent_rss_mb=57.2	final_rss_mb=89.4	gw_cpu_s=11.81	idle_rss_mb=36.2	peak_rss_mb=89.9	ready_ms=61	startup_cpu_ms=29.8	startup_rss_mb=56.6	threads=27

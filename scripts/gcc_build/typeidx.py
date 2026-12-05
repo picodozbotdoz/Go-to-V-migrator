@@ -18,7 +18,10 @@ for fn in sys.argv[1:]:
                 ty, name = m.groups()
                 out.append(f'{ty} {name}(u32 sidx) {{')
                 out.append(f'\tstatic {"const u32" if ty == "u32" else "char * const"} tab[] = {{')
-                out += [f'\t\t[{k}] = {v},' for k, v in arms]
+                seen = set()  # the first matching arm wins, as in the chain
+                for k, v in arms:
+                    if k not in seen:
+                        seen.add(k); out.append(f'\t\t[{k}] = {v},')
                 out.append('\t};')
                 out.append(f'\tif (sidx < sizeof(tab) / sizeof(tab[0]) && tab[sidx]) return tab[sidx];')
                 out.append(f'\treturn {r.group(1)};'); out.append('}')

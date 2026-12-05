@@ -98,14 +98,24 @@ Every number below comes from a clean-room true eval in
 build. c1 and c6 reuse an earlier build's C, changed only by a C post-pass or
 a relinked object.
 
-| | base | c1 | c2 | c4 | c6 (final) | Go |
+| | base | c1 | c2 | c4 | c6-fixed (final) | Go |
 |---|---|---|---|---|---|---|
-| gateway CPU, 600 replies (s) | 29.5 | 15.0 | 15.2 | 14.0 | **11.6** | 11.8 |
-| gateway idle RSS (MB) | 59 | 59 | 60 | 52.5 | **36.6** | 24.8 |
-| gateway RSS after load (MB) | 110 | 111 | 111 | 106 | **98** | 29 |
+| gateway CPU, 600 replies (s) | 29.5 | 15.0 | 15.2 | 14.0 | **11.8** | 11.8 |
+| gateway idle RSS (MB) | 59 | 59 | 60 | 52.5 | **36.2** | 24.8 |
+| gateway RSS after load (MB) | 110 | 111 | 111 | 106 | **89** | 29 |
 | threads | 40 | 40 | 27 | 27 | **27** | 11 |
-| agent one-shot CPU (ms) | 80 | 48 | 50 | 54 | **51** | 27 |
-| `version` CPU (ms) | 32 | 32 | 29 | 33 | **31** | 10 |
+| agent one-shot CPU (ms) | 80 | 48 | 50 | 54 | **52** | 27 |
+| `version` CPU (ms) | 32 | 32 | 29 | 33 | **30** | 10 |
+
+The final audit, the Go-parity scripts (`scripts/picoclaw_gateway/cmp.sh`
+and `scripts/picoclaw_agent/cmp.sh`), caught a bug in the first version of
+`typeidx.py`. V's chain for `any` tests `int` twice (returning 8, then 28),
+and the first match wins. The table had kept the last match, so picoclaw
+loaded 0 tools. c1 to c6 carry that bug. c6-fixed is the same build with the
+duplicate dropped: parity is back to the known diffs, and the numbers barely
+moved (the bench's mock turns do not call tools). This is the case the
+clean-room gate exists for: no yardstick looked at outputs beyond its own
+program.
 
 Targets, in the order the profile ranked them:
 
