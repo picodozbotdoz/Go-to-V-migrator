@@ -348,12 +348,13 @@ fn reg_get(idx int) ?&RType {
 
 fn reg_set(idx int, d &RType) {
 	if idx >= type_reg.len {
-		mut n := if type_reg.len == 0 { 1024 } else { type_reg.len }
+		mut n := if type_reg.len == 0 { 1 << 18 } else { type_reg.len }
 		for n <= idx {
 			n *= 2
 		}
 		// one allocation instead of a push per slot (type indexes reach
-		// ~200k, so per-slot growth cost ~23M instructions at startup)
+		// ~200k, so per-slot growth cost ~23M instructions at startup);
+		// the first one is 2 MB so big programs never regrow and copy
 		old := type_reg.len
 		unsafe {
 			type_reg.grow_len(n - old)
