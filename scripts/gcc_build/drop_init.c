@@ -3,8 +3,9 @@
 // reflect descriptor registration touch ~10 MB of code that never runs
 // again; the pages that do run are faulted back in from the page cache. The
 // code mapping is read-only and never relocated, so nothing is lost.
-// It runs 2 s later on its own thread, so short CLI runs (picoclaw agent,
-// version) exit before it and do not pay for re-faulting their code.
+// It drops right away (lower peak RSS for short CLI runs) and once more
+// 2 s later on a side thread: startup code after the inits (gateway setup)
+// also runs only once (gateway idle RSS 52 -> 37 MB).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,13 +14,11 @@
 #include <pthread.h>
 #include <unistd.h>
 
-static void *drop_text(void *arg) {
-	(void)arg;
-	sleep(2);
+static void drop_now(void) {
 	FILE *f = fopen("/proc/self/maps", "r");
-	if (!f) return NULL;
+	if (!f) return;
 	char line[512];
-	unsigned long self = (unsigned long)&drop_text;
+	unsigned long self = (unsigned long)&drop_now;
 	while (fgets(line, sizeof line, f)) {
 		unsigned long a, b; char perm[5];
 		if (sscanf(line, "%lx-%lx %4s", &a, &b, perm) != 3) continue;
@@ -29,18 +28,25 @@ static void *drop_text(void *arg) {
 		}
 	}
 	fclose(f);
+}
+
+static void *drop_later(void *arg) {
+	(void)arg;
+	sleep(2);
+	drop_now();
 	return NULL;
 }
 
 void go2v_drop_init_text(void) {
 	if (getenv("GO2V_KEEP_INIT_TEXT")) return;
+	drop_now();
 	// a plain pthread: it never allocates from the GC heap
 	pthread_t t;
 	pthread_attr_t a;
 	pthread_attr_init(&a);
 	pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
 	pthread_attr_setstacksize(&a, 64 << 10);
-	pthread_create(&t, &a, drop_text, NULL);
+	pthread_create(&t, &a, drop_later, NULL);
 	pthread_attr_destroy(&a);
 }
 
