@@ -87,3 +87,5 @@ true	gsched-merged	acde260	time=2026-12-05T15:30Z	runs=3	correct=1	agent_cpu_ms=
 lineage	gsched-merged	gsched	parent=pr29-merged
 true	go2v-gc	e6d0dd0	time=2026-12-05T17:02Z	runs=3	correct=1	agent_cpu_ms=39.1	agent_rss_mb=48.8	final_rss_mb=65.4	gw_cpu_s=10.91	idle_rss_mb=25.2	peak_rss_mb=65.8	ready_ms=42	startup_cpu_ms=21.4	startup_rss_mb=48.8	threads=8
 lineage	go2v-gc	go2v-gc	parent=acde260
+true	go2v-gsched	59c33fc	time=2026-12-05T18:26Z	runs=3	correct=1	agent_cpu_ms=39.3	agent_rss_mb=47.8	final_rss_mb=65.7	gw_cpu_s=12.38	idle_rss_mb=25.2	peak_rss_mb=66	ready_ms=44	startup_cpu_ms=21.7	startup_rss_mb=47.8	threads=7
+lineage	go2v-gsched	go2v-gsched	parent=e6d0dd0

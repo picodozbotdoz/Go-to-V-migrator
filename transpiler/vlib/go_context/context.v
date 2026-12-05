@@ -243,7 +243,7 @@ fn new_cancel_ctx(parent Context) &Ctx {
 		return c
 	}
 	// a foreign Context: watch it from a thread
-	spawn fn [mut c, parent] () {
+	go2v.go_spawn(fn [mut c, parent] () {
 		mut p := parent
 		pd := p.done()
 		cd := c.done_ch
@@ -255,7 +255,7 @@ fn new_cancel_ctx(parent Context) &Ctx {
 			}
 			_ := <-cd {}
 		}
-	}()
+	})
 	return c
 }
 
@@ -357,7 +357,7 @@ pub fn after_func(ctx Context, f fn ()) fn () bool {
 	mut c := ctx
 	mut st := &AfterState{}
 	d := c.done()
-	spawn fn [d, f, mut st] () {
+	go2v.go_spawn(fn [d, f, mut st] () {
 		_ := <-d
 		st.mu.lock()
 		if st.stopped {
@@ -367,7 +367,7 @@ pub fn after_func(ctx Context, f fn ()) fn () bool {
 		st.ran = true
 		st.mu.unlock()
 		f()
-	}()
+	})
 	return fn [mut st] () bool {
 		st.mu.lock()
 		defer {

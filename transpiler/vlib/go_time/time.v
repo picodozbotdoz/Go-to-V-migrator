@@ -811,7 +811,7 @@ fn heap_add(mut n TimerNode, when i64) {
 	heap_up(n.idx)
 	if !gotime_started {
 		gotime_started = true
-		spawn timer_loop()
+		go2v.go_spawn(timer_loop)
 	} else if n.idx == 0 {
 		gotime_wake.post()
 	}
@@ -865,7 +865,7 @@ fn timer_loop() {
 				_ := n.tk.c.try_push(now())
 				go2v.sel_notify()
 			} else if f := n.tm.f {
-				spawn f()
+				go2v.go_spawn(f)
 			} else {
 				_ := n.tm.c.try_push(now())
 				go2v.sel_notify()

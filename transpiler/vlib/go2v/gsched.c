@@ -1,9 +1,12 @@
-// gsched.c: M:N goroutines for go2v builds (x86-64 Linux, linked by build.sh
-// when GSCHED=1). A V `spawn` that go2v emits for a Go `go` statement starts
-// a green goroutine (G) with its own mmap'd stack instead of an OS thread.
+// gsched.c: M:N goroutines for go2v programs (x86-64 Linux, gcc or clang;
+// go2v.v links it unless built with -d go2v_no_gsched). A Go `go` statement
+// becomes go2v.go_spawn, which starts a green goroutine (G) with its own
+// mmap'd stack instead of an OS thread.
 // G's run on a few carrier threads. V's sync.Semaphore (under every channel
 // operation, select, WaitGroup and go_time sleep/timers) is replaced by a
-// semaphore that parks a G and lets its carrier run other G's; OS threads
+// semaphore that parks a G and lets its carrier run other G's (go2v_gsched.h
+// sends the sem_*, pthread_mutex_* and pthread_rwlock_* calls of V's C to the
+// go2v_sem_*/go2v_mutex_*/go2v_rwlock_* adapters at the end of this file); OS threads
 // (main, the timer thread) still block on a futex. Anything else that blocks
 // (a socket read, accept, a contended pthread mutex, a spin loop) blocks the
 // carrier: a monitor thread starts another carrier when a runnable G has
@@ -17,10 +20,24 @@
 // the live part [saved sp, top) of every G that is not running; the list of
 // G's changes under the allocator lock, which collections hold. G records are
 // uncollectable GC objects, so the spawn argument stays reachable.
-#define GC_THREADS 1
 #define _GNU_SOURCE
-#include <gc/gc.h>
-#include <gc/gc_mark.h>
+#include <stddef.h>
+// libgc's API (V's thirdparty/libgc, built with GC_THREADS), declared here:
+// V compiles this file without the libgc include path
+typedef unsigned long GC_word;
+struct GC_stack_base { void *mem_base; };
+typedef void (*GC_push_other_roots_proc)(void);
+void GC_alloc_lock(void);
+void GC_alloc_unlock(void);
+void GC_free(void *);
+void *GC_malloc_uncollectable(size_t);
+GC_word GC_get_gc_no(void);
+int GC_get_suspend_signal(void);
+void *GC_get_my_stackbottom(struct GC_stack_base *);
+void GC_set_stackbottom(void *, const struct GC_stack_base *);
+void GC_push_all_eager(void *, void *);
+void GC_set_push_other_roots(GC_push_other_roots_proc);
+GC_push_other_roots_proc GC_get_push_other_roots(void);
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -38,6 +55,12 @@
 #include <sys/select.h>
 #include <signal.h>
 #include <stdio.h>
+// libgc's thread wrappers (what gc.h does with GC_THREADS): carriers and the
+// monitor are registered with the collector
+int GC_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+int GC_pthread_sigmask(int, const sigset_t *, sigset_t *);
+#define pthread_create GC_pthread_create
+#define pthread_sigmask GC_pthread_sigmask
 
 #define STACK_SIZE (8u << 20) /* same as V's spawn */
 #define GUARD 4096
@@ -103,7 +126,7 @@ static G *rq_head, *rq_tail;
 static int n_carriers, n_idle, mon_started, mon_sleeping;
 static Carrier *idle_top;
 // the monitor sleeps in epoll_pwait2: on the netpoll fds of parked
-// goroutines (see __wrap_select) and on an eventfd that wakes it
+// goroutines (see go2v_select) and on an eventfd that wakes it
 static int epfd = -1, evfd = -1;
 static pthread_mutex_t pl = PTHREAD_MUTEX_INITIALIZER; // netpoll waiters
 static void mon_signal(void) {
@@ -787,11 +810,10 @@ void go2v_grw_unlock(void *rp) {
 }
 
 // ---- netpoll: V's net module waits for one socket with select(); the
-// build links with --wrap=select, so a goroutine parks until the monitor's
+// select calls of V's C go to go2v_select (go2v_gsched.h), so a goroutine parks until the monitor's
 // epoll reports the fd (or the timeout passes) and its carrier runs others.
 // The result sets come from a zero-timeout select on the original sets, so
 // select's semantics stay exact; anything unusual takes the real select.
-int __real_select(int, fd_set *, fd_set *, fd_set *, struct timeval *);
 
 typedef struct {
 	GSem sem;
@@ -805,9 +827,9 @@ static void netpoll_ready(void *p) {
 	pthread_mutex_unlock(&pl);
 }
 
-int __wrap_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
+int go2v_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
 	Carrier *c = getself();
-	if (!c || !c->cur || epfd < 0 || nfds <= 0 || nfds > FD_SETSIZE) return __real_select(nfds, r, w, e, tv);
+	if (!c || !c->cur || epfd < 0 || nfds <= 0 || nfds > FD_SETSIZE) return select(nfds, r, w, e, tv);
 	int fd = -1, cnt = 0;
 	uint32_t evm = 0;
 	for (int i = 0; i < nfds; i++) {
@@ -815,13 +837,13 @@ int __wrap_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv)
 		if (w && FD_ISSET(i, w)) { fd = i; evm |= EPOLLOUT; cnt++; }
 		if (e && FD_ISSET(i, e)) { fd = i; evm |= EPOLLPRI; cnt++; }
 	}
-	if (cnt != 1) return __real_select(nfds, r, w, e, tv);
+	if (cnt != 1) return select(nfds, r, w, e, tv);
 	fd_set r0, w0, e0;
 	if (r) r0 = *r;
 	if (w) w0 = *w;
 	if (e) e0 = *e;
 	struct timeval z = {0, 0};
-	int rr = __real_select(nfds, r, w, e, &z);
+	int rr = select(nfds, r, w, e, &z);
 	if (rr != 0 || (tv && tv->tv_sec == 0 && tv->tv_usec == 0)) return rr;
 	NetW nw;
 	memset(&nw, 0, sizeof nw);
@@ -830,7 +852,7 @@ int __wrap_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv)
 	if (r) *r = r0;
 	if (w) *w = w0;
 	if (e) *e = e0;
-	if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev)) return __real_select(nfds, r, w, e, tv); // EEXIST, EPERM
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev)) return select(nfds, r, w, e, tv); // EEXIST, EPERM
 	long long to = tv ? (long long)tv->tv_sec * 1000000000LL + (long long)tv->tv_usec * 1000LL : -1;
 	sem_wait_impl(&nw.sem, to);
 	pthread_mutex_lock(&pl);
@@ -842,5 +864,47 @@ int __wrap_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv)
 	if (e) *e = e0;
 	z.tv_sec = 0;
 	z.tv_usec = 0;
-	return __real_select(nfds, r, w, e, &z);
+	return select(nfds, r, w, e, &z);
+}
+
+// ---- libc-shaped adapters for the calls go2v_gsched.h redirects. V's
+// sync.Semaphore, sync.Mutex and sync.RwMutex keep their sem_t,
+// pthread_mutex_t and pthread_rwlock_t storage; the green objects live in it.
+int go2v_sem_init(void *s, int pshared, unsigned n) { (void)pshared; go2v_gsem_init(s, n); return 0; }
+int go2v_sem_destroy(void *s) { (void)s; return 0; }
+int go2v_sem_post(void *s) { go2v_gsem_post(s); return 0; }
+int go2v_sem_wait(void *s) { go2v_gsem_wait(s); return 0; }
+int go2v_sem_trywait(void *s) {
+	if (go2v_gsem_try_wait(s)) return 0;
+	errno = EAGAIN;
+	return -1;
+}
+// V passes an absolute CLOCK_REALTIME deadline
+int go2v_sem_timedwait(void *s, const struct timespec *abs) {
+	struct timespec now;
+	clock_gettime(CLOCK_REALTIME, &now);
+	long long sec = (long long)abs->tv_sec - (long long)now.tv_sec;
+	long long ns = sec > 1000000000LL ? 2000000000000000000LL : sec * 1000000000LL + (abs->tv_nsec - now.tv_nsec);
+	if (go2v_gsem_timed_wait(s, ns)) return 0;
+	errno = ETIMEDOUT;
+	return -1;
+}
+int go2v_mutex_init(void *m, const void *attr) { (void)attr; go2v_gmutex_init(m); return 0; }
+int go2v_mutex_destroy(void *m) { (void)m; return 0; }
+int go2v_mutex_lock(void *m) { go2v_gmutex_lock(m); return 0; }
+int go2v_mutex_unlock(void *m) { go2v_gmutex_unlock(m); return 0; }
+int go2v_mutex_trylock(void *m) { return go2v_gmutex_try_lock(m) ? 0 : EBUSY; }
+int go2v_rwlock_init(void *r, const void *attr) { (void)attr; go2v_grw_init(r); return 0; }
+int go2v_rwlock_destroy(void *r) { (void)r; return 0; }
+int go2v_rwlock_rdlock(void *r) { go2v_grw_rlock(r); return 0; }
+int go2v_rwlock_wrlock(void *r) { go2v_grw_lock(r); return 0; }
+int go2v_rwlock_tryrdlock(void *r) { return go2v_grw_try_rlock(r) ? 0 : EBUSY; }
+int go2v_rwlock_trywrlock(void *r) { return go2v_grw_try_lock(r) ? 0 : EBUSY; }
+// one unlock for both kinds, like pthread_rwlock_unlock
+int go2v_rwlock_unlock(void *r) { go2v_grw_unlock(r); return 0; }
+// V's time.sleep: the whole request, then nothing remains
+int go2v_nanosleep(const struct timespec *req, struct timespec *rem) {
+	go2v_gsleep((long long)req->tv_sec * 1000000000LL + req->tv_nsec);
+	if (rem) rem->tv_sec = rem->tv_nsec = 0;
+	return 0;
 }

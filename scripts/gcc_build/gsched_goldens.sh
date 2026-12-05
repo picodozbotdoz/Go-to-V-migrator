@@ -3,7 +3,8 @@
 # scheduler (gsched.c). Builds the concurrency goldens with build.sh exactly
 # like picoclaw (gcc, GSCHED=1) and checks every run's stdout against
 # `go run`, RUNS times each (3), to catch lost wake-ups and races. The plain
-# golden suite builds with V's own C compiler path and never links gsched.
+# golden suite builds with V's default compiler (tcc), where go2v.v leaves
+# the scheduler out (go2v.go_spawn falls back to V's spawn).
 # Env: V, GO2V (default: build from this checkout), WORK (/tmp/gsched_goldens).
 set -e
 S=$(cd "$(dirname "$0")" && pwd); REPO=$(cd $S/../.. && pwd)
@@ -19,7 +20,7 @@ for n in $NAMES; do
   (cd $D && $G -q -o $W/$n/out .) > $W/$n/transpile.log 2>&1 || { echo "$n: transpile FAIL"; fail=$((fail+1)); continue; }
   WORK=$W/$n/gcc GC_INITIAL_HEAP_SIZE=100000000 JOBS=2 VJOBS=2 STRIP=0 GSCHED=1 \
     $S/build.sh $W/$n/out $W/$n/bin > $W/$n/build.log 2>&1 || { echo "$n: build FAIL (see $W/$n/build.log)"; fail=$((fail+1)); continue; }
-  grep -q go2v_gspawn $W/$n/gcc/c/out_*.c || echo "$n: note: no goroutine spawn sites"
+  grep -rq "go2v.go_spawn" $W/$n/out --include=*.v --exclude-dir=go2v || echo "$n: note: no goroutine spawn sites"
   bad=0
   for i in $(seq $RUNS); do
     (cd $W/$n/out && timeout 60 $W/$n/bin > $W/$n/v_$i.txt 2>/dev/null) || true

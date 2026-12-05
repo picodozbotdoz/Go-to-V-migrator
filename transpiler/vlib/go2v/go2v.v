@@ -15,6 +15,37 @@ import encoding.base64 as vbase64
 
 fn C.GC_expand_hp(usize) int
 
+// Goroutine scheduler (gsched.c, x86-64 Linux, gcc/clang): `go` statements
+// start green goroutines on a few carrier threads, and V's semaphores,
+// mutexes, sleeps and socket waits park the goroutine instead of the thread
+// (go2v_gsched.h). Build with -d go2v_no_gsched for one OS thread per
+// goroutine (V's spawn).
+$if linux && amd64 && !tinyc && !go2v_no_gsched ? {
+	#flag @DIR/gsched.o
+	#include "@DIR/go2v_gsched.h"
+}
+
+fn C.go2v_gspawn(voidptr, voidptr, voidptr, voidptr) int
+
+struct GoFn {
+	f fn () = unsafe { nil }
+}
+
+fn go_thunk(arg voidptr) voidptr {
+	g := unsafe { &GoFn(arg) }
+	g.f()
+	return unsafe { nil }
+}
+
+// go_spawn runs f as a goroutine (a Go `go` statement).
+pub fn go_spawn(f fn ()) {
+	$if linux && amd64 && !tinyc && !go2v_no_gsched ? {
+		C.go2v_gspawn(unsafe { nil }, unsafe { nil }, voidptr(go_thunk), &GoFn{f})
+	} $else {
+		spawn f()
+	}
+}
+
 // init grows the GC heap to 12 MB at once: package inits (reflect
 // descriptors, tables) allocate ~10 MB, and growing from libgc's small
 // default heap runs several collections on the way. The
