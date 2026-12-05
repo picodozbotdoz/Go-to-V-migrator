@@ -22,3 +22,22 @@ yard	c6-final	gw_short	score=17.62
 yard	c5-json	jsonl	score=80.1
 yard	c6-final	jsonl	score=80.1
 true	c6-fixed	7ad23bc	time=2026-12-05T05:24Z	runs=3	agent_cpu_ms=52.1	agent_rss_mb=57.2	final_rss_mb=89.4	gw_cpu_s=11.81	idle_rss_mb=36.2	peak_rss_mb=89.9	ready_ms=61	startup_cpu_ms=29.8	startup_rss_mb=56.6	threads=27
+verdict	c1-typeidx	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c2-timers	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c4-mem	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c5-json	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c6-final	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c6-fixed	-	correct=1	reason=parity_gate.py PARITY OK on agent and gateway
+verdict	base	-	correct=1	reason=parity_gate.py PARITY OK
+true	c1fix	bd81f90	time=2026-12-05T08:21Z	runs=3	correct=1	agent_cpu_ms=50.3	agent_rss_mb=64.8	final_rss_mb=110.5	gw_cpu_s=15.66	idle_rss_mb=60.9	peak_rss_mb=111	ready_ms=54	startup_cpu_ms=25.8	startup_rss_mb=56.7	threads=40
+true	c4fix	af184c9	time=2026-12-05T08:25Z	runs=3	correct=1	agent_cpu_ms=57.6	agent_rss_mb=57.9	final_rss_mb=97.9	gw_cpu_s=14.19	idle_rss_mb=36.7	peak_rss_mb=98.6	ready_ms=48	startup_cpu_ms=28.5	startup_rss_mb=56.8	threads=27
+yard	c1fix	gw_short	score=21.25
+yard	c4fix	gw_short	score=19.83
+yard	c1fix	timers	score=1051.9
+yard	c4fix	timers	score=161.9
+yard	c6-fixed	timers	score=161.9
+yard	c1fix	jsonl	score=129.9
+yard	c4fix	jsonl	score=129.9
+yard	c6-fixed	gw_short	score=17.00
+yard	c6-fixed	jsonl	score=80.1
+yard	base	jsonl	score=129.9

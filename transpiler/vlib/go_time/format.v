@@ -476,7 +476,10 @@ fn rfc3339_fast(v string) ?Rfc3339Parts {
 	}
 	y1, y2 := dig2(v, 0), dig2(v, 2)
 	mo, d, h, mi, sc := dig2(v, 5), dig2(v, 8), dig2(v, 11), dig2(v, 14), dig2(v, 17)
-	if y1 < 0 || y2 < 0 || mo < 1 || mo > 12 || d < 1 || h < 0 || h > 23 || mi < 0 || sc < 0 {
+	// same ranges as Go: anything else goes to the general parser, which
+	// reports the error
+	if y1 < 0 || y2 < 0 || mo < 1 || mo > 12 || d < 1 || h < 0 || h > 23 || mi < 0 || mi > 59
+		|| sc < 0 || sc > 59 {
 		return none
 	}
 	mut i := 19
@@ -499,7 +502,7 @@ fn rfc3339_fast(v string) ?Rfc3339Parts {
 		return none
 	}
 	hh, mm := dig2(v, i + 1), dig2(v, i + 4)
-	if hh < 0 || mm < 0 {
+	if hh < 0 || mm < 0 || hh > 24 || mm > 60 {
 		return none
 	}
 	sign := if v[i] == `-` { -1 } else { 1 }
@@ -618,12 +621,18 @@ fn parse_in(layout_ string, value_ string, loc &Location, utc_default bool) !Tim
 				m, rest := get_num(v, ch.std == .zero_minute, 2) or {
 					return parse_err(layout_, value_, stdstr, hold, '')
 				}
+				if m > 59 {
+					return parse_err(layout_, value_, '', '', ': minute out of range')
+				}
 				min = m
 				v = rest
 			}
 			.second, .zero_second {
 				s, rest := get_num(v, ch.std == .zero_second, 2) or {
 					return parse_err(layout_, value_, stdstr, hold, '')
+				}
+				if s > 59 {
+					return parse_err(layout_, value_, '', '', ': second out of range')
 				}
 				sec = s
 				v = rest
@@ -674,8 +683,14 @@ fn parse_in(layout_ string, value_ string, loc &Location, utc_default bool) !Tim
 				mut rest := r1
 				mut mm := 0
 				mut ss := 0
+				colon := ch.std in [.iso8601_colon_tz, .iso8601_colon_seconds_tz, .num_colon_tz,
+					.num_colon_seconds_tz]
 				if ch.std != .num_short_tz && ch.std != .iso8601_short_tz {
-					if rest.len > 0 && rest[0] == `:` {
+					// Go: the colon forms need the colon, the others reject it
+					if colon {
+						if rest.len == 0 || rest[0] != `:` {
+							return parse_err(layout_, value_, stdstr, hold, '')
+						}
 						rest = rest[1..]
 					}
 					mm, rest = get_num(rest, true, 2) or {
@@ -684,12 +699,18 @@ fn parse_in(layout_ string, value_ string, loc &Location, utc_default bool) !Tim
 				}
 				if ch.std in [.iso8601_seconds_tz, .num_seconds_tz, .num_colon_seconds_tz,
 					.iso8601_colon_seconds_tz] {
-					if rest.len > 0 && rest[0] == `:` {
+					if colon {
+						if rest.len == 0 || rest[0] != `:` {
+							return parse_err(layout_, value_, stdstr, hold, '')
+						}
 						rest = rest[1..]
 					}
 					ss, rest = get_num(rest, true, 2) or {
 						return parse_err(layout_, value_, stdstr, hold, '')
 					}
+				}
+				if hh > 24 || mm > 60 || ss > 60 {
+					return parse_err(layout_, value_, '', '', ': time zone offset out of range')
 				}
 				z_off = sign * (hh * 3600 + mm * 60 + ss)
 				has_zone = true
@@ -707,6 +728,11 @@ fn parse_in(layout_ string, value_ string, loc &Location, utc_default bool) !Tim
 				v = v[j..]
 			}
 			.frac_second0, .frac_second9 {
+				// Go: .999 needs a separator and at least one digit, else
+				// the fraction is omitted and the separator stays in v
+				if ch.std == .frac_second9 && (v.len < 2 || !is_digit_at(v, 1)) {
+					continue
+				}
 				if v.len < 1 || (v[0] != `.` && v[0] != `,`) {
 					if ch.std == .frac_second9 {
 						continue

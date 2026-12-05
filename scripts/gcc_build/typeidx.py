@@ -15,6 +15,10 @@ for fn in sys.argv[1:]:
             while j < len(L) and ARM.match(L[j]): arms.append(ARM.match(L[j]).groups()); j += 1
             r = RET.match(L[j]) if j < len(L) else None
             if len(arms) >= 16 and r and L[j + 1] == '}':
+                # the table uses 0/NULL for "no arm": an arm returning one would
+                # silently fall through to the default, so refuse to rewrite
+                if any(v in ('0', 'NULL', '((char*)0)') for _, v in arms):
+                    sys.exit(f'typeidx.py: {m.group(2)} has an arm returning 0/NULL; cannot tabulate')
                 ty, name = m.groups()
                 out.append(f'{ty} {name}(u32 sidx) {{')
                 out.append(f'\tstatic {"const u32" if ty == "u32" else "char * const"} tab[] = {{')

@@ -37,8 +37,14 @@ static void *drop_later(void *arg) {
 	return NULL;
 }
 
+#ifndef GO2V_DROP_INIT
+#define GO2V_DROP_INIT 0
+#endif
+
 void go2v_drop_init_text(void) {
-	if (getenv("GO2V_KEEP_INIT_TEXT")) return;
+	// opt-in per build (build.sh DROP_INIT=1): worth it for long-running
+	// servers; a short CLI run gains little and pays the page faults
+	if (!GO2V_DROP_INIT || getenv("GO2V_KEEP_INIT_TEXT")) return;
 	drop_now();
 	// a plain pthread: it never allocates from the GC heap
 	pthread_t t;

@@ -3,7 +3,7 @@ import sys,re
 for fn in sys.argv[1:]:
     L=open(fn,errors='surrogateescape').readlines(); s=None; marks=[]
     for i,l in enumerate(L):
-        if l[:1] not in ' \t#/}' and l.rstrip().endswith(') {'): s=i
+        if l[:1] not in ' \t#/}' and l.rstrip().endswith(') {'): s=None if l.startswith('__attribute__') else i  # marked already: idempotent
         elif l.rstrip('\n')=='}' and s is not None:
             if i-s>1500: marks.append(s)
             s=None
