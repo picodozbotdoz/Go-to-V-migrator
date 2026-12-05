@@ -4,8 +4,10 @@
 # with -parallel-cc (VJOBS chunks), a stub compiler (fakecc) refuses to compile
 # the chunks, and this script patches and compiles them, then links with
 # --gc-sections. For picoclaw this gives a 161 MB binary instead of 399 MB.
-# Env: RESUME=1 (keep the C chunks of the last run, patch and compile only the
-# chunks that have no .o yet: after fixing gccfix.py), V (default v), VJOBS (16), GC_INITIAL_HEAP_SIZE (10 GB; lower it on
+# Env: RESUME=1 (keep the C chunks of the last run, re-run the post-passes
+# and compile the chunks whose text changed or that have no .o yet),
+# DROP_INIT=1 (long-running servers: release the init-only code pages after
+# startup, see drop_init.c; off by default), V (default v), VJOBS (16), GC_INITIAL_HEAP_SIZE (10 GB; lower it on
 # machines with 16 GB RAM), JOBS (parallel gcc, 3; each needs ~3-10 GB),
 # STRIP (1: drop the symbol table; 0 keeps it for gdb and panic backtraces).
 # No unwind tables: V code does not unwind (saves ~18 MB).
@@ -24,16 +26,23 @@ chmod +x $T/fakecc
 (ulimit -s unlimited; cd $SRC && VJOBS=${VJOBS:-16} GC_INITIAL_HEAP_SIZE=${GC_INITIAL_HEAP_SIZE:-10000000000} VTMP=$T/c \
   $V -enable-globals -w -dump-c-flags $T/cflags -parallel-cc -cc $T/fakecc -o $T/unused . ) || true
 cd $T/c; ls out_x.c >/dev/null
+fi
+cd $T/c
+# C post-passes. All are idempotent and run in both modes, so a RESUME build
+# never links chunks that miss a pass; a chunk whose text changed loses its
+# stale object and is compiled again.
+for f in out.h out_*.c; do md5sum $f; done > $T/sums.before
 # gcc gives empty structs size 0 (V maps with struct{} values then realloc 0
 # bytes and panic); use the one-byte pad that the tcc build has
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
 python3 $S/typeidx.py out_*.c
-# drop the init-only code pages once package inits are done (drop_init.c)
-# and size the GC heap for the inits up front (go2v_pre_init)
-sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
+# size the GC heap for the package inits up front (go2v_pre_init) and, with
+# DROP_INIT=1, drop the init-only code pages afterwards (drop_init.c)
+grep -q go2v_pre_init out_x.c || sed -i 's/^\t_vinit(___argc, (voidptr)___argv);$/\t{ extern void go2v_pre_init(void); go2v_pre_init(); }\n\t_vinit(___argc, (voidptr)___argv);\n\t{ extern void go2v_drop_init_text(void); go2v_drop_init_text(); }/' out_x.c
 python3 $S/bigfn.py out_*.c
-fi
+for f in out.h out_*.c; do md5sum $f; done | diff - $T/sums.before | awk '/^</{print $3}' | while read f; do
+  [ "$f" = out.h ] && rm -f out_*.o || rm -f ${f%.c}.o; done
 cd $T/c
 # GC_CLOSURES=1 (default): closures are GC objects (gc_closure.c) instead of
 # V's never-freed trampolines; needs executable GC heap pages
@@ -43,9 +52,8 @@ if [ "${GC_CLOSURES:-1}" = 1 ]; then
   for f in $(grep -l 'GC_set_pages_executable(0);' out_*.c); do sed -i 's/GC_set_pages_executable(0);/GC_set_pages_executable(1);/' $f; rm -f ${f%.c}.o; done
   gcc -O2 -c $S/gc_closure.c -o gc_closure.o
 else rm -f gc_closure.o; fi
-gcc -O2 -c $S/drop_init.c -o drop_init.o
+gcc -O2 -DGO2V_DROP_INIT=${DROP_INIT:-0} -c $S/drop_init.c -o drop_init.o
 TODO=$(for f in out_*.c; do [ -f ${f%.c}.o ] || echo $f; done)
-[ "$RESUME" = 1 ] && python3 $S/gccfix.py $TODO
 INC="-I$VROOT/thirdparty/libgc/include -I$VROOT/thirdparty/stdatomic/nix"
 for d in library include 3rdparty/everest/include 3rdparty/everest/include/everest 3rdparty/everest/include/everest/kremlib; do INC="$INC -I$VROOT/thirdparty/mbedtls/$d"; done
 F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 $INC"

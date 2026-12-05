@@ -22,3 +22,10 @@ yard	c6-final	gw_short	score=17.62
 yard	c5-json	jsonl	score=80.1
 yard	c6-final	jsonl	score=80.1
 true	c6-fixed	7ad23bc	time=2026-12-05T05:24Z	runs=3	agent_cpu_ms=52.1	agent_rss_mb=57.2	final_rss_mb=89.4	gw_cpu_s=11.81	idle_rss_mb=36.2	peak_rss_mb=89.9	ready_ms=61	startup_cpu_ms=29.8	startup_rss_mb=56.6	threads=27
+verdict	c1-typeidx	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c2-timers	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c4-mem	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c5-json	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c6-final	-	correct=0	reason=typeidx duplicate-arm bug: 0 tools loaded, gateway parity fails (found by cmp.sh after c6)
+verdict	c6-fixed	-	correct=1	reason=parity_gate.py PARITY OK on agent and gateway
+verdict	base	-	correct=1	reason=parity_gate.py PARITY OK

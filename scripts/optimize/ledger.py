@@ -4,11 +4,13 @@ Kendall tau fidelity test (docs/optimization-method.md).
 
   ledger.py add LEDGER LABEL SHA BENCH_FILE...   median of bench.sh runs -> true row
   ledger.py yard LEDGER LABEL YARDSTICK SCORE    yardstick score of a candidate
-  ledger.py tau LEDGER YARDSTICK METRIC [NOISE]  fidelity of YARDSTICK vs METRIC
+  ledger.py tau LEDGER YARDSTICK METRIC [NOISE] [YARD_NOISE_PCT]
+                                                 fidelity of YARDSTICK vs METRIC (see tau_cmd)
+  ledger.py verdict LEDGER LABEL 0|1 REASON...   retroactive correctness verdict
 
 Rows are tab-separated: kind label sha_or_yardstick key=value...
 """
-import re, statistics, sys, itertools, time
+import os, random, re, statistics, sys, itertools, time
 
 PATTERNS = {
     'startup_cpu_ms': r'startup \(version\):.*cpu_ms=([\d.]+)',
@@ -70,36 +72,105 @@ def main():
         runs = [parse(f) for f in files]
         keys = sorted(set().union(*runs)) if runs else []
         med = {k: statistics.median([r[k] for r in runs if k in r]) for k in keys}
-        fields = ['true', label, sha, 'time=' + time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime()), 'runs=%d' % len(runs)]
+        fields = ['true', label, sha, 'time=' + time.strftime('%Y-%m-%dT%H:%MZ', time.gmtime()), 'runs=%d' % len(runs),
+                  'correct=' + os.environ.get('CORRECT', '?')]
         fields += ['%s=%g' % (k, v) for k, v in med.items()]
         append(ledger, fields)
         print('\t'.join(fields))
     elif cmd == 'yard':
         label, yard, score = sys.argv[3:6]
         append(ledger, ['yard', label, yard, 'score=' + score])
+    elif cmd == 'verdict':
+        # retroactive correctness verdict on a true row (append-only ledger)
+        label, correct, reason = sys.argv[3], sys.argv[4], ' '.join(sys.argv[5:])
+        append(ledger, ['verdict', label, '-', 'correct=' + correct, 'reason=' + reason.replace('\t', ' ')])
     elif cmd == 'tau':
-        yard, metric = sys.argv[3], sys.argv[4]
-        noise = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
-        r = rows(ledger)
-        true = {l: float(kv[metric]) for k, l, _, kv in r if k == 'true' and metric in kv}
-        ys = {l: float(kv['score']) for k, l, y, kv in r if k == 'yard' and y == yard}
-        # the Go build is the floor, not a candidate of this code base
-        common = sorted(l for l in set(true) & set(ys) if not l.startswith('go-'))
-        # drop pairs whose true difference is inside the noise floor
-        c = d = blind = 0
-        for a, b in itertools.combinations(common, 2):
-            dt = true[a] - true[b]
-            if abs(dt) <= noise:
-                continue
-            s = dt * (ys[a] - ys[b])
+        tau_cmd(ledger, sys.argv[3:])
+
+
+def tau_cmd(ledger, args):
+    """tau YARDSTICK METRIC [NOISE] [YARD_NOISE_PCT]
+
+    Fidelity of YARDSTICK against the true METRIC (lower is better for both).
+    Candidates are the true rows of this code base (not the Go floor) that
+    passed the correctness gate. A pair counts when its true difference is
+    beyond NOISE. Validated needs all of:
+      - at least 6 resolved pairs;
+      - Kendall tau >= 0.5 with a one-sided permutation p < 0.05;
+      - no false positive: a pair the yardstick scores as a gain larger than
+        YARD_NOISE_PCT (default 5%) while the true difference is inside the
+        noise. Such a pair is the proxy drift the test exists to catch, so it
+        is counted, not skipped.
+    Also printed: the gain rate, the share of truly evaluated candidates that
+    beat every earlier candidate by more than NOISE."""
+    yard, metric = args[0], args[1]
+    noise = float(args[2]) if len(args) > 2 else 0.0
+    ynoise = float(args[3]) / 100 if len(args) > 3 else 0.05
+    r = rows(ledger)
+    bad = {l for k, l, _, kv in r if k == 'verdict' and kv.get('correct') == '0'}
+    bad |= {l for k, l, _, kv in r if k == 'true' and kv.get('correct') == '0'}
+    order, true = [], {}
+    for k, l, _, kv in r:
+        if k == 'true' and metric in kv and not l.startswith('go-'):
+            if l not in true:
+                order.append(l)
+            true[l] = float(kv[metric])
+    ys = {l: float(kv['score']) for k, l, y, kv in r if k == 'yard' and y == yard}
+    common = [l for l in order if l in ys and l not in bad]
+    c = d = blind = fp = 0
+    resolved = []
+    for a, b in itertools.combinations(common, 2):
+        dt, dy = true[a] - true[b], ys[a] - ys[b]
+        claimed = abs(dy) > ynoise * max(abs(ys[a]), abs(ys[b]))
+        if abs(dt) <= noise:
+            if claimed:
+                fp += 1
+                print(f'  false positive: {a} vs {b}: yardstick {ys[a]:g} vs {ys[b]:g}, true {true[a]:g} vs {true[b]:g} (inside noise)')
+            continue
+        resolved.append((a, b))
+        s = dt * dy
+        c += s > 0
+        d += s < 0
+        blind += s == 0
+    tau = (c - d) / len(resolved) if resolved else float('nan')
+    p = perm_p(common, true, ys, resolved, tau) if resolved else float('nan')
+    gains, best = 0, None
+    for l in [l for l in order if l not in bad]:
+        if best is not None and true[l] < best - noise:
+            gains += 1
+        best = true[l] if best is None else min(best, true[l])
+    n_eval = max(len([l for l in order if l not in bad]) - 1, 0)
+    ok = len(resolved) >= 6 and tau >= 0.5 and p < 0.05 and fp == 0
+    why = [] if ok else [w for w, cond in (('fewer than 6 resolved pairs', len(resolved) < 6),
+                                           ('tau < 0.5', not tau >= 0.5), ('p >= 0.05', not p < 0.05),
+                                           (f'{fp} false positive(s)', fp > 0)) if cond]
+    print(f'{yard} vs {metric}: n={len(common)} resolved={len(resolved)} blind={blind} false_pos={fp} '
+          f'tau={tau:.2f} p={p:.3f} gain_rate={gains}/{n_eval} ' + ('validated' if ok else 'NOT validated: ' + ', '.join(why)))
+    for l in common:
+        print(f'  {l}: true={true[l]:g} yard={ys[l]:g}')
+    for l in sorted(bad & set(ys)):
+        print(f'  {l}: excluded (failed the correctness gate)')
+
+
+def perm_p(cands, true, ys, resolved, tau_obs):
+    """One-sided permutation p-value of tau over the resolved pairs: the
+    yardstick scores are shuffled across candidates (exact up to 8)."""
+    vals = [ys[l] for l in cands]
+    idx = {l: i for i, l in enumerate(cands)}
+
+    def tau_of(perm):
+        c = d = 0
+        for a, b in resolved:
+            s = (true[a] - true[b]) * (perm[idx[a]] - perm[idx[b]])
             c += s > 0
             d += s < 0
-            blind += s == 0  # the yardstick does not see this change at all
-        tau = (c - d) / (c + d) if c + d else float('nan')
-        verdict = 'validated' if c + d >= 2 and tau >= 0.5 else ('too few pairs' if c + d < 2 else 'drifted')
-        print(f'{yard} vs {metric}: n={len(common)} pairs={c + d} blind={blind} tau={tau:.2f} {verdict}')
-        for l in common:
-            print(f'  {l}: true={true[l]:g} yard={ys[l]:g}')
+        return (c - d) / len(resolved)
+    if len(vals) <= 8:
+        perms = list(itertools.permutations(vals))
+    else:
+        rnd = random.Random(1)
+        perms = [rnd.sample(vals, len(vals)) for _ in range(20000)]
+    return sum(tau_of(q) >= tau_obs - 1e-12 for q in perms) / len(perms)
 
 
 if __name__ == '__main__':
