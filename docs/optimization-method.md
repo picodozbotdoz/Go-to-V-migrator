@@ -182,8 +182,9 @@ Follow-ups from the review of PR #24:
   index, instead of V's chain over every implementer. The clean-room eval
   `d1-codegen` built with `TYPEIDX=0` (no post-pass) scores gateway CPU
   12.2 s against 11.8 s for c6-fixed: within the 0.5 s noise floor, parity OK.
-  `build.sh` still runs `typeidx.py` unless `TYPEIDX=0`, as a fallback for the
-  few `.type_idx()` calls left on named interfaces.
+  `build.sh` ran `typeidx.py` by default until 2026-12-05, as a fallback for
+  the few `.type_idx()` calls left on named interfaces; it is now opt-in
+  (`TYPEIDX=1`).
 - **Time zones with DST.** Won't fix for now: `go_time.Location` is a fixed
   offset (`name`, `offset`), with no tzdata, so a zone with DST keeps one
   offset all year. It is consistent across `Format`, `Date` and `In`.
@@ -412,3 +413,13 @@ The 13.21 s run had the most threads. When the monitor adds carriers, the
 extra cross-thread wake-ups cost CPU. That variance is the next thing to
 look at: for example, run a woken goroutine on the waker's carrier when the
 waker is about to park.
+
+## Build tricks moved into go2v (2026-12-05 evening)
+
+GC-collected closures, executable heap pages, free-space divisor 2 and the
+12 MB heap pre-size no longer live in `build.sh`: `transpiler/vlib/go2v/go2v_gc.h`
+(included by `go2v.v`) and go2v's module `init` apply them to every V build of
+go2v output, tcc builds included. `typeidx.py` is opt-in (`TYPEIDX=1`).
+Clean-room eval `go2v-gc` (e6d0dd0, correct=1) against `gsched-merged`:
+gateway CPU 10.91 vs 10.79 s, RSS after load 65.4 vs 65 MB, idle 25.2 vs
+25.6 MB, threads 8 vs 8, startup 21.4 vs 20.2 ms, agent 39.1 vs 37.7 ms.

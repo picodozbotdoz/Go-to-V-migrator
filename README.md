@@ -206,8 +206,9 @@ Reply latency is the same for both (about 100 ms): picoclaw's outbound limiter
 allows 10 messages a second per channel.
 
 What changed: V never frees closures that escape (it keeps each one's context
-in a global map), so `scripts/gcc_build/build.sh` links garbage-collected
-closures (`gc_closure.c`); canceled contexts leave their parent; timers wait on
+in a global map), so every go2v program uses garbage-collected closures
+(`transpiler/vlib/go2v/go2v_gc.h`, which also sets the GC free-space divisor
+to 2 and pre-sizes the heap for the package inits); canceled contexts leave their parent; timers wait on
 a semaphore instead of polling every 20 ms; selects lowered to polling park
 until a channel send or close (`go2v.sel_park`) instead of polling every 1 ms;
 reflect type descriptors no longer build closures or unpack field tables at
