@@ -174,6 +174,24 @@ goldens and `parity_gate.py`, and a failing build is recorded as
 `correct=0`. The broken rows stay in the ledger with a `verdict` row and are
 left out of the fidelity tests.
 
+Follow-ups from the review of PR #24:
+
+- **Type index in codegen.** The `typeidx.py` C post-pass is no longer
+  needed for picoclaw: go2v emits `go2v.any_tix(x)` for values of static type
+  `Any`, which reads the interface's local type number and caches its global
+  index, instead of V's chain over every implementer. The clean-room eval
+  `d1-codegen` built with `TYPEIDX=0` (no post-pass) scores gateway CPU
+  12.2 s against 11.8 s for c6-fixed: within the 0.5 s noise floor, parity OK.
+  `build.sh` still runs `typeidx.py` unless `TYPEIDX=0`, as a fallback for the
+  few `.type_idx()` calls left on named interfaces.
+- **Time zones with DST.** Won't fix for now: `go_time.Location` is a fixed
+  offset (`name`, `offset`), with no tzdata, so a zone with DST keeps one
+  offset all year. It is consistent across `Format`, `Date` and `In`.
+  Picoclaw formats in UTC and local time only.
+- **Timers under stress.** Golden `timer_stress`: 20 goroutines with 50
+  timers each (Stop, Reset, fire), 2000 `AfterFunc`, and tickers with Reset.
+  It prints only counts that do not depend on timing.
+
 Targets, in the order the profile ranked them:
 
 1. **c1: type-index tables** (`scripts/gcc_build/typeidx.py`). V lowers
