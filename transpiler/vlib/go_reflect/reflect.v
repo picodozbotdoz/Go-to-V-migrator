@@ -175,8 +175,15 @@ pub mut:
 // startup. type_by_name is filled lazily from named_pending on the first
 // lookup by name (rare: synthesized pointer/slice/array descriptors), so
 // read it only through name_get. named_pending holds at most one entry per
-// registered descriptor (all of which type_reg keeps alive anyway).
-__global type_reg = []&RType{}
+// registered descriptor (all of which type_keep keeps alive anyway).
+// type_reg's buffer is pointer-free GC memory: it has a slot for every V
+// type index up to the largest registered one (~200k slots, 2 MB for
+// picoclaw), almost all empty. As a scanned array it was marked on every
+// collection and counted twice in Boehm's collection trigger, which let
+// the heap grow by 4 MB more; type_keep keeps the descriptors alive.
+__global type_reg = unsafe { &voidptr(nil) }
+__global type_reg_len = 0
+__global type_keep = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
 __global unlinked = []&RType{}
@@ -335,27 +342,39 @@ pub fn register(d &RType) {
 
 @[inline]
 fn reg_has(idx int) bool {
-	return idx > 0 && idx < type_reg.len && type_reg[idx] != unsafe { nil }
+	return idx > 0 && idx < type_reg_len && unsafe { type_reg[idx] } != unsafe { nil }
 }
 
 fn reg_get(idx int) ?&RType {
 	if reg_has(idx) {
-		return type_reg[idx]
+		return unsafe { &RType(type_reg[idx]) }
 	}
 	return none
 }
 
 fn reg_set(idx int, d &RType) {
-	if idx >= type_reg.len {
-		mut n := if type_reg.len == 0 { 1024 } else { type_reg.len }
+	if idx >= type_reg_len {
+		mut n := if type_reg_len == 0 { 1024 } else { type_reg_len }
 		for n <= idx {
 			n *= 2
 		}
-		for type_reg.len < n {
-			type_reg << unsafe { &RType(nil) }
+		size := n * int(sizeof(voidptr))
+		unsafe {
+			nb := &voidptr(malloc_noscan(size))
+			vmemset(nb, 0, size)
+			if type_reg_len > 0 {
+				vmemcpy(nb, type_reg, type_reg_len * int(sizeof(voidptr)))
+			}
+			type_reg = nb
 		}
+		type_reg_len = n
 	}
-	type_reg[idx] = d
+	unsafe {
+		type_reg[idx] = voidptr(d)
+	}
+	if type_keep.len == 0 || voidptr(type_keep.last()) != voidptr(d) {
+		type_keep << d
+	}
 }
 
 // name_get looks a descriptor up by its Go type string (registered ones win

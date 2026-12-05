@@ -4,7 +4,8 @@
 # checkout, builds it exactly like picoclaw (scripts/gcc_build/build.sh:
 # gcc -Os, GC closures), checks its stdout against `go run`, then runs it RUNS
 # times (5) and prints the median CPU ms, peak RSS MB and max thread count.
-# Score = CPU ms (lower is better). Env: V, KEEP=1 reuses the last build.
+# Score = CPU ms (lower is better), or peak RSS MB with SCORE=rss.
+# Env: V, KEEP=1 reuses the last build.
 set -e
 S=$(cd "$(dirname "$0")" && pwd); REPO=$(cd $S/../.. && pwd)
 NAME=$1; RUNS=${2:-5}; Y=$S/yardsticks/$NAME; W=${YWORK:-/home/user/yard}/$NAME
@@ -34,5 +35,8 @@ for _ in range(n):
     _, st, ru = os.wait4(p.pid, 0); done.append(1); t.join()
     cpu.append((ru.ru_utime + ru.ru_stime) * 1000); rss = max(rss, ru.ru_maxrss); thr = max(thr, mt[0])
 m = statistics.median(cpu); cv = statistics.pstdev(cpu) / m * 100 if m else 0
-print(f'score_cpu_ms={m:.1f} cv_pct={cv:.1f} peak_rss_mb={rss/1024:.1f} max_threads={thr}')
+if os.environ.get('SCORE') == 'rss':
+    print(f'score_rss_mb={rss/1024:.1f} cpu_ms={m:.1f} cv_pct={cv:.1f} max_threads={thr}')
+else:
+    print(f'score_cpu_ms={m:.1f} cv_pct={cv:.1f} peak_rss_mb={rss/1024:.1f} max_threads={thr}')
 PY
