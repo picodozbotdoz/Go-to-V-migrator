@@ -1260,6 +1260,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 		for i, r := range results {
 			vs = append(vs, t.retValue(r, sig.Results().At(i).Type(), len(results) > 1))
 		}
+		if ctx.parent != nil && len(vs) == 1 && recFnOf(sig) != nil {
+			vs[0] = "voidptr(" + vs[0] + ")" // the literal returns voidptr (funcLit)
+		}
 		t.p("return %s", strings.Join(vs, ", "))
 		return
 	}

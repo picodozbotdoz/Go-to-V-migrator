@@ -308,7 +308,7 @@ func (t *pkgT) exprTo(e ast.Expr, target types.Type) string {
 func (t *pkgT) expr(e ast.Expr) string {
 	switch x := e.(type) {
 	case *ast.Ident:
-		return t.ident(x)
+		return t.recFnValue(x, t.ident(x))
 	case *ast.BasicLit:
 		tv := t.info.Types[x]
 		return t.constLit(tv.Value, tv.Type)
@@ -319,7 +319,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return "(" + in + ")"
 	case *ast.SelectorExpr:
-		return t.selector(x)
+		return t.recFnValue(x, t.selector(x))
 	case *ast.StarExpr:
 		if t.derefdIdent(x.X) {
 			if pt, ok := t.typeOf(x.X).(*types.Pointer); ok && !t.lvalue && t.derefStructCopy {
@@ -387,7 +387,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.BinaryExpr:
 		return t.binary(x)
 	case *ast.CallExpr:
-		return t.call(x)
+		return t.recFnResult(x, t.call(x))
 	case *ast.IndexExpr:
 		if s, ok := t.boolMapLitIndex(x); ok {
 			return s
@@ -541,7 +541,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.CompositeLit:
 		return t.compositeLit(x)
 	case *ast.FuncLit:
-		return t.funcLit(x)
+		return t.recFnValue(x, t.funcLit(x))
 	case *ast.TypeAssertExpr:
 		st, ct := t.typeOf(x.X), t.typeOf(x.Type)
 		sv := t.expr(x.X)
@@ -2669,7 +2669,14 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 			i = end + 1
 		}
 	}
-	lit := "fn " + capList(caps) + gen + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
+	res := t.resultString(sig)
+	if r := recFnOf(sig); r != nil {
+		// returns voidptr like the alias, so the literal needs no cast
+		t.recSelf = r
+		res = t.resultString(sig)
+		t.recSelf = nil
+	}
+	lit := "fn " + capList(caps) + gen + "(" + params + ")" + res + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
 	t.pre = savedPre
 	if gen != "" {
 		if name := t.monoClosure(fl, caps, tps, params, t.resultString(sig), body); name != "" {

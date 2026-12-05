@@ -108,6 +108,7 @@ type pkgT struct {
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
 	callFun        ast.Expr              // the Fun of the call being rendered
+	recSelf        *types.Named          // recursive func type being declared (isRecFn)
 	redoVLabel     string                // V loop name standing in for a backward goto label
 	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
 	shimMutParm    map[types.Object]bool // params forced mut by a shim interface declaration
@@ -978,7 +979,11 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.emitNilStruct(pub, name, u)
 		}
 	case *types.Signature:
+		if n, ok := obj.Type().(*types.Named); ok && isRecFn(n) {
+			t.recSelf = n
+		}
 		t.p("%stype %s%s = %s", pub, name, tparams, t.vType(u))
+		t.recSelf = nil
 	default:
 		vt := t.vType(u)
 		if _, isPtr := u.(*types.Pointer); isPtr && !obj.Exported() && !t.namedPtrDeref(obj.Type()) {

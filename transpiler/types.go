@@ -3,6 +3,7 @@ package transpiler
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
 	"go/constant"
 	"go/types"
 	"sort"
@@ -46,6 +47,9 @@ var stdTypes = map[string]string{
 }
 
 func (t *pkgT) vType(tt types.Type) string {
+	if t.recSelf != nil && tt == types.Type(t.recSelf) {
+		return "voidptr" // see recFnOf
+	}
 	switch x := tt.(type) {
 	case *types.Basic:
 		return basicV(x)
@@ -137,6 +141,9 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Chan:
 		return "chan " + t.elemType(x.Elem())
 	case *types.Signature:
+		if r := recFnOf(x); r != nil && t.recSelf == nil {
+			return t.vType(r) // the fn values are cast to the alias
+		}
 		t.inSigType++
 		defer func() { t.inSigType-- }()
 		return t.sigString(x, true)
@@ -984,4 +991,90 @@ func (t *pkgT) reaches(opk *types.Package) bool {
 		return false
 	}
 	return walk(t.pkg)
+}
+
+// isRecFn reports a named func type whose single result is itself
+// (`type stateFn func(*lexer) stateFn`). V rejects an alias that names
+// itself, so the alias returns voidptr instead: function values of the
+// Go signature are cast to it (unsafe { T(f) }) and calls through it cast
+// their result back (T(f(x))).
+func isRecFn(n *types.Named) bool {
+	sig, ok := n.Underlying().(*types.Signature)
+	if !ok || sig.Results().Len() != 1 || n.TypeParams().Len() > 0 {
+		return false
+	}
+	r, _ := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+	return r == n
+}
+
+// recFnOf returns the recursive func type T whose underlying signature is
+// tt (an unnamed signature or T itself), or nil.
+func recFnOf(tt types.Type) *types.Named {
+	if n, ok := types.Unalias(tt).(*types.Named); ok {
+		if isRecFn(n) {
+			return n
+		}
+		return nil
+	}
+	sig, ok := tt.(*types.Signature)
+	if !ok || sig.Recv() != nil || sig.Results().Len() != 1 {
+		return nil
+	}
+	r, _ := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+	if r != nil && isRecFn(r) && types.Identical(r.Underlying(), sig) {
+		return r
+	}
+	return nil
+}
+
+// recFnValue casts a function value of a recursive func type's signature
+// (a declared func, method value or literal) to the V alias.
+func (t *pkgT) recFnValue(e ast.Expr, s string) string {
+	if e == t.callFun {
+		return s
+	}
+	tt := t.typeOf(e)
+	if _, named := types.Unalias(tt).(*types.Named); named {
+		return s
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		if _, ok := t.info.Uses[x].(*types.Func); !ok {
+			return s
+		}
+	case *ast.SelectorExpr:
+		if _, ok := t.info.Uses[x.Sel].(*types.Func); !ok {
+			return s
+		}
+	default:
+		return s
+	}
+	if r := recFnOf(tt); r != nil {
+		return "unsafe { " + t.vType(r) + "(" + s + ") }"
+	}
+	return s
+}
+
+// recFnResult casts the voidptr result of a call through a recursive func
+// type value back to the alias (calls of declared funcs return it as is).
+func (t *pkgT) recFnResult(c *ast.CallExpr, s string) string {
+	fun := ast.Unparen(c.Fun)
+	tv := t.info.Types[fun]
+	if tv.IsType() || tv.Type == nil {
+		return s
+	}
+	switch x := fun.(type) {
+	case *ast.Ident:
+		if _, ok := t.info.Uses[x].(*types.Func); ok {
+			return s
+		}
+	case *ast.SelectorExpr:
+		if _, ok := t.info.Uses[x.Sel].(*types.Func); ok {
+			return s
+		}
+	}
+	if r := recFnOf(tv.Type); r != nil {
+		return t.vType(r) + "(" + s + ")"
+	}
+	return s
 }
