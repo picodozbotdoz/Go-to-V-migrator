@@ -259,3 +259,77 @@ Design notes from the review:
 What is left against Go: RSS after load (Boehm's heap does not shrink, and V
 allocates more per reply), 27 vs 11 threads (one OS thread per goroutine),
 and startup (reflect registration and regexp compiles at init).
+
+## Second run: gateway RSS after load (2026-12-05 afternoon)
+
+Target: RSS of the pico-only gateway after 600 replies, 89 MB against Go's
+29 MB. Rows are in `docs/optimization-ledger.tsv` (labels `main-*`,
+`typereg*`, `rfns*`, `final-div2`). All passed the correctness gate.
+
+What holds the memory (GC log with `GC_PRINT_STATS`, a heap dump of every
+reachable object after a forced collection, and `smaps`):
+
+- Anonymous memory is 62 of the 97 MB (Go: 9 of 30); the rest is binary
+  text. The GC heap holds only about 12 MB of live data. Boehm starts a
+  collection only after `(2 x pointer data + pointer-free data / 4 + roots)
+  / divisor` bytes were allocated, and V's `main` sets the divisor to 1, so
+  the heap grows to about live + 2 x live pointer data, plus slack. It grows
+  in 8 MB steps (`MAXHINCR`), which is why RSS after load of one binary
+  lands on 81, 89 or 97 MB.
+- About 6 of the 9 MB of live pointer data was the reflect registry: 8,900
+  descriptors of 368 bytes, a 2 MB type table indexed by V type index (almost
+  all empty) and a 1 MB stale copy of it from its growth by doubling.
+- A reply allocates about 5 MB (sampled `GC_malloc_kind` stacks from a
+  frame-pointer build under gdb): 40% is the session JSONL re-read
+  (`memory.read_messages`, four times per turn, as in Go), a quarter of all
+  bytes is the JSON parse tree, 13% is the tool schemas.
+
+Changes:
+
+1. `typereg`: the type table is pointer-free GC memory (`malloc_noscan`) and
+   a dense `type_keep` list keeps the descriptors alive; JSON values keep the
+   shared source plus offsets instead of a copy of their text (`raw()`).
+2. `rfns`: the 12 fn fields of a descriptor, set only by hand-written
+   descriptors, move behind one `fns &RFns` pointer (about 0.9 MB less
+   pointer data).
+3. `scripts/gcc_build/build.sh` bakes the GC free-space divisor into `main`
+   (`GC_DIVISOR`, default 2). The `GC_FREE_SPACE_DIVISOR` env var still
+   overrides it.
+
+| | RSS after load (MB) | gateway CPU (s) |
+|---|---|---|
+| main, divisor 1 (2 runs) | 87 to 89.4 | 10.8 to 11.4 |
+| main, divisor 2 | 76.5 | 11.8 |
+| typereg, divisor 1 | 89.5 | 10.7 |
+| typereg, divisor 2 | 68.2 | 12.3 |
+| typereg + rfns, divisor 2 | 76.3 | 12.1 |
+| typereg + rfns, divisor 3 (2 runs) | 62.5 to 65.1 | 13.7 to 14.3 |
+| **final-div2** (this branch, clean room) | **70.6** | **12.4** |
+| **pr29-merged** (merged with main after PR 27/28, clean room; runs 64.4, 64.5, 80.9) | **64.5** | **12.3** |
+| Go | 29 | 11.8 |
+
+With divisor 1 the smaller registry only moves the heap inside the same
+8 MB step; with divisor 2 it is worth one step (76.5 to 68.2 MB). Divisor 3
+saves another 5 MB but costs 20 to 27% CPU, so the default is 2. The CPU
+of one binary moves by up to 1 s between sessions of the machine, so
+compare only runs made back to back.
+
+Dead ends: pre-sizing the parser's object arrays (cap 8) and a shared member
+stack both allocated more, not less (one parser per JSONL line, so nothing
+is reused). `GC_UNMAP_THRESHOLD` changes nothing (no block stays free long
+enough). Growing the heap in 2 MB steps (`MAXHINCR` 512) cost more CPU than
+it saved, because Boehm collects right after every growth. `GC_MARKERS=1`
+does not change CPU.
+
+Yardstick `session_rss` (`SCORE=rss yard.sh session_rss`, 13 s, RSS
+deterministic to 0.1 MB): ~10 MB of live pointer data plus a session log that
+is re-read and decoded four times a turn. Against `final_rss_mb` with noise
+2 MB: tau 0.76 over 42 resolved pairs, p = 0.001, validated. It tracks the GC
+policy, not the registry: 6 pairs (typereg vs main at the same divisor) are
+blind, so registry or live-data changes still need the true eval.
+
+What is left: the binary text (28 vs 19 MB), the remaining descriptors
+(2.4 MB of pointer data), and the JSON parse tree. A lazy registry
+(build descriptors on first lookup) and a direct decoder for generated
+types would shrink both live data and garbage, which would also make a
+higher divisor cheap.
