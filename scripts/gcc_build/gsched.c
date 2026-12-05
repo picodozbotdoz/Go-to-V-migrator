@@ -8,7 +8,8 @@
 // (a socket read, accept, a contended pthread mutex, a spin loop) blocks the
 // carrier: a monitor thread starts another carrier when a runnable G has
 // waited 1 ms while no carrier took work (like Go's sysmon hand-off), so progress
-// never depends on a blocked carrier. Idle carriers exit after 2 s.
+// never depends on a blocked carrier. Idle carriers exit after 2 s
+// (the most recently idle one is woken first, so the others can expire).
 //
 // GC: each carrier tells libgc the stack bottom of the G it runs
 // (GC_set_stackbottom, under the allocator lock, which also keeps collections
@@ -31,12 +32,15 @@
 #include <linux/futex.h>
 #include <unistd.h>
 #include <sched.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/select.h>
 #include <stdio.h>
 
 #define STACK_SIZE (8u << 20) /* same as V's spawn */
 #define GUARD 4096
-#define KEEP_HOT (64u << 10)  /* stack bytes kept resident in the cache */
-#define STACK_CACHE 64
+#define KEEP_HOT (16u << 10)  /* stack bytes kept resident in the cache */
+#define STACK_CACHE 32
 #define HANDOFF_NS 1000000LL
 #define IDLE_EXIT_NS 2000000000LL
 
@@ -60,6 +64,9 @@ typedef struct Carrier {
 	void *gch;
 	struct GC_stack_base sb;
 	G *cur;
+	pthread_cond_t cv;         // idle wait (CLOCK_MONOTONIC)
+	struct Carrier *next_idle; // LIFO idle stack: excess carriers time out
+	int woken;
 } Carrier;
 
 static __thread Carrier *self_c;
@@ -84,18 +91,32 @@ __asm__(
 	".size go2v_gentry,.-go2v_gentry\n");
 
 static pthread_mutex_t sl = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t ccond; // idle carriers (CLOCK_MONOTONIC)
-static pthread_cond_t mcond; // monitor (CLOCK_MONOTONIC)
 __attribute__((constructor)) static void gsched_init(void) {
 	pthread_condattr_t a;
 	pthread_condattr_init(&a);
 	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
-	pthread_cond_init(&ccond, &a);
-	pthread_cond_init(&mcond, &a);
 	pthread_condattr_destroy(&a);
 }
 static G *rq_head, *rq_tail;
 static int n_carriers, n_idle, mon_started, mon_sleeping;
+static Carrier *idle_top;
+// the monitor sleeps in epoll_pwait2: on the netpoll fds of parked
+// goroutines (see __wrap_select) and on an eventfd that wakes it
+static int epfd = -1, evfd = -1;
+static pthread_mutex_t pl = PTHREAD_MUTEX_INITIALIZER; // netpoll waiters
+static void mon_signal(void) {
+	uint64_t one = 1;
+	ssize_t r = write(evfd, &one, sizeof one);
+	(void)r;
+}
+// counters for GO2V_GSCHED_TRACE (printed at exit)
+static unsigned long st_spawn, st_switch, st_park, st_wake_idle, st_arm, st_mon_wake, st_add, st_os_wait;
+static int st_on;
+#define ST(x) do { if (st_on) __atomic_fetch_add(&st_##x, 1, __ATOMIC_RELAXED); } while (0)
+static void st_dump(void) {
+	fprintf(stderr, "gsched: spawn %lu switch %lu park %lu wake_idle %lu arm %lu mon_wake %lu add %lu os_wait %lu carriers %d\n",
+		st_spawn, st_switch, st_park, st_wake_idle, st_arm, st_mon_wake, st_add, st_os_wait, n_carriers);
+}
 static G *all_g;
 static char *stack_cache[STACK_CACHE];
 static int n_stack_cache;
@@ -169,17 +190,36 @@ static void start_thread(void *(*f)(void *)) {
 static void *carrier_main(void *);
 static void *monitor_main(void *);
 
-// enqueue a runnable G (sl held)
+// wake the most recently idle carrier (sl held)
+static int wake_idle_locked(void) {
+	Carrier *c = idle_top;
+	if (!c) return 0;
+	idle_top = c->next_idle;
+	c->next_idle = NULL;
+	c->woken = 1;
+	n_idle--;
+	ST(wake_idle);
+	pthread_cond_signal(&c->cv);
+	return 1;
+}
+// queued work and no carrier free to take it soon: the monitor checks in
+// HANDOFF_NS whether some carrier made progress (sl held)
+static void arm_monitor_locked(void) {
+	if (mon_sleeping && (mon_deadline == 0 || mon_deadline > now_ns() + HANDOFF_NS)) {
+		ST(arm);
+		mon_deadline = 1; // signalled already; the monitor sets the real one
+		mon_signal();
+	}
+}
+// enqueue a runnable G (sl held): wake an idle carrier, or else arm the
+// monitor
 static void rq_push_locked(G *g) {
 	g->state = G_RUNNABLE;
 	g->next = NULL;
 	g->enq_ns = now_ns();
 	if (rq_tail) rq_tail->next = g; else rq_head = g;
 	rq_tail = g;
-	if (n_idle > 0) pthread_cond_signal(&ccond);
-	// the monitor watches every queued G: a signalled idle carrier may still
-	// pick a G that blocks it before it gets to this one
-	if (mon_sleeping && (mon_deadline == 0 || mon_deadline > g->enq_ns + HANDOFF_NS)) pthread_cond_signal(&mcond);
+	if (!wake_idle_locked()) arm_monitor_locked();
 }
 static void ready(G *g) {
 	pthread_mutex_lock(&sl);
@@ -216,7 +256,9 @@ static char *stack_get(void) {
 	return s;
 }
 static void stack_put(char *s) {
+#ifndef GS_NO_MADV
 	madvise(s + GUARD, STACK_SIZE - GUARD - KEEP_HOT, MADV_DONTNEED);
+#endif
 	pthread_mutex_lock(&sl);
 	if (n_stack_cache < STACK_CACHE) { stack_cache[n_stack_cache++] = s; s = NULL; }
 	pthread_mutex_unlock(&sl);
@@ -224,6 +266,7 @@ static void stack_put(char *s) {
 }
 
 static void run_g(Carrier *c, G *g) {
+	ST(switch);
 	GC_alloc_lock();
 	GC_set_stackbottom(c->gch, &g->sb);
 	g->state = G_RUNNING;
@@ -233,10 +276,6 @@ static void run_g(Carrier *c, G *g) {
 	if (g->unlock_after) {
 		__atomic_store_n(g->unlock_after, 0, __ATOMIC_RELEASE);
 		g->unlock_after = NULL;
-	}
-	if (g->state == G_RUNNABLE) { // yielded: back to the end of the queue
-		ready(g);
-		return;
 	}
 	if (g->state == G_EXITED) {
 		GC_alloc_lock();
@@ -252,6 +291,11 @@ static void *carrier_main(void *unused) {
 	(void)unused;
 	Carrier c;
 	memset(&c, 0, sizeof c);
+	pthread_condattr_t a;
+	pthread_condattr_init(&a);
+	pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+	pthread_cond_init(&c.cv, &a);
+	pthread_condattr_destroy(&a);
 	self_c = &c;
 	c.gch = GC_get_my_stackbottom(&c.sb);
 	pthread_mutex_lock(&sl);
@@ -260,25 +304,38 @@ static void *carrier_main(void *unused) {
 		while (!rq_head) {
 			struct timespec ts;
 			abs_ts(&ts, idle_since + IDLE_EXIT_NS);
+			c.woken = 0;
+			c.next_idle = idle_top;
+			idle_top = &c;
 			n_idle++;
-			int r = pthread_cond_timedwait(&ccond, &sl, &ts);
-			n_idle--;
-			if (r == ETIMEDOUT && !rq_head && n_carriers > 1) {
-				n_carriers--;
-				pthread_mutex_unlock(&sl);
-				return NULL;
+			int r = 0;
+			while (!c.woken && r != ETIMEDOUT) r = pthread_cond_timedwait(&c.cv, &sl, &ts);
+			if (!c.woken) { // timed out: leave the idle stack
+				Carrier **pp = &idle_top;
+				while (*pp != &c) pp = &(*pp)->next_idle;
+				*pp = c.next_idle;
+				n_idle--;
+				if (!rq_head && n_carriers > 1) {
+					n_carriers--;
+					pthread_mutex_unlock(&sl);
+					pthread_cond_destroy(&c.cv);
+					return NULL;
+				}
+				idle_since = now_ns();
 			}
-			if (r == ETIMEDOUT) idle_since = now_ns();
 		}
 		G *g = rq_head;
 		last_deq_ns = now_ns();
 		rq_head = g->next;
 		if (!rq_head) rq_tail = NULL;
+		else if (!wake_idle_locked()) arm_monitor_locked(); // chain
 		pthread_mutex_unlock(&sl);
 		run_g(&c, g);
 		pthread_mutex_lock(&sl);
 	}
 }
+
+static void netpoll_ready(void *nw);
 
 // the monitor: fires timed waits, and adds a carrier when runnable work
 // waits while no carrier makes progress
@@ -321,6 +378,7 @@ static void *monitor_main(void *unused) {
 			long long since = rq_head->enq_ns > last_deq_ns ? rq_head->enq_ns : last_deq_ns;
 			if (n_idle == 0 && t - since >= HANDOFF_NS) {
 				n_carriers++;
+				ST(add);
 				if (trace) fprintf(stderr, "gsched: carrier %d at %lld ms (rq head %p fn %p)\n", n_carriers, t / 1000000, (void *)rq_head, (void *)rq_head->fn);
 				last_deq_ns = t; // the new carrier gets one grace period
 				pthread_mutex_unlock(&sl);
@@ -333,14 +391,29 @@ static void *monitor_main(void *unused) {
 		if (th_n > 0 && (dl == 0 || th[0]->deadline < dl)) dl = th[0]->deadline;
 		mon_deadline = dl;
 		mon_sleeping = 1;
+		pthread_mutex_unlock(&sl);
+		struct timespec ts, *tp = NULL;
 		if (dl) {
-			struct timespec ts;
-			abs_ts(&ts, dl);
-			pthread_cond_timedwait(&mcond, &sl, &ts);
-		} else {
-			pthread_cond_wait(&mcond, &sl);
+			long long left = dl - now_ns();
+			if (left < 0) left = 0;
+			ts.tv_sec = left / 1000000000LL;
+			ts.tv_nsec = left % 1000000000LL;
+			tp = &ts;
 		}
+		struct epoll_event evs[64];
+		int n = epoll_pwait2(epfd, evs, 64, tp, NULL);
+		for (int i = 0; i < n; i++) {
+			if (evs[i].data.ptr == NULL) {
+				uint64_t v;
+				ssize_t r = read(evfd, &v, sizeof v);
+				(void)r;
+				continue;
+			}
+			netpoll_ready(evs[i].data.ptr);
+		}
+		pthread_mutex_lock(&sl);
 		mon_sleeping = 0;
+		ST(mon_wake);
 	}
 	return NULL;
 }
@@ -381,7 +454,19 @@ int go2v_gspawn(pthread_t *t, const pthread_attr_t *attr, void *(*fn)(void *), v
 	GC_alloc_unlock();
 	pthread_mutex_lock(&sl);
 	int need_carrier = 0, need_mon = 0;
-	if (!mon_started) { mon_started = 1; need_mon = 1; }
+	if (!mon_started) {
+		mon_started = 1;
+		need_mon = 1;
+		epfd = epoll_create1(EPOLL_CLOEXEC);
+		evfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+		struct epoll_event ev = {.events = EPOLLIN, .data.ptr = NULL};
+		if (epfd < 0 || evfd < 0 || epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &ev)) abort();
+		if (getenv("GO2V_GSCHED_TRACE")) {
+			st_on = 1;
+			atexit(st_dump);
+		}
+	}
+	ST(spawn);
 	if (n_carriers == 0) { n_carriers = 1; need_carrier = 1; }
 	rq_push_locked(g);
 	pthread_mutex_unlock(&sl);
@@ -447,9 +532,10 @@ static int wait_linked(GSem *s, W *w, long long timeout_ns) {
 			w->deadline = now_ns() + timeout_ns;
 			pthread_mutex_lock(&sl);
 			th_add(w);
-			if (mon_sleeping && (mon_deadline == 0 || w->deadline < mon_deadline)) pthread_cond_signal(&mcond);
+			if (mon_sleeping && (mon_deadline == 0 || w->deadline < mon_deadline)) mon_signal();
 			pthread_mutex_unlock(&sl);
 		}
+		ST(park);
 		g->unlock_after = &s->lk; // the carrier unlocks once our context is saved
 		switch_out(g, G_PARKED);
 		if (timeout_ns > 0) {
@@ -459,6 +545,7 @@ static int wait_linked(GSem *s, W *w, long long timeout_ns) {
 		}
 		return w->ok;
 	}
+	ST(os_wait);
 	sem_unlock(s);
 	long long dl = timeout_ns > 0 ? now_ns() + timeout_ns : 0;
 	while (!__atomic_load_n(&w->done, __ATOMIC_ACQUIRE)) {
@@ -513,21 +600,9 @@ void go2v_gsem_post(void *sp) {
 	wake_w(w, g);
 }
 
-// V's channels spin on try_wait before they block, which on a carrier only
-// burns the time slice of the goroutine they wait for: yield instead when
-// other goroutines are runnable.
-static void yield_if_busy(void) {
-	if (!__atomic_load_n(&rq_head, __ATOMIC_RELAXED)) return;
-	Carrier *c = getself();
-	if (c && c->cur) switch_out(c->cur, G_RUNNABLE);
-}
-
 int go2v_gsem_try_wait(void *sp) {
 	GSem *s = sp;
-	if (__atomic_load_n(&s->cnt, __ATOMIC_RELAXED) == 0) {
-		yield_if_busy();
-		return 0;
-	}
+	if (__atomic_load_n(&s->cnt, __ATOMIC_RELAXED) == 0) return 0;
 	sem_lock(s);
 	int ok = s->cnt > 0;
 	if (ok) s->cnt--;
@@ -689,4 +764,63 @@ void go2v_grw_unlock(void *rp) {
 	rw_grant(r, ws, gs, &n);
 	sem_unlock(r);
 	rw_finish(ws, gs, n);
+}
+
+// ---- netpoll: V's net module waits for one socket with select(); the
+// build links with --wrap=select, so a goroutine parks until the monitor's
+// epoll reports the fd (or the timeout passes) and its carrier runs others.
+// The result sets come from a zero-timeout select on the original sets, so
+// select's semantics stay exact; anything unusual takes the real select.
+int __real_select(int, fd_set *, fd_set *, fd_set *, struct timeval *);
+
+typedef struct {
+	GSem sem;
+	int active;
+} NetW;
+
+static void netpoll_ready(void *p) {
+	NetW *nw = p;
+	pthread_mutex_lock(&pl); // nw lives on the goroutine stack while active
+	if (nw->active) go2v_gsem_post(&nw->sem);
+	pthread_mutex_unlock(&pl);
+}
+
+int __wrap_select(int nfds, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv) {
+	Carrier *c = getself();
+	if (!c || !c->cur || epfd < 0 || nfds <= 0 || nfds > FD_SETSIZE) return __real_select(nfds, r, w, e, tv);
+	int fd = -1, cnt = 0;
+	uint32_t evm = 0;
+	for (int i = 0; i < nfds; i++) {
+		if (r && FD_ISSET(i, r)) { fd = i; evm |= EPOLLIN | EPOLLRDHUP; cnt++; }
+		if (w && FD_ISSET(i, w)) { fd = i; evm |= EPOLLOUT; cnt++; }
+		if (e && FD_ISSET(i, e)) { fd = i; evm |= EPOLLPRI; cnt++; }
+	}
+	if (cnt != 1) return __real_select(nfds, r, w, e, tv);
+	fd_set r0, w0, e0;
+	if (r) r0 = *r;
+	if (w) w0 = *w;
+	if (e) e0 = *e;
+	struct timeval z = {0, 0};
+	int rr = __real_select(nfds, r, w, e, &z);
+	if (rr != 0 || (tv && tv->tv_sec == 0 && tv->tv_usec == 0)) return rr;
+	NetW nw;
+	memset(&nw, 0, sizeof nw);
+	nw.active = 1;
+	struct epoll_event ev = {.events = evm | EPOLLONESHOT, .data.ptr = &nw};
+	if (r) *r = r0;
+	if (w) *w = w0;
+	if (e) *e = e0;
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev)) return __real_select(nfds, r, w, e, tv); // EEXIST, EPERM
+	long long to = tv ? (long long)tv->tv_sec * 1000000000LL + (long long)tv->tv_usec * 1000LL : -1;
+	sem_wait_impl(&nw.sem, to);
+	pthread_mutex_lock(&pl);
+	nw.active = 0;
+	epoll_ctl(epfd, EPOLL_CTL_DEL, fd, NULL);
+	pthread_mutex_unlock(&pl);
+	if (r) *r = r0;
+	if (w) *w = w0;
+	if (e) *e = e0;
+	z.tv_sec = 0;
+	z.tv_usec = 0;
+	return __real_select(nfds, r, w, e, &z);
 }

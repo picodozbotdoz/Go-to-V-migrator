@@ -77,5 +77,5 @@ if [ "${GSCHED:-0}" = 1 ]; then gcc -O2 -w $INC -c $S/gsched.c -o gsched.o; else
 OBJS=$(tr -d '"' < $T/cflags | grep -E '\.o$' | grep -v 'out_' | tr '\n' ' ')
 LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
 # tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr
-gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o gsched.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+gcc -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) $([ "${GSCHED:-0}" = 1 ] && echo -Wl,--wrap=select) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o $(ls gc_closure.o gsched.o 2>/dev/null) drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT
