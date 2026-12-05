@@ -203,3 +203,73 @@ Design notes from the review:
 What is left against Go: RSS after load (Boehm's heap does not shrink, and V
 allocates more per reply), 27 vs 11 threads (one OS thread per goroutine),
 and startup (reflect registration and regexp compiles at init).
+
+## Second run: goroutine threads (2026-12-05)
+
+Target: gateway threads, 27 in V against 11 in Go, without a CPU or RSS
+regression. A thread census (a `pthread_create` shim that logs each thread's
+start routine) showed that all 26 extra threads were real goroutines, not
+leaks: 6 channel-manager workers, the agent loop, event subscribers, hook
+dispatch, heartbeat and cron loops, tickers, and one pico ping loop per open
+websocket. Each was an OS thread blocked on a channel or select. So the only
+way down was to stop giving each goroutine an OS thread.
+
+**gsched** (`scripts/gcc_build/gsched.c`, `gsched.py`; `GSCHED=1`, the
+`build.sh` default on x86-64, `GSCHED=0` opts out) is an M:N scheduler
+added at the C level, with no go2v or V source change:
+
+- go2v's detached `spawn` sites start a green goroutine (8 MB `mmap` stack,
+  a 64-byte asm context switch) that runs on one of a few carrier threads.
+- V's `sync.Semaphore` (which every channel operation, select, WaitGroup and
+  timer goes through), `sync.Mutex`, `sync.RwMutex` and `go_time.sleep`
+  park the goroutine instead of the thread. V's channel spin counts drop to 1.
+- The build links with `--wrap=select`: V's net module waits for a socket
+  with `select()`, and a goroutine there parks until the monitor's epoll
+  reports the fd. This netpoller took the threads under load from about 16
+  to 5.
+- A monitor thread fires timed waits and sleeps in `epoll_pwait2`. If a
+  runnable goroutine waits 1 ms while no carrier takes work (a carrier stuck
+  in a syscall, a lock or a long computation), it starts another carrier,
+  like Go's sysmon hand-off. Idle carriers exit after 2 s.
+- GC: a carrier sets libgc's stack bottom to the running goroutine's stack,
+  and a `push_other_roots` hook scans the live part of every parked stack.
+  The switch runs with libgc's suspend signal blocked, so a collection never
+  sees half a switch.
+
+Dead ends, all measured on the gateway:
+
+- Taking the GC allocator lock around each switch was correct but cost 10 to
+  20% CPU: switches contended with allocation on the other carriers.
+- Carriers spinning 50 µs before they sleep, and a yield on a failed
+  `try_wait`, made the yardstick faster but the gateway slower.
+- A 250 ms carrier idle timeout cost CPU through carrier churn.
+- Running the timer thread as an OS thread again changed nothing.
+
+Two bugs were found by the stress tests and fixed before the true eval: a
+`pthread_cond_timedwait` on the default (realtime) clock with monotonic
+deadlines, and a lost monitor wake-up when an idle carrier took a goroutine
+that then blocked it.
+
+Correctness: the true eval gates (goldens, agent and gateway Go parity),
+plus `gsched_goldens.sh`, which builds 23 concurrency goldens (channels,
+select, sync, timers, context, net/http) through the same gcc and gsched
+build and compares 5 runs of each with `go run`. All match. The `goroutines`
+yardstick (worker pools, ticker loops, a mutex held across a channel wait,
+data on parked stacks across collections, blocked accept/read) matches
+`go run` in 400 of 400 parallel runs, and 1,600 more runs had no hang.
+
+True eval, median of 3 bench runs, both correct=1:
+
+| | main (a35eb7e) | gsched | Go |
+|---|---|---|---|
+| threads after load | 27 | **5** | 11 |
+| gateway CPU, 600 replies (s) | 10.62 (9.79 to 10.63) | 9.90 (9.82 to 9.92) | 11.8 |
+| idle RSS (MB) | 36.7 | 36.7 | 24.8 |
+| RSS after load (MB) | 98.2 | 98.1 | 29 |
+| ready (ms) | 41 (38 to 60) | 51 (43 to 52) | 25 |
+
+The thread drop is far beyond noise. CPU is not worse: the gsched runs sit
+at or below the fastest main run, but one main run at 9.79 s means the gain
+of about 0.7 s is not a proven one. RSS is unchanged. The `goroutines`
+yardstick went from 934 to 285 ms CPU and from 175 to 4 threads. With a
+single pair it is not validated (6 resolved pairs are needed).

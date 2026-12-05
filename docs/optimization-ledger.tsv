@@ -41,3 +41,7 @@ yard	c4fix	jsonl	score=129.9
 yard	c6-fixed	gw_short	score=17.00
 yard	c6-fixed	jsonl	score=80.1
 yard	base	jsonl	score=129.9
+true	gsched-c1	7159997	time=2026-12-05T15:07Z	runs=3	correct=1	agent_cpu_ms=49.7	agent_rss_mb=57.2	final_rss_mb=98.1	gw_cpu_s=9.9	idle_rss_mb=36.7	peak_rss_mb=98.3	ready_ms=51	startup_cpu_ms=30.8	startup_rss_mb=56.8	threads=5
+true	base-a35eb7e	a35eb7e	time=2026-12-05T15:07Z	runs=3	correct=1	agent_cpu_ms=48.6	agent_rss_mb=57.2	final_rss_mb=98.2	gw_cpu_s=10.62	idle_rss_mb=36.7	peak_rss_mb=98.8	ready_ms=41	startup_cpu_ms=28.2	startup_rss_mb=56.6	threads=27
+yard	base-a35eb7e	goroutines	score=934.0
+yard	gsched-c1	goroutines	score=285.0
