@@ -79,3 +79,7 @@ lineage	startup1	relink-callgrind	parent=main0
 lineage	startup2	relink-callgrind	parent=startup1
 true	pr29-merged	a38aa5c	time=2026-12-05T14:50Z	runs=3	correct=1	agent_cpu_ms=40.9	agent_rss_mb=47.5	final_rss_mb=64.5	gw_cpu_s=12.29	idle_rss_mb=25.1	peak_rss_mb=65.2	ready_ms=43	startup_cpu_ms=19.4	startup_rss_mb=47.5	threads=27
 lineage	pr29-merged	none	parent=main-a35eb7e
+true	gsched-c1	7159997	time=2026-12-05T15:07Z	runs=3	correct=1	agent_cpu_ms=49.7	agent_rss_mb=57.2	final_rss_mb=98.1	gw_cpu_s=9.9	idle_rss_mb=36.7	peak_rss_mb=98.3	ready_ms=51	startup_cpu_ms=30.8	startup_rss_mb=56.8	threads=5
+true	base-a35eb7e	a35eb7e	time=2026-12-05T15:07Z	runs=3	correct=1	agent_cpu_ms=48.6	agent_rss_mb=57.2	final_rss_mb=98.2	gw_cpu_s=10.62	idle_rss_mb=36.7	peak_rss_mb=98.8	ready_ms=41	startup_cpu_ms=28.2	startup_rss_mb=56.6	threads=27
+yard	base-a35eb7e	goroutines	score=934.0
+yard	gsched-c1	goroutines	score=285.0
