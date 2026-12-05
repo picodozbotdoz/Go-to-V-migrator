@@ -102,29 +102,39 @@ minutes before resuming.
 
 ## First run (2026-12-05)
 
-Every number below comes from a clean-room true eval in
-`docs/optimization-ledger.tsv`: the median of 3 bench runs of the pico-only
-build. c1 and c6 reuse an earlier build's C, changed only by a C post-pass or
-a relinked object.
+Every number below comes from a true eval in `docs/optimization-ledger.tsv`:
+the median of 3 bench runs of the pico-only build. Only builds that pass the
+correctness gate are shown. c1 to c6 of the first pass loaded 0 tools (see
+the audit note below). c1fix and c4fix are the same code with the
+`typeidx.py` fix, rebuilt from the kept C with `RESUME=1`. c1fix also has the
+GC heap pre-size, which is now part of every build.
 
-| | base | c1 | c2 | c4 | c6-fixed (final) | Go |
-|---|---|---|---|---|---|---|
-| gateway CPU, 600 replies (s) | 29.5 | 15.0 | 15.2 | 14.0 | **11.8** | 11.8 |
-| gateway idle RSS (MB) | 59 | 59 | 60 | 52.5 | **36.2** | 24.8 |
-| gateway RSS after load (MB) | 110 | 111 | 111 | 106 | **89** | 29 |
-| threads | 40 | 40 | 27 | 27 | **27** | 11 |
-| agent one-shot CPU (ms) | 80 | 48 | 50 | 54 | **52** | 27 |
-| `version` CPU (ms) | 32 | 32 | 29 | 33 | **30** | 10 |
+| | base | c1fix | c4fix | c6-fixed (final) | Go |
+|---|---|---|---|---|---|
+| gateway CPU, 600 replies (s) | 29.5 | 15.7 | 14.2 | **11.8** | 11.8 |
+| gateway idle RSS (MB) | 59 | 61 | 36.7 | **36.2** | 24.8 |
+| gateway RSS after load (MB) | 110 | 111 | 98 | **89 to 98** | 29 |
+| threads | 40 | 40 | 27 | **27** | 11 |
+| agent one-shot CPU (ms) | 80 | 50 | 58 | **51 to 62** | 27 |
+| `version` CPU (ms) | 32 | 26 | 29 | **30** | 10 |
 
-The final audit, the Go-parity scripts (`scripts/picoclaw_gateway/cmp.sh`
-and `scripts/picoclaw_agent/cmp.sh`), caught a bug in the first version of
+How precise these are: the CPU noise floor is 0.5 s, so the steps after c1
+(1.5 s and 2.4 s) are real but not precise. RSS after load moves by about
+8 MB between runs of the same binary (c6-final measured 97.6 MB and c6-fixed
+89.4 MB). Only the idle RSS drop from dropping the init code pages (about
+23 MB) is well clear of that spread. The agent one-shot CPU is noisy (51 to
+62 ms over runs of the same code) and it does not improve after c1. A
+regression of up to about 10 ms in the later steps cannot be ruled out.
+
+The final audit, the Go-parity scripts, caught a bug in the first version of
 `typeidx.py`. V's chain for `any` tests `int` twice (returning 8, then 28),
 and the first match wins. The table had kept the last match, so picoclaw
-loaded 0 tools. c1 to c6 carry that bug. c6-fixed is the same build with the
-duplicate dropped: parity is back to the known diffs, and the numbers barely
-moved (the bench's mock turns do not call tools). This is the case the
-clean-room gate exists for: no yardstick looked at outputs beyond its own
-program.
+loaded 0 tools. That build passed six true evals, because the bench's mock
+turns never call tools. Correctness was a separate gate run at the end, not
+part of the score. Now it is part of the score: `true_eval.sh` runs the
+goldens and `parity_gate.py`, and a failing build is recorded as
+`correct=0`. The broken rows stay in the ledger with a `verdict` row and are
+left out of the fidelity tests.
 
 Targets, in the order the profile ranked them:
 
@@ -147,17 +157,48 @@ Targets, in the order the profile ranked them:
    3339 parse fast path, a range over a string that no longer allocates
    (`runes_iterator`), and a GC heap pre-sized to 12 MB for the inits.
 
-Fidelity (`ledger.py tau`, noise floor 0.5 s CPU and 1 thread):
+Fidelity (`ledger.py tau`, noise floor 0.5 s CPU and 1 thread; correct
+builds only: base, c1fix, c4fix, c6-fixed):
 
-- `gw_short` vs gateway CPU: tau 1.00 over 9 pairs. Validated.
-- `timers` vs threads: tau 1.00 over 2 pairs. Validated. But it was **blind**
-  to gateway CPU: it scored c2 6.5x faster and the true eval showed no CPU
-  change. Use it only for thread counts.
-- `jsonl` vs gateway CPU: tau 1.00 over 2 pairs, with 1 blind pair (c1).
-  It is a narrow yardstick for its own target.
+- `gw_short` vs gateway CPU: 6 resolved pairs, tau 1.00, permutation
+  p = 0.042. **Validated**, with no margin: 4 candidates is the smallest set
+  that can pass.
+- `timers` vs gateway CPU: tau 0.67 with 2 blind pairs, p = 0.17. Not
+  validated. It is blind to CPU. On the first-pass builds the stricter test
+  also flags it as a false positive: it scored c2 6.5x better than c1 while
+  the true CPU did not move. The first version of the test skipped that pair
+  as noise and called the yardstick validated against threads, a side metric
+  it happened to see. Thread count is not the objective.
+- `jsonl` vs gateway CPU: tau 0.50 with 3 blind pairs. Not validated. It
+  sees only its own target, the session-history decode.
 
 Not adopted: a higher `GC_FREE_SPACE_DIVISOR` (CPU +25 to 50% for 6 to 8 MB
 less RSS).
+
+Design notes from the review:
+
+- `typeidx.py` is a post-pass over V's generated C, because the chains come
+  from V's own C backend (`v_typeof_interface_idx_*`), not from go2v. The
+  real fix belongs upstream in V (a switch or table in cgen). Until then the
+  pass refuses to tabulate a chain with an arm that returns 0 or NULL. It
+  keeps the first of duplicate arms, and it only rewrites the exact chain
+  shape it knows, leaving anything else alone.
+- `drop_init.c` is opt-in (`DROP_INIT=1`). `true_eval.sh` turns it on for the
+  picoclaw gateway, a long-running server. Short CLI tools gain little from
+  it.
+- The RFC 3339 fast path and the general parser now apply Go's ranges
+  (minute and second up to 59, zone hour up to 24 and minute up to 60). They
+  also require the colon in `Z07:00`, and leave `.` without digits to the
+  next layout element. The `time_rfc3339_strict` golden checks 26 inputs
+  against Go under both layouts. A known gap remains: a numeric zone offset
+  equal to the local offset is matched against the local zone's *current*
+  offset, not its offset at that instant. Both paths do this, so it is not a
+  change from before.
+- The timer heap and the JSON string fast path have goldens (`timer_heap`,
+  `json_str_fastpath`). Self-host: go2v transpiles itself, V compiles it,
+  and 0 of the 66 goldens that touch the changed code differ from the
+  Go-built go2v (`selfhost_loop.sh --only`, 42 min). The full 186-program
+  loop was not run.
 
 What is left against Go: RSS after load (Boehm's heap does not shrink, and V
 allocates more per reply), 27 vs 11 threads (one OS thread per goroutine),

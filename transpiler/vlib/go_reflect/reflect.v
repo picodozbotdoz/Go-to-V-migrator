@@ -173,7 +173,9 @@ pub mut:
 // type_reg is indexed by V type index (dense small ints): a plain array is
 // much cheaper than a map for the thousands of descriptors registered at
 // startup. type_by_name is filled lazily from named_pending on the first
-// lookup by name (rare: synthesized pointer/slice/array descriptors).
+// lookup by name (rare: synthesized pointer/slice/array descriptors), so
+// read it only through name_get. named_pending holds at most one entry per
+// registered descriptor (all of which type_reg keeps alive anyway).
 __global type_reg = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
