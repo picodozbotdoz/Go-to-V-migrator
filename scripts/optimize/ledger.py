@@ -83,9 +83,10 @@ def main():
         r = rows(ledger)
         true = {l: float(kv[metric]) for k, l, _, kv in r if k == 'true' and metric in kv}
         ys = {l: float(kv['score']) for k, l, y, kv in r if k == 'yard' and y == yard}
-        common = sorted(set(true) & set(ys))
+        # the Go build is the floor, not a candidate of this code base
+        common = sorted(l for l in set(true) & set(ys) if not l.startswith('go-'))
         # drop pairs whose true difference is inside the noise floor
-        c = d = 0
+        c = d = blind = 0
         for a, b in itertools.combinations(common, 2):
             dt = true[a] - true[b]
             if abs(dt) <= noise:
@@ -93,9 +94,10 @@ def main():
             s = dt * (ys[a] - ys[b])
             c += s > 0
             d += s < 0
+            blind += s == 0  # the yardstick does not see this change at all
         tau = (c - d) / (c + d) if c + d else float('nan')
-        verdict = 'validated' if tau >= 0.5 else 'drifted'
-        print(f'{yard} vs {metric}: n={len(common)} pairs={c + d} tau={tau:.2f} {verdict}')
+        verdict = 'validated' if c + d >= 2 and tau >= 0.5 else ('too few pairs' if c + d < 2 else 'drifted')
+        print(f'{yard} vs {metric}: n={len(common)} pairs={c + d} blind={blind} tau={tau:.2f} {verdict}')
         for l in common:
             print(f'  {l}: true={true[l]:g} yard={ys[l]:g}')
 

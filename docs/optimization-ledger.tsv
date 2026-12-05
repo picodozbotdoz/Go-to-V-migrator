@@ -4,3 +4,11 @@ yard	base	gw_short	score=45.71
 yard	go-pico	gw_short	score=17.79
 yard	c1-typeidx	gw_short	score=22.46
 true	c1-typeidx	bd81f90+typeidx.py(resumed-build)	time=2026-12-05T03:52Z	runs=3	agent_cpu_ms=48.2	agent_rss_mb=62.8	final_rss_mb=110.5	gw_cpu_s=15.03	idle_rss_mb=59.2	peak_rss_mb=111.1	ready_ms=56	startup_cpu_ms=31.7	startup_rss_mb=54.7	threads=40
+yard	c3-dropinit-resumed	gw_short_rss	score=67.9
+yard	c1-typeidx	gw_short_rss	score=77.5
+true	c2-timers	fccb25e	time=2026-12-05T04:13Z	runs=3	agent_cpu_ms=49.9	agent_rss_mb=62.8	final_rss_mb=111	gw_cpu_s=15.21	idle_rss_mb=60	peak_rss_mb=111.6	ready_ms=58	startup_cpu_ms=29.4	startup_rss_mb=54.9	threads=27
+yard	base	timers	score=1051.9
+yard	c1-typeidx	timers	score=1051.9
+yard	c2-timers	timers	score=161.9
+yard	go-pico	timers	score=12.6
+yard	c2-timers	gw_short	score=22.83
