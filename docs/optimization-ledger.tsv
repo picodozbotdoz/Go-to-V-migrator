@@ -1,0 +1,6 @@
+true	base	bd81f90	time=2026-12-05T03:36Z	runs=3	agent_cpu_ms=79.9	agent_rss_mb=61.8	final_rss_mb=110.4	gw_cpu_s=29.53	idle_rss_mb=59	peak_rss_mb=110.8	ready_ms=60	startup_cpu_ms=32.2	startup_rss_mb=53.7	threads=40
+true	go-pico	go1.25	time=2026-12-05T03:40Z	runs=3	agent_cpu_ms=27.3	agent_rss_mb=25	final_rss_mb=29	gw_cpu_s=11.77	idle_rss_mb=24.8	peak_rss_mb=30.7	ready_ms=26	startup_cpu_ms=9.8	startup_rss_mb=18.7	threads=11
+yard	base	gw_short	score=45.71
+yard	go-pico	gw_short	score=17.79
+yard	c1-typeidx	gw_short	score=22.46
+true	c1-typeidx	bd81f90+typeidx.py(resumed-build)	time=2026-12-05T03:52Z	runs=3	agent_cpu_ms=48.2	agent_rss_mb=62.8	final_rss_mb=110.5	gw_cpu_s=15.03	idle_rss_mb=59.2	peak_rss_mb=111.1	ready_ms=56	startup_cpu_ms=31.7	startup_rss_mb=54.7	threads=40

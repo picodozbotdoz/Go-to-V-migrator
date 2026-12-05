@@ -28,6 +28,7 @@ cd $T/c; ls out_x.c >/dev/null
 # bytes and panic); use the one-byte pad that the tcc build has
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
+python3 $S/typeidx.py out_*.c
 python3 $S/bigfn.py out_*.c
 fi
 cd $T/c
