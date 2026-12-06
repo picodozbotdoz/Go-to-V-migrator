@@ -746,6 +746,19 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if t.pmapStore(l, val) {
 		return
 	}
+	if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+		if mt, isMap := t.typeOf(ix.X).Underlying().(*types.Map); isMap {
+			if _, isCall := ast.Unparen(ix.Index).(*ast.CallExpr); isCall {
+				// `m[string(k)] = v`: V's cgen garbles a cast key in an
+				// index store (`&(string[]){*((string *)(&k)) = }`)
+				tmp := t.tmp("mk")
+				t.p("%s := %s", tmp, t.valueExpr(ix.Index, mt.Key(), true))
+				cp := *ix
+				cp.Index = t.synthIdent(tmp, mt.Key())
+				l = &cp
+			}
+		}
+	}
 	if sel, ok := ast.Unparen(l).(*ast.SelectorExpr); ok {
 		// a shim package variable that V declares const (time.Local,
 		// net.DefaultResolver): assigned through the shim's setter
@@ -1805,7 +1818,13 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			x = "(*" + x + ")[..]" // range over *[N]T walks the pointee
 		}
 	}
-	if _, isMap := xt.(*types.Map); (isMap || strings.Contains(x, "fn (")) && isCompositeLitExpr(s.X) {
+	if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && t.assignedIn(s.Body, t.info.Uses[id]) {
+		// Go evaluates the range operand once; V re-reads a variable the
+		// body reassigns (`for k, v in m { m = f(v) }` lost entries)
+		ro := t.tmp("ro")
+		t.p("%s := unsafe { %s }", ro, x)
+		x = ro
+	} else if _, isMap := xt.(*types.Map); (isMap || strings.Contains(x, "fn (")) && isCompositeLitExpr(s.X) {
 		// (a literal of closures: V drops the `;` after a void closure's
 		// last call when the literal is the range operand)
 		// `for k, mut v in {..}`: V's map literal is immutable; and
@@ -2827,6 +2846,17 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 	if _, isPtr := rt.(*types.Pointer); isPtr && multi && t.derefdIdent(r) {
 		return "unsafe { " + t.vType(rt) + "(voidptr(&" + t.expr(r) + ")) }"
 	}
+	if _, isPtr := rt.(*types.Pointer); isPtr {
+		if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil {
+			if v, ok := t.info.Uses[id].(*types.Var); ok && t.isParamOf(v, t.fn.sig) && !t.derefdIdent(r) {
+				// V's escape check rejects returning a pointer param
+				// unless its type is @[heap]
+				if e := t.expr(r); !strings.HasPrefix(e, "unsafe {") {
+					return "unsafe { " + e + " }"
+				}
+			}
+		}
+	}
 	if id, ok := ast.Unparen(r).(*ast.Ident); ok && multi && types.IsInterface(rt) {
 		if st := t.typeOf(id); st != nil && types.Identical(st, rt) {
 			if _, isVar := t.info.Uses[id].(*types.Var); isVar {
@@ -3389,4 +3419,26 @@ func elemOf(tt types.Type) types.Type {
 func isPointerType(tt types.Type) bool {
 	_, ok := tt.Underlying().(*types.Pointer)
 	return ok
+}
+
+// assignedIn reports whether body assigns obj (plain or op assignment).
+func (t *pkgT) assignedIn(body ast.Node, obj types.Object) bool {
+	if obj == nil || body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if a, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range a.Lhs {
+				if id, ok := ast.Unparen(l).(*ast.Ident); ok && (t.info.Uses[id] == obj) {
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return found
 }

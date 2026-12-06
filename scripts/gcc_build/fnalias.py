@@ -83,12 +83,29 @@ def pmap_twins(h, srcs):
         c = [x for x in c if not x.endswith('_method_adapter')]
         if len(c) == 1:
             defs.append('#define %s %s' % (u, c[0]))
-    for u in sorted(used - decl):
+    # declared but never defined (V emitted only the prototype) counts as
+    # missing too
+    defined = set()
+    for fn in srcs:
+        defined |= set(re.findall(r'^[A-Za-z][^\n;]*?\b(go2v__PMap_T_\w+)\([^\n;]*\) \{$', open(fn, errors='surrogateescape').read(), re.M))
+    # `<` on a string alias calls builtin__<Alias>__lt, which V never emits
+    for a in sorted(set(re.findall(r'^typedef string (\w+);$', h, re.M))):
+        for op in ('lt', 'eq'):
+            nm = 'builtin__%s__%s' % (a, op)
+            if nm in allused and nm not in known:
+                defs.append('#define %s builtin__string__%s' % (nm, op))
+    for u in sorted((used - decl) | ((used & decl) - defined)):
         p = next((q for q in structs if u.startswith(q + '_')), None)
         if p is None:
             continue
         rest = u[len(p) + 1:]
-        cands = [q + '_' + rest for q in structs if q != p and q + '_' + rest in decl]
+        if u in decl:
+            if '#define %s ' % u in h:
+                continue
+        def vsig(q):
+            v = q[q.rfind('_T_') + 3:]
+            return fnsig.get(v, v)
+        cands = [q + '_' + rest for q in structs if q != p and q + '_' + rest in defined and vsig(q) == vsig(p)]
         if len(cands) == 1:
             defs.append('#define %s %s' % (u, cands[0]))
     return defs

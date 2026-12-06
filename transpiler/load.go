@@ -609,6 +609,8 @@ var fileOverlays = map[string]string{
 	// generic constraint sets/interfaces V cannot instantiate (Go 1.26);
 	// passes Go's own crypto/x509 Constraint/Verify tests
 	"crypto/x509/constraints.go": "x509_constraints.go.txt",
+	// boolToUint8 is a Go compiler intrinsic (its body panics)
+	"crypto/internal/constanttime/constant_time.go": "constanttime_constant_time.go.txt",
 }
 
 var overlayFiles = map[string]string{
