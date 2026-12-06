@@ -26,4 +26,7 @@ for fn in sys.argv[1:]:
     # C arrays cannot be initialized from an array lvalue (fixed-array map
     # values): `T v = *(T*)x;` -> memcpy
     s2,e2=re.subn(r'^(\s*)((?:[A-Za-z0-9_]+__)?(?:Go2vFixT_|Array_fixed_)[A-Za-z0-9_]+) ([A-Za-z0-9_]+) = (\(?\*\(\2\*\).*);$',r'\1\2 \3; memcpy(&\3, &(\4), sizeof(\3));',s2,flags=re.M)
-    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e,e2)
+    # V types a generic fn's argument by its first interface instance and
+    # casts it: I_WordPart_as_I_ArithmExpr(cell_of_ArithmExpr->v)
+    s2,e3=re.subn(r'\bI_\w+?_as_I_(\w+)\((\(\(\(go2v__Cell_T_\1\*\)\(\w+\)\)\)->v)\)',r'\2',s2)
+    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e,e2,e3)

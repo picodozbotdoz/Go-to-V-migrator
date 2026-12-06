@@ -3467,7 +3467,11 @@ func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []str
 			return ""
 		}
 		// a mut capture goes in as a mut param: the closure's own copy
-		// still holds the state between calls
+		// still holds the state between calls. Not for pointers: V passes
+		// `*s` for a `mut s &T` param's mut-method receiver
+		if _, isPtr := objs[i].Type().Underlying().(*types.Pointer); isPtr && strings.HasPrefix(c, "mut ") {
+			return ""
+		}
 		hps = append(hps, c+" "+t.vType(objs[i].Type()))
 		args = append(args, c)
 	}

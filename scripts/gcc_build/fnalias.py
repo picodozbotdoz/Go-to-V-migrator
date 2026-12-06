@@ -65,6 +65,24 @@ def pmap_twins(h, srcs):
     for fn in srcs:
         used |= set(re.findall(r'\b(go2v__PMap_T_\w+)\(', open(fn, errors='surrogateescape').read()))
     defs = []
+    # V calls some generic-method instances without their `_T_<args>`
+    # suffix (box forwarders of ClientRequest[&X]): bind the bare name to
+    # the one declared instance that extends it
+    alldecl = set(re.findall(r'\b([A-Za-z_]\w*_T_\w*)\(', h))
+    byprefix = {}
+    for d in alldecl:
+        for m in re.finditer(r'_T_', d):
+            if m.start() > 0:
+                byprefix.setdefault(d[:m.start()], []).append(d)
+    allused = set()
+    for fn in srcs:
+        allused |= set(re.findall(r'\b([A-Za-z_]\w*)\(', open(fn, errors='surrogateescape').read()))
+    known = set(re.findall(r'\b([A-Za-z_]\w*)\(', h)) | set(re.findall(r'^#define (\w+)', h, re.M))
+    for u in sorted(allused - known):
+        c = byprefix.get(u, [])
+        c = [x for x in c if not x.endswith('_method_adapter')]
+        if len(c) == 1:
+            defs.append('#define %s %s' % (u, c[0]))
     for u in sorted(used - decl):
         p = next((q for q in structs if u.startswith(q + '_')), None)
         if p is None:
@@ -75,7 +93,37 @@ def pmap_twins(h, srcs):
             defs.append('#define %s %s' % (u, cands[0]))
     return defs
 
+def autoref_fix(h, srcs):
+    # V autorefs a value into a generic struct field it types by another
+    # instance (`_t2->params = /* autoref */&params;` where the field of
+    # this instance is not a pointer): drop the & when out.h says so
+    fields = {}
+    for m in re.finditer(r'^struct (\w+) \{\n((?:[^\n]*\n)*?)\};$', h, re.M):
+        fields[m.group(1)] = m.group(2)
+    pat = re.compile(r'^\t(\w+)\* (_t\d+) = \(\1\*\)builtin___v_malloc\(.*\n((?:\t\2->\w+ = [^\n]*\n)+)', re.M)
+    n = 0
+    for fn in srcs:
+        s = open(fn, errors='surrogateescape').read()
+        def fix(m):
+            nonlocal n
+            body = fields.get(m.group(1))
+            if body is None or '/* autoref */&' not in m.group(3):
+                return m.group(0)
+            def one(a):
+                nonlocal n
+                fm = re.search(r'^\t(.*\S)\s+' + re.escape(a.group(1)) + ';$', body, re.M)
+                if fm and not fm.group(1).endswith('*'):
+                    n += 1
+                    return a.group(0).replace('/* autoref */&', '', 1)
+                return a.group(0)
+            return m.group(0)[:m.start(3) - m.start(0)] + re.sub(r'^\t_t\d+->(\w+) = /\* autoref \*/&\w+;$', one, m.group(3), flags=re.M)
+        s2 = pat.sub(fix, s)
+        if s2 != s:
+            open(fn, 'w', errors='surrogateescape').write(s2)
+    return n
+
 if not ren:
+    print('fnalias: autoref', autoref_fix(h, srcs))
     defs = pmap_twins(h, srcs)
     if defs:
         open(hdr, 'a', errors='surrogateescape').write('\n' + '\n'.join(defs) + '\n')
@@ -108,6 +156,7 @@ for fn in srcs:
     if s2 != s:
         n += 1
         open(fn, 'w', errors='surrogateescape').write(s2)
+print('fnalias: autoref', autoref_fix(h2, srcs))
 defs = pmap_twins(h2, srcs)
 if defs:
     open(hdr, 'a', errors='surrogateescape').write('\n' + '\n'.join(defs) + '\n')
