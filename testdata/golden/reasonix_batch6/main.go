@@ -98,7 +98,23 @@ func errFields() {
 	fmt.Println(reflect.DeepEqual(a, b), reflect.DeepEqual(a, d))
 }
 
+type verification struct {
+	cmd    string
+	passed bool
+}
+
+// completion report: a map read as the slice index of a store
+func mapIndexLHS() {
+	out := []verification{{cmd: "a"}, {cmd: "b"}}
+	at := map[string]int{"a": 0, "b": 1}
+	for _, c := range []string{"b", "a"} {
+		out[at[c]].passed = c == "b"
+	}
+	fmt.Println(out)
+}
+
 func main() {
+	mapIndexLHS()
 	errFields()
 	anonTargets()
 	jsonSlices()

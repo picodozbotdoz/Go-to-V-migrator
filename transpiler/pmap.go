@@ -983,6 +983,61 @@ func (p *Program) markNilMaps(pk *Package) {
 			p.refMaps[refMapKey(v.Type().Underlying())] = true
 		}
 	}
+	// a local map decoded by encoding/json and then compared with nil: JSON
+	// null leaves it nil, {} makes it empty but non-nil (Reasonix's
+	// replayableToolBatch: `Unmarshal(args, &m) != nil || m == nil`). A V
+	// map cannot tell the two apart, so the map type becomes a PMap.
+	localMap := func(e ast.Expr) *types.Var {
+		id, ok := ast.Unparen(e).(*ast.Ident)
+		if !ok {
+			return nil
+		}
+		v, _ := pk.Info.Uses[id].(*types.Var)
+		if v == nil || v.IsField() {
+			return nil
+		}
+		if _, ok := v.Type().Underlying().(*types.Map); !ok || fixedVMap(v.Type()) {
+			return nil
+		}
+		return v
+	}
+	jsonDec, localNil := map[*types.Var]bool{}, map[*types.Var]bool{}
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BinaryExpr:
+				if x.Op == token.EQL || x.Op == token.NEQ {
+					for _, pr := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+						if v := localMap(pr[0]); v != nil && isNil(pr[1]) {
+							localNil[v] = true
+						}
+					}
+				}
+			case *ast.CallExpr:
+				sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				fn, _ := pk.Info.Uses[sel.Sel].(*types.Func)
+				if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "encoding/json" || (fn.Name() != "Unmarshal" && fn.Name() != "Decode") {
+					return true
+				}
+				for _, a := range x.Args {
+					if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
+						if v := localMap(u.X); v != nil {
+							jsonDec[v] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	for v := range jsonDec {
+		if localNil[v] {
+			p.refMaps[refMapKey(v.Type().Underlying())] = true
+		}
+	}
 }
 
 // markSelectSends records the element types of channels sent on in select

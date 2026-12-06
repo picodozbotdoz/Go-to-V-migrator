@@ -25,7 +25,24 @@ for fn in sys.argv[1:]:
     s2,c=re.subn(r'(go2v__new_cell_T_[A-Za-z0-9_]+\(([A-Za-z0-9_]+) v\) \{\n[^\n]*\n\t_t2->v = )/\* autoref \*/&v;',r'\1v;',s2)
     # V cgen state leak (whole-program only; not reproducible in isolation):
     # `xs[i][k] = v` / `m[k] = v` sometimes come out as `(*(T*)get(..))[k]v });`
-    s2,e=re.subn(r'^(\s*)(\(\*\([A-Za-z0-9_]+\*+\)builtin__(?:array_get|map_get_and_set)\(.*?\)\)(?:\[[^\]\n]+\])?)(?! =)(\S.*) \}\);$',r'\1\2 = \3;',s2,flags=re.M)
+    def leakfix(m):
+        ind,line=m.group(1),m.group(2)
+        d=0
+        for j,ch in enumerate(line):
+            d+= (ch=='(')-(ch==')')
+            if d==0: break
+        j+=1
+        if line[j:j+1]=='[':
+            k=line.find(']',j)
+            if k<0: return m.group(0)
+            j=k+1
+        rest=line[j:].lstrip(' ')
+        if not rest or rest.startswith('=') or not re.match(r'[A-Za-z_(*&]',rest): return m.group(0)
+        return ind+line[:j]+' = '+rest+';'
+    s2,e=re.subn(r'^(\s*)(\(\*\([A-Za-z0-9_]+\*+\)builtin__(?:array_get|map_get_and_set)\(.*) \}\);$',leakfix,s2,flags=re.M)
+    # same leak on a field's fixed array: `d->f[i]go2v__non_nil_T_X(...) });`
+    s2,e5=re.subn(r'^(\s*)([A-Za-z_]\w*(?:(?:->|\.)\w+)*\[[^\[\]\n]*\])([A-Za-z_]\w*\(.*\)) \}\);$',r'\1\2 = \3;',s2,flags=re.M)
+    e+=e5
     # C arrays cannot be initialized from an array lvalue (fixed-array map
     # values): `T v = *(T*)x;` -> memcpy
     s2,e2=re.subn(r'^(\s*)((?:[A-Za-z0-9_]+__)?(?:Go2vFixT_|Array_fixed_)[A-Za-z0-9_]+) ([A-Za-z0-9_]+) = (\(?\*\(\2\*\).*);$',r'\1\2 \3; memcpy(&\3, &(\4), sizeof(\3));',s2,flags=re.M)

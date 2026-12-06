@@ -739,6 +739,44 @@ func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 }
 
 // emitStore assigns val to an lvalue.
+// hoistMapIndexInLHS binds map reads used as slice/array indexes on the
+// left side (`out[at[k]].f = v`) to temps: V's cgen turns the inner map
+// read into a map store with no value.
+func (t *pkgT) hoistMapIndexInLHS(l ast.Expr) ast.Expr {
+	switch x := ast.Unparen(l).(type) {
+	case *ast.SelectorExpr:
+		if _, isPkg := t.info.Uses[identOf(x.X)].(*types.PkgName); isPkg {
+			return l
+		}
+		nx := t.hoistMapIndexInLHS(x.X)
+		if nx != x.X {
+			cp := *x
+			cp.X = nx
+			return &cp
+		}
+	case *ast.IndexExpr:
+		if _, isMap := t.typeOf(x.X).Underlying().(*types.Map); isMap {
+			return l
+		}
+		nx := t.hoistMapIndexInLHS(x.X)
+		idx := x.Index
+		if mi, ok := ast.Unparen(x.Index).(*ast.IndexExpr); ok {
+			if _, isMap := t.typeOf(mi.X).Underlying().(*types.Map); isMap {
+				tmp := t.tmp("mi")
+				it := t.typeOf(x.Index)
+				t.p("%s := %s", tmp, t.expr(x.Index))
+				idx = t.synthIdent(tmp, it)
+			}
+		}
+		if nx != x.X || idx != x.Index {
+			cp := *x
+			cp.X, cp.Index = nx, idx
+			return &cp
+		}
+	}
+	return l
+}
+
 func (t *pkgT) emitStore(l ast.Expr, val string) {
 	for strings.HasPrefix(val, "unsafe { unsafe { ") && strings.HasSuffix(val, " } }") {
 		val = val[len("unsafe { ") : len(val)-2] // V rejects nested unsafe
@@ -759,6 +797,7 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 			}
 		}
 	}
+	l = t.hoistMapIndexInLHS(l)
 	if sel, ok := ast.Unparen(l).(*ast.SelectorExpr); ok {
 		// a shim package variable that V declares const (time.Local,
 		// net.DefaultResolver): assigned through the shim's setter
