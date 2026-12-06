@@ -1064,19 +1064,40 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 	errL := lhs[len(lhs)-1]
 	vals := lhs[:len(lhs)-1]
 	errName := ""
-	if obj := t.identObj(errL); obj != nil && t.boxed[obj] {
+	// `result, err = f(result, err)`: the call reads the error variable, so
+	// it is cleared only after a successful call, not before it
+	obj0 := t.identObj(errL)
+	readsErr := false
+	if obj0 != nil && !(define && t.isNewDef(errL)) {
+		ast.Inspect(call, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && t.info.Uses[id] == obj0 {
+				readsErr = true
+			}
+			return !readsErr
+		})
+	}
+	okFlag := ""
+	clearErr := func(name string) {
+		if readsErr {
+			okFlag = t.tmp("eok")
+			t.p("mut %s := true", okFlag)
+			return
+		}
+		t.p("%s = IError(none)", name)
+	}
+	if obj := obj0; obj != nil && t.boxed[obj] {
 		errName = t.objName(obj) + ".v"
 		if define && t.isNewDef(errL) && !t.boxDeclared[obj] {
 			t.p("%s", t.defineLine(obj, "IError(none)"))
 		} else {
-			t.p("%s = IError(none)", errName)
+			clearErr(errName)
 		}
 	} else if obj != nil && t.errVar[obj] {
 		errName = t.objName(obj)
 		if define && t.isNewDef(errL) {
 			t.p("mut %s := IError(none)", errName)
 		} else {
-			t.p("%s = IError(none)", errName)
+			clearErr(errName)
 		}
 	} else if obj != nil && !t.errVar[obj] {
 		// error variable is never read
@@ -1095,6 +1116,10 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		zeros = t.partialZeros(sig)
 	} else if errName != "" {
 		onErr = errName + " = err; "
+	}
+	if okFlag != "" {
+		onErr = okFlag + " = false; " + onErr
+		defer t.p("if %s { %s = IError(none) }", okFlag, errName)
 	}
 	orBlock := " or { " + onErr + zeros + " }"
 	if zeros == "" {
