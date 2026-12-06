@@ -7,6 +7,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -205,6 +206,9 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			if _, tp := p.Elem().(*types.TypeParam); tp {
 				// &T: V types the operand (a generic struct's field) by
 				// the first instance; an explicit type argument does not
+				if m := cellAddrRe.FindStringSubmatch(s); m != nil {
+					s = "go2v.cell_ptr[" + t.vType(p.Elem()) + "](" + m[1] + ")"
+				}
 				return "go2v.any_ptr[" + t.vType(p.Elem()) + "](" + s + ")"
 			}
 		}
@@ -2531,8 +2535,12 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 					// string() casts, and a cast first key forces C temps that
 					// corrupt the value array's temps (`volatilego2v__Any`)
 					ks += t.elemValue(kv.Key, pm.Key())
+				} else if ke := t.elemValue(kv.Key, pm.Key()); strings.HasSuffix(ke, "]!") {
+					// a cast fixed literal becomes `(({..}))`, which gcc
+					// rejects inside a const's array initializer
+					ks += ke
 				} else {
-					ks += kvT + "(" + t.elemValue(kv.Key, pm.Key()) + ")"
+					ks += kvT + "(" + ke + ")"
 				}
 				if _, lit := ast.Unparen(kv.Value).(*ast.BasicLit); lit && i == 0 && types.IsInterface(pm.Elem()) {
 					// V emits `volatileT` (no space) for a cast literal as the
@@ -3763,3 +3771,6 @@ func (t *pkgT) promotedFromShim(sel *types.Selection) bool {
 	_, isStruct := rn.Underlying().(*types.Struct)
 	return isStruct
 }
+
+// cellAddrRe matches `&x.v`, the address of a boxed local's value.
+var cellAddrRe = regexp.MustCompile(`^&(\w+)\.v$`)

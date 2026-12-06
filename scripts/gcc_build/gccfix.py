@@ -20,4 +20,7 @@ for fn in sys.argv[1:]:
     # V generic bug: go2v.new_cell[T] for some struct T (seen with mcp/hooks
     # request types) emits `_t2->v = /* autoref */&v;` though the field is T
     s2,c=re.subn(r'(go2v__new_cell_T_[A-Za-z0-9_]+\(([A-Za-z0-9_]+) v\) \{\n[^\n]*\n\t_t2->v = )/\* autoref \*/&v;',r'\1v;',s2)
-    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c)
+    # V cgen state leak (whole-program only; not reproducible in isolation):
+    # `xs[i][k] = v` on [][N]T sometimes comes out as `(...)[k](v) });`
+    s2,e=re.subn(r'(\(\*\(Array_fixed_[A-Za-z0-9_]+\*\)builtin__array_get\([^;\n]*?\)\)\[[^\]\n]+\])\((.*)\) \}\);\n',r'\1 = \2;\n',s2)
+    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e)

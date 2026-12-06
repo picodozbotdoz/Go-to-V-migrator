@@ -565,7 +565,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs) || t.anyPMapIndex(s.Lhs)) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs) || t.anyPMapIndex(s.Lhs) || t.anySelfMethodCall(s)) {
 			// V rejects derefs in parallel assignment, foreign globals must
 			// store through their setters, and call results cannot be
 			// assigned twice: go through temps
@@ -1239,6 +1239,39 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 // stores the raw pointer and lists it among the interface's variants.
 func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, define bool) bool {
 	tu, ok := t.typeOf(call).(*types.Tuple)
+	if ok && len(vals) > 1 && len(vals) == tu.Len()-1 && !define {
+		// r.a, r.b = os.Pipe(): concrete results into interface targets
+		conv := false
+		for i, v := range vals {
+			lt := t.typeOf(v)
+			if id, ok := v.(*ast.Ident); ok && id.Name == "_" {
+				continue
+			}
+			conv = conv || lt != nil && types.IsInterface(lt) && !types.IsInterface(tu.At(i).Type())
+		}
+		if !conv {
+			return false
+		}
+		var tmps []string
+		for i := range vals {
+			tmps = append(tmps, t.tmp("cr"))
+			_ = i
+		}
+		t.p("%s := %s", strings.Join(tmps, ", "), rhs)
+		for i, v := range vals {
+			if id, ok := v.(*ast.Ident); ok && id.Name == "_" {
+				continue
+			}
+			rt := tu.At(i).Type()
+			id := ast.NewIdent(tmps[i])
+			vr := types.NewVar(call.Pos(), t.pkg, tmps[i], rt)
+			t.info.Uses[id] = vr
+			t.info.Types[id] = types.TypeAndValue{Type: rt}
+			t.nm.names[vr] = tmps[i]
+			t.emitStore(v, t.valueExpr(id, t.typeOf(v), false))
+		}
+		return true
+	}
 	if len(vals) != 1 || !ok || tu.Len() != 2 || define && t.isNewDef(vals[0]) {
 		return false
 	}
@@ -1822,6 +1855,17 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 				t.p("%sfor %s in 0 .. %s.len {", lbl, k, x)
 			}
 		} else {
+			if el := elemOf(xt); strings.HasPrefix(v, "mut ") && el != nil && isPointerType(el) && isIdentLike(x) && !strings.Contains(x, "(") {
+				// `for i, mut p in ptrs`: V binds p as &&T (a returned p
+				// derefs once); walk the indexes and copy the pointer
+				ik := k
+				if ik == "_" {
+					ik = t.tmp("ri")
+				}
+				t.p("%sfor %s in 0 .. %s.len {", lbl, ik, x)
+				prologue = append([]string{v + " := " + x + "[" + ik + "]"}, prologue...)
+				goto bodyEmit
+			}
 			if strings.HasPrefix(v, "mut ") {
 				if _, lit := ast.Unparen(s.X).(*ast.CompositeLit); lit {
 					// V iterates a literal immutably: bind it first
@@ -1875,6 +1919,7 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		t.warn(s, "unsupported range over %s", xt)
 		t.p("%sfor %s, %s in %s {", lbl, k, v, x)
 	}
+bodyEmit:
 	t.ind++
 	for _, p := range prologue {
 		t.p("%s", p)
@@ -3281,5 +3326,52 @@ func hasCompositeLit(e ast.Expr) bool {
 
 func isCompositeLitExpr(e ast.Expr) bool {
 	_, ok := ast.Unparen(e).(*ast.CompositeLit)
+	return ok
+}
+
+// anySelfMethodCall: `a, b = a.m(), b.m()` on string variables; V's cgen
+// takes the receivers' addresses as temporaries of the wrong type.
+func (t *pkgT) anySelfMethodCall(s *ast.AssignStmt) bool {
+	if len(s.Lhs) < 2 {
+		return false
+	}
+	names := map[string]bool{}
+	for _, l := range s.Lhs {
+		if id, ok := ast.Unparen(l).(*ast.Ident); ok {
+			names[id.Name] = true
+		}
+	}
+	for _, r := range s.Rhs {
+		if c, ok := ast.Unparen(r).(*ast.CallExpr); ok {
+			// receivers, and args of std calls that map to string methods
+			// (strings.TrimSpace(a) -> a.trim_space())
+			cands := append([]ast.Expr{}, c.Args...)
+			if se, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
+				cands = append(cands, se.X)
+			}
+			for _, x := range cands {
+				if id, ok := ast.Unparen(x).(*ast.Ident); ok && names[id.Name] {
+					if b, ok := t.typeOf(id).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func elemOf(tt types.Type) types.Type {
+	switch u := tt.(type) {
+	case *types.Slice:
+		return u.Elem()
+	case *types.Array:
+		return u.Elem()
+	}
+	return nil
+}
+
+func isPointerType(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Pointer)
 	return ok
 }

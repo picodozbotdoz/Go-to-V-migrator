@@ -3546,6 +3546,12 @@ pub fn new_cell[T](v T) &Cell[T] {
 	return &Cell[T]{v: v}
 }
 
+// cell_ptr is &c.v (V's cgen spells `&c.v` as `&&c->v` for a pointer T in
+// some instances).
+pub fn cell_ptr[T](c &Cell[T]) &T {
+	return unsafe { &c.v }
+}
+
 // any_of is Any(x) for a type-parameter value (see transpiler anyFrom).
 pub fn any_of[T](x T) Any {
 	return Any(x)
@@ -3566,7 +3572,7 @@ pub fn any_as[T](x Any) T {
 	$if T is $interface {
 		return unsafe { *(&T(voidptr(&x))) } // exact for T == Any
 	} $else {
-		return unsafe { *(&T(ikey(x))) }
+		return unsafe { (&Cell[T](ikey(x))).v } // (&T(p) is a value cast for aliases)
 	}
 }
 

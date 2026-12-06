@@ -3273,6 +3273,14 @@ func fixedOfDyn(ty types.Type) bool {
 		case *types.Array:
 			e = u.Elem()
 			continue
+		case *types.Struct:
+			// a struct element with a slice field (language.parentRel)
+			for i := 0; i < u.NumFields(); i++ {
+				switch u.Field(i).Type().Underlying().(type) {
+				case *types.Slice, *types.Map:
+					return true
+				}
+			}
 		}
 		return false
 	}
