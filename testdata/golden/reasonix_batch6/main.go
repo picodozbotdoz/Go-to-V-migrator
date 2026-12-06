@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -76,7 +77,22 @@ func anonTargets() {
 	fmt.Println(strictPayload([]byte(`{"x":3}`), &other) != nil)
 }
 
+type withErr struct {
+	Err error
+	N   int
+}
+
+// reflect.DeepEqual over error fields (V-native error values)
+func errFields() {
+	a := withErr{Err: errors.New("x"), N: 1}
+	b := withErr{Err: a.Err, N: 1}
+	c := withErr{N: 1}
+	d := withErr{Err: errors.New("y"), N: 1}
+	fmt.Println(reflect.DeepEqual(a, b), reflect.DeepEqual(a, c), reflect.DeepEqual(c, withErr{N: 1}), reflect.DeepEqual(a, d))
+}
+
 func main() {
+	errFields()
 	anonTargets()
 	jsonSlices()
 	buf := []byte("bolt")

@@ -1791,6 +1791,19 @@ fn deep_value_equal(a Value, b Value, depth int) bool {
 			if a.is_nil() || b.is_nil() {
 				return a.is_nil() == b.is_nil()
 			}
+			x, y := a.typ.iface_get_(a.ptr), b.typ.iface_get_(b.ptr)
+			tx, ty := go2v.any_tix(x), go2v.any_tix(y)
+			if !known_idx(tx) || !known_idx(ty) {
+				// V-native dynamic types (errors.New is V's error()) have no
+				// descriptor: same type and, for errors, the same message
+				if tx != ty {
+					return false
+				}
+				if go2v.is_error(x) && go2v.is_error(y) {
+					return go2v.to_error(x).msg() == go2v.to_error(y).msg()
+				}
+				return go2v.ikey(x) == go2v.ikey(y)
+			}
 			return deep_value_equal(a.elem(), b.elem(), depth + 1)
 		}
 		k_ptr {
@@ -2014,6 +2027,32 @@ fn init() {
 		name_: 'error'
 		str_:  'error'
 		size:  int(sizeof(IError))
+		// a nil error is IError(none); reflect sees it as a nil interface
+		fns:   &RFns{
+			zero_fn:   fn (p voidptr) {
+				store[IError](p, IError(none))
+			}
+			iface_get: fn (p voidptr) go2v.Any {
+				return go2v.err_any(load[IError](p))
+			}
+			iface_set: fn (p voidptr, a go2v.Any) bool {
+				if a is go2v.Nil {
+					store[IError](p, IError(none))
+					return true
+				}
+				if !go2v.is_error(a) {
+					return false
+				}
+				store[IError](p, go2v.to_error(a))
+				return true
+			}
+			from_any:  fn (a go2v.Any, p voidptr) {
+				store[IError](p, if a is go2v.Nil { IError(none) } else { go2v.to_error(a) })
+			}
+			to_any:    fn (p voidptr) go2v.Any {
+				return go2v.err_any(load[IError](p))
+			}
+		}
 	})
 }
 
