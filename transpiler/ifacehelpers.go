@@ -921,6 +921,21 @@ func (t *pkgT) forwardMut(m *types.Func) bool {
 		_, isPtr := sig.Recv().Type().(*types.Pointer)
 		return isPtr // writes the embedded map field
 	}
+	if sig.Recv() != nil && m.Pkg() != nil {
+		// a hand-written shim method declared `mut` (exec.Cmd.combined_output)
+		if rn, ok := derefType(sig.Recv().Type()).(*types.Named); ok && rn.Obj().Pkg() != nil {
+			if vt, mapped := stdTypes[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()]; mapped {
+				// mapped onto a go2v type (os.File -> go2v.File)
+				if mod, tn, ok := strings.Cut(strings.TrimPrefix(vt, "&"), "."); ok && mod == "go2v" && shimMutMethods("go2v")[tn+"."+t.objName(m)] {
+					return true
+				}
+			} else if pk := t.prog.pkgOf(m.Pkg()); pk != nil && pk.Mode == modeShim {
+				if shimMutMethods(pk.VMod)[t.objName(rn.Obj())+"."+t.objName(m)] {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -1012,7 +1027,11 @@ func (t *pkgT) fwdCall(path []string, m *types.Func, args string) string {
 			out := strings.ReplaceAll(strings.ReplaceAll(tpl, "$r", strings.Join(path, ".")), "$v", val)
 			as := splitArgs(args)
 			for i := len(as) - 1; i >= 0; i-- {
-				out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), as[i])
+				a := as[i]
+				if strings.Contains(tpl, "go_io.copy_(") && !strings.Contains(tpl, fmt.Sprintf("mut $%d", i)) {
+					a = strings.TrimPrefix(strings.TrimSpace(a), "mut ") // the template decides
+				}
+				out = strings.ReplaceAll(out, fmt.Sprintf("$%d", i), a)
 			}
 			if !strings.Contains(out, "$") {
 				return out

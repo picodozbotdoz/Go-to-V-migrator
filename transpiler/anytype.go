@@ -144,6 +144,9 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 	if box, ok := t.errBoxOf(ct); ok && isErrorType(st) {
 		return t.tix(subj, st) + " == typeof[" + box + "]().idx"
 	}
+	if tp, ok := ct.(*types.TypeParam); ok && t.vType(st) == "go2v.Any" {
+		return "go2v.any_is[" + t.vType(tp) + "](" + subj + ")"
+	}
 	if p, ok := ct.(*types.Pointer); ok {
 		// wrapped pointers carry their own type index. V's own conversions
 		// inside generic bodies still canonicalize pointers to the value
@@ -195,6 +198,9 @@ func (t *pkgT) ifaceExtract(subj string, st, ct types.Type) string {
 	sv := t.vType(st)
 	if box, ok := t.errBoxOf(ct); ok && isErrorType(st) {
 		return "go2v.unbox2[" + sv + ", " + box + "](" + subj + ").v"
+	}
+	if tp, ok := ct.(*types.TypeParam); ok && sv == "go2v.Any" {
+		return "go2v.any_as[" + t.vType(tp) + "](" + subj + ")"
 	}
 	if p, ok := ct.(*types.Pointer); ok {
 		if name := t.ptrBoxName(p); name != "" && !isErrorType(st) {
@@ -302,6 +308,16 @@ func (t *pkgT) ifaceHelper(st, ct types.Type, it *types.Interface) string {
 		if isErrorType(ct) && !ptr[i] {
 			// non-struct error types live in IError through their ErrBox
 			conv.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s\n\t}\n", cond, t.toError(extract, c)))
+			continue
+		}
+		if k := typeKey(ct); k == "io/fs.FileInfo" || k == "io/fs.DirEntry" {
+			// mapped onto go2v structs: build one from the methods
+			pre, v := t.fsInfoBuild("fiv_", c, strings.TrimPrefix(k, "io/fs."), "fmt_")
+			conv.WriteString(fmt.Sprintf("\tif %s {\n\t\tfiv_ := %s\n", cond, extract))
+			for _, l := range pre {
+				conv.WriteString("\t\t" + l + "\n")
+			}
+			conv.WriteString("\t\treturn " + v + "\n\t}\n")
 			continue
 		}
 		conv.WriteString(fmt.Sprintf("\tif %s {\n\t\treturn %s(%s)\n\t}\n", cond, iv, extract))

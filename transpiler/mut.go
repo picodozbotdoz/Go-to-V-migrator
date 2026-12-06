@@ -45,7 +45,8 @@ var stdMutMethods = map[string]bool{
 	"os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true, "os.File.Write": true,
 	"os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
 	"os.File.ReadAt": true, "os.File.WriteAt": true, "os.File.Truncate": true,
-	"io/fs.File.Read": true, "io/fs.File.Close": true, "os.Root.Close": true,
+	"runtime.Frames.Next": true,
+	"io/fs.File.Read":     true, "io/fs.File.Close": true, "os.Root.Close": true,
 }
 
 type paramInfo struct {
@@ -138,7 +139,7 @@ func (t *pkgT) analyzeMut() {
 				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
 			}
 			for i := 0; i < sig.Params().Len(); i++ {
-				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && t.prog.ifaceMethods[fobj.Name()])}
+				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || t.prog.foreignFuncValues[fobj] || (sig.Recv() != nil && t.prog.ifaceMethods[fobj.Name()])}
 			}
 			bodies = append(bodies, fd)
 		}

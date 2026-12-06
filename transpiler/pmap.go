@@ -117,9 +117,21 @@ func (p *Program) markRefMaps() {
 				}
 			}
 		}
+		for e, tv := range pk.Info.Types {
+			// anonymous interfaces (x.(interface{ M(ctx) })): their
+			// implementers' params must stay plain too
+			if _, ok := e.(*ast.InterfaceType); ok {
+				if it, ok := tv.Type.(*types.Interface); ok && it.IsMethodSet() {
+					for i := 0; i < it.NumMethods(); i++ {
+						p.ifaceMethods[it.Method(i).Name()] = true
+					}
+				}
+			}
+		}
 		if pk.Mode != modeTranslate {
 			continue
 		}
+		p.markForeignFuncValues(pk)
 		p.markLazyMaps(pk)
 		for _, tv := range pk.Info.Types {
 			walk(tv.Type)
@@ -495,7 +507,7 @@ func (t *pkgT) pmapMethodFunc(m *types.Func) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, ok := t.isPMap(named); !ok && !genericNonStructRecv(named) {
+	if _, ok := t.isPMap(named); !ok && !genericNonStructRecv(named) && !plainChanNamed(named) {
 		return "", false
 	}
 	return snake(named.Obj().Name()) + "_" + t.objName(m), true
@@ -804,4 +816,45 @@ func fixedVMap(tt types.Type) bool {
 		return true
 	}
 	return false
+}
+
+// markForeignFuncValues records package functions of other packages that
+// pk uses as values (run = proc.RunCommand): their V signature must keep
+// plain parameters, like funcs used as values in their own package.
+func (p *Program) markForeignFuncValues(pk *Package) {
+	if p.foreignFuncValues == nil {
+		p.foreignFuncValues = map[*types.Func]bool{}
+	}
+	for _, f := range pk.Files {
+		called := map[*ast.Ident]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				switch fn := ast.Unparen(c.Fun).(type) {
+				case *ast.Ident:
+					called[fn] = true
+				case *ast.SelectorExpr:
+					called[fn.Sel] = true
+				case *ast.IndexExpr:
+					if se, ok := fn.X.(*ast.SelectorExpr); ok {
+						called[se.Sel] = true
+					} else if id, ok := fn.X.(*ast.Ident); ok {
+						called[id] = true
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(f, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok || called[id] {
+				return true
+			}
+			if fo, ok := pk.Info.Uses[id].(*types.Func); ok && fo.Pkg() != nil && fo.Pkg() != pk.Types {
+				if sig, ok := fo.Type().(*types.Signature); ok && sig.Recv() == nil {
+					p.foreignFuncValues[fo] = true
+				}
+			}
+			return true
+		})
+	}
 }

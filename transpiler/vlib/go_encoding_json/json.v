@@ -1407,6 +1407,12 @@ mut:
 	disallow bool
 }
 
+// input_offset is Decoder.InputOffset (buf keeps every byte read, so pos is
+// the absolute offset).
+pub fn (d &Decoder) input_offset() i64 {
+	return i64(d.pos)
+}
+
 pub fn new_decoder(r go_io.Reader) &Decoder {
 	return &Decoder{
 		r: r

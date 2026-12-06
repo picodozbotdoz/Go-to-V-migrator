@@ -179,6 +179,9 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.ExprStmt:
 		t.emitExprStmt(s.X)
 	case *ast.AssignStmt:
+		if t.droppedShimFieldAssign(s) {
+			return
+		}
 		t.emitAssign(s)
 	case *ast.IncDecStmt:
 		if se, ok := ast.Unparen(s.X).(*ast.StarExpr); ok {
@@ -330,6 +333,11 @@ func (t *pkgT) resultZeros(sig *types.Signature) string {
 	r := sig.Results()
 	var zs []string
 	for i := 0; i < r.Len()-1; i++ {
+		if r.Len() > 2 && isErrorType(r.At(i).Type()) {
+			t.imports["go2v"] = true
+			zs = append(zs, "go2v.ErrV{}") // see resultString
+			continue
+		}
 		zs = append(zs, t.zeroValue(r.At(i).Type()))
 	}
 	return strings.Join(zs, ", ")
@@ -557,7 +565,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs)) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs) || t.anyPMapIndex(s.Lhs)) {
 			// V rejects derefs in parallel assignment, foreign globals must
 			// store through their setters, and call results cannot be
 			// assigned twice: go through temps
@@ -835,6 +843,19 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 				return true
 			}
 		}
+		if types.IsInterface(st.Elem()) {
+			// []any << xs: V's escape check rejects the array (or the
+			// struct holding it) as a stack value; push element-wise
+			it := t.tmp("ae")
+			src := t.expr(arg)
+			if src == target {
+				src += ".clone()" // append(xs, xs...)
+			}
+			t.p("for %s in %s {", it, src)
+			t.p("\t"+format, target, it)
+			t.p("}")
+			return true
+		}
 		t.p(format, target, t.expr(arg))
 		return true
 	}
@@ -1105,7 +1126,14 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 			t.p("%s := %s", strings.Join(tmps, ", "), rhs)
 			for i, v := range vals {
 				if tmps[i] != "_" {
-					t.emitStore(v, tmps[i])
+					val := tmps[i]
+					if lt := t.typeOf(v); lt != nil {
+						switch lt.Underlying().(type) {
+						case *types.Slice, *types.Map:
+							val = "unsafe { " + val + " }" // V: array2 = array1
+						}
+					}
+					t.emitStore(v, val)
 				}
 			}
 			return
@@ -1233,6 +1261,12 @@ func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, defi
 
 func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	ctx := t.fn
+	if ctx != nil && ctx.parent == nil && len(s.Results) == 1 && headerRefSig(ctx.sig) {
+		if _, isCall := ast.Unparen(s.Results[0]).(*ast.CallExpr); !isCall {
+			t.p("return unsafe { &%s }", t.expr(s.Results[0]))
+			return
+		}
+	}
 	if len(s.Results) == 1 && ctx != nil && !ctx.defersBeforeReturn && len(ctx.named) == 0 {
 		if c, ok := ast.Unparen(s.Results[0]).(*ast.CallExpr); ok && len(c.Args) == 1 {
 			if se, ok := c.Fun.(*ast.SelectorExpr); ok {
@@ -1290,12 +1324,22 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 				var tmps []string
 				for i, r := range s.Results {
 					tmp := t.tmp("rv")
-					t.p("%s := %s", tmp, t.valueExpr(r, ctx.named[i].Type(), false))
+					v := t.valueExpr(r, ctx.named[i].Type(), false)
+					switch ctx.named[i].Type().Underlying().(type) {
+					case *types.Slice, *types.Map:
+						if _, pm := t.isPMap(ctx.named[i].Type()); !pm && isIdentLike(v) {
+							v = "unsafe { " + v + " }" // V: cannot copy map
+						}
+					}
+					t.p("%s := %s", tmp, v)
 					tmps = append(tmps, tmp)
 				}
 				for i, l := range lhs {
-					if _, sl := ctx.named[i].Type().Underlying().(*types.Slice); sl {
-						tmps[i] = "unsafe { " + tmps[i] + " }" // V rejects array = array
+					switch ctx.named[i].Type().Underlying().(type) {
+					case *types.Slice, *types.Map:
+						if _, pm := t.isPMap(ctx.named[i].Type()); !pm {
+							tmps[i] = "unsafe { " + tmps[i] + " }" // V rejects array = array, map = map
+						}
 					}
 					t.emitStore(l, tmps[i])
 				}
@@ -1715,6 +1759,19 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			x = "(*" + x + ")[..]" // range over *[N]T walks the pointee
 		}
 	}
+	if _, isMap := xt.(*types.Map); isMap && isCompositeLitExpr(s.X) {
+		// `for k, mut v in {..}`: V's map literal is immutable; and
+		// `for v in T{..}` reads `T{` as the loop body
+		rl := t.tmp("rl")
+		t.p("mut %s := %s", rl, x)
+		x = rl
+	} else if !isCompositeLitExpr(s.X) && hasCompositeLit(s.X) {
+		// `for v in f(T{..})`: V's parser reads `T{` as the loop body
+		// (parentheses do not help); evaluate it first
+		rx := t.tmp("rx")
+		t.p("mut %s := %s", rx, x)
+		x = rx
+	}
 	var prologue []string
 	if kpro != "" {
 		prologue = append(prologue, kpro)
@@ -1740,8 +1797,22 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 				}
 			}
 		} else {
-			// integer range
-			t.p("%sfor %s in 0 .. %s {", lbl, k, x)
+			// integer range (a named int type: both bounds of that type)
+			lo := "0"
+			if _, named := t.typeOf(s.X).(*types.Named); named {
+				// V ranges only over plain integers: loop on an int and
+				// convert (k of the named type)
+				ri := t.tmp("ri")
+				if k != "_" {
+					prologue = append([]string{k + " := " + t.vType(t.typeOf(s.X)) + "(" + ri + ")"}, prologue...)
+				}
+				k, x = ri, "int("+x+")"
+			} else if tv := t.info.Types[s.X]; tv.Value != nil {
+				if vt := t.vType(tv.Type); vt != "int" && !isUntyped(tv.Type) {
+					lo = vt + "(0)"
+				}
+			}
+			t.p("%sfor %s in %s .. %s {", lbl, k, lo, x)
 		}
 	case *types.Slice, *types.Array:
 		if v == "_" {
@@ -2368,7 +2439,11 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 			mutArg = true // PMap operations take a mut receiver
 		}
 		if mutArg {
-			t.p("mut %s := %s", tmp, t.valueExpr(a, pt, false))
+			v := t.valueExpr(a, pt, false)
+			if _, isSl := at.Underlying().(*types.Slice); isSl && isIdentLike(v) {
+				v = "unsafe { " + v + " }" // V: `mut a2 := a1` wants clone; Go shares
+			}
+			t.p("mut %s := %s", tmp, v)
 		} else {
 			t.p("%s := %s", tmp, t.valueExpr(a, pt, false))
 		}
@@ -2547,7 +2622,13 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			if pre != "" {
 				prologue = append(prologue, pre)
 			}
-			head = t.expr(comm.Chan) + " <- " + val + " {"
+			chs := t.expr(comm.Chan)
+			if !isPlainIdent(chs) {
+				tmp := t.tmp("sc")
+				prologue = append(prologue, tmp+" := "+chs)
+				chs = tmp
+			}
+			head = chs + " <- " + val + " {"
 			// wake selects parked in go2v.sel_park
 			t.imports["go2v"] = true
 			armPre = "go2v.sel_notify()"
@@ -2691,7 +2772,7 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 			if _, isVar := t.info.Uses[id].(*types.Var); isVar {
 				// V double-derefs a `mut` interface param in a multi-return
 				t.imports["go2v"] = true
-				return "go2v.cp(" + t.expr(id) + ")"
+				return "go2v.cpi(" + t.expr(id) + ")"
 			}
 		}
 	}
@@ -3144,4 +3225,61 @@ func joinBalanced(xs []string, op string) string {
 	}
 	m := len(xs) / 2
 	return "(" + joinBalanced(xs[:m], op) + ")" + op + "(" + joinBalanced(xs[m:], op) + ")"
+}
+
+// anyPMapIndex reports a PMap element among lhs: its store is a set()
+// call, which cannot take part in a parallel assignment.
+func (t *pkgT) anyPMapIndex(lhs []ast.Expr) bool {
+	for _, l := range lhs {
+		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// droppedShimFields are fields of shim structs that go2v does not model
+// (HTTP/2 negotiation): plain assignments to them are dropped.
+var droppedShimFields = map[string]bool{
+	"net/http.Transport.TLSNextProto": true,
+}
+
+func (t *pkgT) droppedShimFieldAssign(s *ast.AssignStmt) bool {
+	if len(s.Lhs) != 1 || s.Tok != token.ASSIGN {
+		return false
+	}
+	se, ok := ast.Unparen(s.Lhs[0]).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	sel := t.info.Selections[se]
+	if sel == nil || sel.Kind() != types.FieldVal {
+		return false
+	}
+	rn, ok := derefType(sel.Recv()).(*types.Named)
+	if !ok || rn.Obj().Pkg() == nil {
+		return false
+	}
+	return droppedShimFields[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()+"."+se.Sel.Name]
+}
+
+func hasCompositeLit(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if _, ok := n.(*ast.CompositeLit); ok {
+			found = true
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
+func isCompositeLitExpr(e ast.Expr) bool {
+	_, ok := ast.Unparen(e).(*ast.CompositeLit)
+	return ok
 }

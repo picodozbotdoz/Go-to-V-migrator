@@ -208,8 +208,11 @@ type Program struct {
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface
+	shimMutImpl   map[*types.Func]bool // ifaceMethodMut: a shim implementer has a mut receiver
 	shimIfaces    map[string][]*types.Interface
-	shimIfMu      sync.Mutex
+	// foreignFuncValues: funcs used as values outside their package
+	foreignFuncValues map[*types.Func]bool
+	shimIfMu          sync.Mutex
 	// fieldClash: unexported struct fields renamed because an exported
 	// sibling snake-cases to the same V name (cobra's Args and args)
 	fieldClash map[*types.Var]string

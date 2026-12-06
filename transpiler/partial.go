@@ -63,6 +63,10 @@ func (t *pkgT) partialZeros(sig *types.Signature) string {
 	r := sig.Results()
 	var zs []string
 	for i := 0; i < r.Len()-1; i++ {
+		if r.Len() > 2 && isErrorType(r.At(i).Type()) {
+			zs = append(zs, "go2v.ErrV{}")
+			continue
+		}
 		zs = append(zs, fmt.Sprintf("go2v.partial_val(err, %d, %s)", i, t.zeroValue(r.At(i).Type())))
 	}
 	return strings.Join(zs, ", ")

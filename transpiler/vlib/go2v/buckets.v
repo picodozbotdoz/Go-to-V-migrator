@@ -267,7 +267,7 @@ pub fn zero_b0[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -284,7 +284,7 @@ pub fn zero_b1[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -301,7 +301,7 @@ pub fn zero_b2[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -318,7 +318,7 @@ pub fn zero_b3[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -335,7 +335,7 @@ pub fn zero_b4[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -352,7 +352,7 @@ pub fn zero_b5[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -369,7 +369,7 @@ pub fn zero_b6[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -386,7 +386,7 @@ pub fn zero_b7[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -403,7 +403,7 @@ pub fn zero_b8[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -420,7 +420,7 @@ pub fn zero_b9[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -437,7 +437,7 @@ pub fn zero_b10[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -454,7 +454,7 @@ pub fn zero_b11[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -471,7 +471,7 @@ pub fn zero_b12[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -488,7 +488,7 @@ pub fn zero_b13[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -505,7 +505,7 @@ pub fn zero_b14[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -522,7 +522,7 @@ pub fn zero_b15[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {

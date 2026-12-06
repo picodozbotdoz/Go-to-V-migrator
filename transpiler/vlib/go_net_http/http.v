@@ -208,6 +208,15 @@ pub mut:
 	path_values    map[string]string
 	pattern        string
 	get_body       fn () !go_io.ReadCloser = unsafe { nil }
+	tls            &TLSConnState = unsafe { nil } // go2v serves plain HTTP only
+}
+
+// TLSConnState stands in for tls.ConnectionState (never set).
+pub struct TLSConnState {
+pub:
+	version            u16
+	handshake_complete bool
+	server_name        string
 }
 
 pub fn no_body() go_io.ReadCloser {
@@ -277,7 +286,51 @@ pub fn (r &Request) referer() string {
 	return r.header.get('Referer')
 }
 
+// parse_form is Request.ParseForm: the URL query plus an urlencoded body.
+pub fn (r &Request) parse_form() ! {
+	if r.form.len > 0 {
+		return
+	}
+	mut f := map[string][]string{}
+	if r.url != unsafe { nil } {
+		q := go_net_url.parse_query(r.url.raw_query) or { go_net_url.Values(map[string][]string{}) }
+		for k, v in q {
+			f[k] = v.clone()
+		}
+	}
+	if r.method in ['POST', 'PUT', 'PATCH']
+		&& r.header.get('Content-Type').starts_with('application/x-www-form-urlencoded') {
+		data := go_io.read_all(r.body)!
+		q := go_net_url.parse_query(data.bytestr())!
+		for k, v in q {
+			mut cur := f[k] or { []string{} }
+			cur << v
+			f[k] = cur
+		}
+	}
+	unsafe {
+		mut p := r
+		p.form = go_net_url.Values(f)
+	}
+}
+
+// cookie is Request.Cookie.
+pub fn (r &Request) cookie(name string) !&Cookie {
+	cs := r.cookies()
+	for i in 0 .. cs.len {
+		if cs[i].name == name {
+			return cs[i]
+		}
+	}
+	return err_no_cookie
+}
+
 pub fn (r &Request) form_value(key string) string {
+	if v := r.form[key] {
+		if v.len > 0 {
+			return v[0]
+		}
+	}
 	q := r.url.query()
 	if v := q[key] {
 		if v.len > 0 {
@@ -946,6 +999,16 @@ pub mut:
 	dial_tls                fn (string, string) !go_net.Conn = unsafe { nil }
 	dial_tls_context        fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
 	protocols               &Protocols = unsafe { nil } // go2v speaks HTTP/1.1 only
+	tls_client_config       &TLSConfig = unsafe { nil }
+}
+
+// TLSConfig holds the tls.Config fields code sets on a Transport (the V
+// client does its own TLS; these are recorded, not acted on).
+pub struct TLSConfig {
+pub mut:
+	next_protos          []string
+	server_name          string
+	insecure_skip_verify bool
 }
 
 // Protocols is http.Protocols (recorded, not acted on: go2v is HTTP/1.1).

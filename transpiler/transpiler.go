@@ -113,6 +113,8 @@ type pkgT struct {
 	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
 	shimMutParm    map[types.Object]bool // params forced mut by a shim interface declaration
 	sigMut0        bool                  // sigString2: render the first param mut
+	promShimMut    map[*types.Func]bool  // promotedShimMut cache
+	sigNoNames     bool                  // sigString2: name params p<i>_ (unused; avoids import clashes)
 	derefdVal      map[types.Object]bool // receivers emitted as V mut values (not pointers)
 }
 
@@ -947,7 +949,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			seenM[u.ExplicitMethod(i).Name()] = true
 		}
 		for i := 0; i < u.NumEmbeddeds(); i++ {
-			if eu, ok := t.unmappedStdIface(u.EmbeddedType(i)); ok {
+			if eu, ok := t.unmappedStdIface(types.Unalias(u.EmbeddedType(i))); ok {
 				// no V declaration (io/fs.ReadFileFS): repeat its methods
 				for j := 0; j < eu.NumMethods(); j++ {
 					if m := eu.Method(j); !seenM[m.Name()] {
@@ -1049,13 +1051,21 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			}
 			msig := m.Type().(*types.Signature)
 			args := []string{"b.v"}
-			var ps []string
+			var ps, pre []string
 			for j := 0; j < msig.Params().Len(); j++ {
 				a := fmt.Sprintf("a%d", j)
-				args = append(args, a)
 				ps = append(ps, a+" "+t.vType(msig.Params().At(j).Type()))
+				if pv := msig.Params().At(j); t.mutParam[pv] && !t.copyParm[pv] {
+					// the free function mutates it (a map): pass a mut alias
+					pre = append(pre, "mut m"+a+" := unsafe { "+a+" }")
+					a = "mut m" + a
+				}
+				args = append(args, a)
 			}
 			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
+			for _, l := range pre {
+				t.p("	%s", l)
+			}
 			ret := "return "
 			if msig.Results().Len() == 0 {
 				ret = ""
@@ -1174,6 +1184,12 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 				}
 			}
 		}
+	}
+	if iface != nil && t.shimImplMut(m, iface) {
+		return true // time.Timer.stop is `mut t Timer` in the shim
+	}
+	if iface != nil && t.promotedShimMut(m, iface) {
+		return true // RealTicker embeds *time.Ticker: its stop forwarder is mut
 	}
 	for obj := range t.mutRecvMethods {
 		if obj.Name() != m.Name() {
@@ -1746,6 +1762,12 @@ func (t *pkgT) defineLine(obj types.Object, val string) string {
 				// the empty slice to the zero default
 				return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{}"
 			}
+		}
+		if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr && strings.HasPrefix(val, "&") && strings.HasSuffix(val, "}") && !strings.Contains(val, "\n") {
+			// &Box[&T]{v: &T{f: x}}: V 0.5.2's checker recurses on the
+			// nested literal (too many expr levels); assign in a second step
+			nm := t.objName(obj)
+			return "mut " + nm + " := &" + t.boxType(obj.Type()) + "{}\n" + nm + ".v = " + val
 		}
 		return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{v: " + val + "}"
 	}
@@ -2333,15 +2355,67 @@ func (t *pkgT) skippedStdMethod(m *types.Func) bool {
 		return true
 	}
 	// a shim struct type without the method (go_time.Time_.append_binary)
-	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim && !types.IsInterface(named) {
-		if _, mapped := stdTypes[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; !mapped {
-			return !shimHasMethod(pk.VMod, stripMod(t.vType(named)), t.objName(m))
+	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && (pk.Mode == modeShim || pk.Mode == modeMapped) && !types.IsInterface(named) {
+		key := named.Obj().Pkg().Path() + "." + named.Obj().Name()
+		if vt, mapped := stdTypes[key]; !mapped {
+			if pk.Mode == modeShim {
+				return !shimHasMethod(pk.VMod, stripMod(t.vType(named)), t.objName(m))
+			}
+		} else if _, tmpl := stdMethods[key+"."+m.Name()]; !tmpl {
+			// mapped onto a go2v type (os.File -> go2v.File) lacking it
+			vt = strings.TrimPrefix(vt, "&")
+			if i := strings.IndexByte(vt, '.'); i > 0 && vt[:i] == "go2v" && !strings.ContainsAny(vt, "[]") {
+				return !shimHasMethod("go2v", vt[i+1:], t.objName(m))
+			}
 		}
 	}
 	return false
 }
 
 var shimMethodCache = map[string]map[string]bool{}
+
+var shimMutMethodCache = map[string]map[string]bool{}
+
+// shimImplMut reports whether a non-interface type of a hand-written shim
+// package implements iface with a mut receiver for m.
+func (t *pkgT) shimImplMut(m *types.Func, iface *types.Interface) bool {
+	if t.prog.shimMutImpl == nil {
+		t.prog.shimMutImpl = map[*types.Func]bool{}
+	}
+	if r, ok := t.prog.shimMutImpl[m]; ok {
+		return r
+	}
+	res := false
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeShim || pk.Types == nil || res {
+			continue
+		}
+		ms := shimMutMethods(pk.VMod)
+		if len(ms) == 0 {
+			continue
+		}
+		sc := pk.Types.Scope()
+		for _, n := range sc.Names() {
+			tn, ok := sc.Lookup(n).(*types.TypeName)
+			if !ok || types.IsInterface(tn.Type()) {
+				continue
+			}
+			if !types.Implements(types.NewPointer(tn.Type()), iface) {
+				continue
+			}
+			saved := t.imports
+			t.imports = map[string]bool{} // (mut analysis runs before imports exist)
+			vn := stripMod(t.vType(tn.Type()))
+			t.imports = saved
+			if ms[vn+"."+t.objName(m)] {
+				res = true
+				break
+			}
+		}
+	}
+	t.prog.shimMutImpl[m] = res
+	return res
+}
 
 // shimHasMethod reports whether hand-written shim module vmod declares
 // method name on type tn.
@@ -2406,6 +2480,9 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 			continue
 		}
 		rt := t.vType(r.At(i).Type())
+		if n == 1 && headerRefSig(sig) {
+			rt = "&" + rt // like go_net_http.ResponseWriter.header
+		}
 		if n, ok := types.Unalias(r.At(i).Type()).(*types.Named); ok && !t.ifaceSig && sig.Recv() != nil {
 			if u, isFn := n.Underlying().(*types.Signature); isFn && !isIterSeq(n) {
 				// V never matches an interface method returning a fn alias
@@ -2495,7 +2572,7 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 		if i == 0 && mut0 {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param
 		}
-		if v.Name() != "" && v.Name() != "_" {
+		if v.Name() != "" && v.Name() != "_" && !t.sigNoNames {
 			pn := safeIdent(snake(v.Name()))
 			if modPrefixed(ty, pn) {
 				pn += "_" // `ast ast.Node`: the name would hide the module
@@ -2558,6 +2635,11 @@ func (t *pkgT) toError(v string, from types.Type) string {
 			// *T of a non-struct error type: box the value it points to
 			return "IError(" + box + "{v: unsafe { *(" + v + ") }})"
 		}
+	}
+	if _, isStruct := from.Underlying().(*types.Struct); isStruct && isIdentLike(v) && v != "err" {
+		// a for-in value: V's escape check wants an rvalue copy
+		t.imports["go2v"] = true
+		return "IError(go2v.cp(" + v + "))"
 	}
 	return "IError(" + v + ")"
 }
@@ -3118,6 +3200,13 @@ func (t *pkgT) unmappedStdIface(tt types.Type) (*types.Interface, bool) {
 		return nil, false
 	}
 	if _, mapped := stdTypes[n.Obj().Pkg().Path()+"."+n.Obj().Name()]; mapped {
+		switch n.Obj().Pkg().Path() + "." + n.Obj().Name() {
+		case "io/fs.FileInfo", "io/fs.DirEntry":
+			// mapped onto go2v structs: an embedding interface
+			// (sftp.FileInfoUidGid) repeats their methods
+			iu, ok := n.Underlying().(*types.Interface)
+			return iu, ok
+		}
 		return nil, false
 	}
 	pk := t.prog.byPath[n.Obj().Pkg().Path()]
@@ -3250,4 +3339,86 @@ func hasTopLabel(list []ast.Stmt) bool {
 		}
 	}
 	return false
+}
+
+// headerRefSig reports whether sig is a translated `Header() http.Header`
+// method: it returns &Header, like the shim's ResponseWriter.header, so the
+// type implements http.ResponseWriter and callers alias the map.
+func headerRefSig(sig *types.Signature) bool {
+	if sig.Recv() == nil || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+		return false
+	}
+	n, ok := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "net/http" || n.Obj().Name() != "Header" {
+		return false
+	}
+	rt := sig.Recv().Type()
+	if p, ok := rt.(*types.Pointer); ok {
+		rt = p.Elem()
+	}
+	if rn, ok := types.Unalias(rt).(*types.Named); ok && rn.Obj().Pkg() != nil && rn.Obj().Pkg().Path() == "net/http" && !types.IsInterface(rn) {
+		return false // the shim's own types (its ResponseWriter does return &Header)
+	}
+	obj, _, _ := types.LookupFieldOrMethod(sig.Recv().Type(), true, nil, "Header")
+	f, ok := obj.(*types.Func)
+	return ok && f.Type() == sig
+}
+
+// shimMutMethods lists "Type.method" of hand-written shim module vmod
+// declared with a mut receiver.
+func shimMutMethods(vmod string) map[string]bool {
+	ms, ok := shimMutMethodCache[vmod]
+	if !ok {
+		ms = map[string]bool{}
+		re := regexp.MustCompile(`(?m)^pub fn \(mut \w+ &?(\w+)\) (\w+)\(`)
+		ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
+		for _, e := range ents {
+			if b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name()); err == nil {
+				for _, x := range re.FindAllStringSubmatch(string(b), -1) {
+					ms[x[1]+"."+x[2]] = true
+				}
+			}
+		}
+		shimMutMethodCache[vmod] = ms
+	}
+	return ms
+}
+
+// promotedShimMut reports whether a type of this package implements iface
+// with method m promoted from an embedded shim type whose V method is mut
+// (the generated forwarder then takes a mut receiver).
+func (t *pkgT) promotedShimMut(m *types.Func, iface *types.Interface) bool {
+	if t.promShimMut == nil {
+		t.promShimMut = map[*types.Func]bool{}
+	}
+	if r, ok := t.promShimMut[m]; ok {
+		return r
+	}
+	t.promShimMut[m] = false // (recursion guard)
+	res := false
+	sc := t.pkg.Scope()
+	for _, n := range sc.Names() {
+		tn, ok := sc.Lookup(n).(*types.TypeName)
+		if !ok || types.IsInterface(tn.Type()) {
+			continue
+		}
+		if _, isStruct := tn.Type().Underlying().(*types.Struct); !isStruct {
+			continue
+		}
+		pt := types.NewPointer(tn.Type())
+		if !types.Implements(pt, iface) {
+			continue
+		}
+		obj, idx, _ := types.LookupFieldOrMethod(pt, true, t.pkg, m.Name())
+		f, ok := obj.(*types.Func)
+		if !ok || len(idx) < 2 || f.Pkg() == nil || t.isTranslated(f.Pkg().Path()) {
+			continue
+		}
+		if t.forwardMut(f) {
+			res = true
+			break
+		}
+	}
+	t.promShimMut[m] = res
+	return res
 }

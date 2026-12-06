@@ -25,9 +25,9 @@ func newIPNetConstraints(l []*net.IPNet) *ipConstraints {
 }
 
 func (ipc *ipConstraints) query(ip net.IP) (*net.IPNet, bool) {
-	for _, n := range ipc.nets {
-		if (len(n.IP) == net.IPv4len) == (len(ip) == net.IPv4len) && n.Contains(ip) {
-			return n, true
+	for i := range ipc.nets {
+		if (len(ipc.nets[i].IP) == net.IPv4len) == (len(ip) == net.IPv4len) && ipc.nets[i].Contains(ip) {
+			return ipc.nets[i], true
 		}
 	}
 	return nil, false

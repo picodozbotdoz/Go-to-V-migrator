@@ -2342,13 +2342,20 @@ pub fn map_of(k Type, e Type) Type {
 
 // type_assert is reflect.TypeAssert (Go 1.25): v's value as a T.
 pub fn type_assert[T](v Value) (T, bool) {
-	a := v.interface_()
-	if go2v.any_tix(a) == typeof[T]().idx {
-		return unsafe { (&go2v.Cell[T](go2v.ikey(a))).v }, true
-	}
-	$if T is $pointer {
-		return unsafe { nil }, false
+	$if T is $interface {
+		// an interface T (xml.Marshaler) is not checkable through the
+		// boxed type id: report a miss (the caller falls back)
+		z := unsafe { [1]T{} }
+		return unsafe { *(&T(voidptr(&z[0]))) }, false
 	} $else {
-		return T{}, false
+		a := v.interface_()
+		if go2v.any_tix(a) == typeof[T]().idx {
+			return unsafe { (&go2v.Cell[T](go2v.ikey(a))).v }, true
+		}
+		$if T is $pointer {
+			return unsafe { nil }, false
+		} $else {
+			return T{}, false
+		}
 	}
 }

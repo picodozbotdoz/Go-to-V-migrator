@@ -45,6 +45,8 @@ var stdTypes = map[string]string{
 	"fmt.Formatter":              "go2v.Formatter",
 	"fmt.GoStringer":             "go2v.GoStringer",
 	"runtime.Func":               "go2v.RuntimeFunc",
+	"runtime.Frames":             "go2v.RuntimeFrames",
+	"runtime.Frame":              "go2v.RuntimeFrame",
 	"runtime.Cleanup":            "go2v.RuntimeCleanup",
 	"sort.Interface":             "go2v.SortInterface",
 	"runtime/debug.BuildInfo":    "go2v.BuildInfo",
@@ -1018,8 +1020,8 @@ func (p *Program) anonIfaceOwner(it *types.Interface) *types.Package {
 // plainChanNamed: a named channel type without methods. V allows no
 // aliases of chan types, so such types are spelled out at every use.
 func plainChanNamed(n *types.Named) bool {
-	if n.Obj().Pkg() == nil || n.NumMethods() > 0 {
-		return false
+	if n.Obj().Pkg() == nil {
+		return false // (methods become free functions: pmapMethodFunc)
 	}
 	_, ok := n.Underlying().(*types.Chan)
 	return ok

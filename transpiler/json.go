@@ -1051,17 +1051,32 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		return
 	case isNamedFrom(tt, "time", "Time"):
 		w.p("if %s.kind == .string_ {", j)
-		w.p("\t%s = go_time.parse(go_time.rfc3339, %s.s) or { st.set_err(err); %s }", lv, j, lv)
+		w.p("\tif tpv_ := go_time.parse(go_time.rfc3339, %s.s) {\n\t\t%s = tpv_\n\t} else {\n\t\tst.set_err(err)\n\t}", j, lv)
 		w.p("} else if %s.kind != .null { st.type_err(%s, %s) }", j, j, tn)
 		return
 	}
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
+		// call renders lv.m(arg), or the free function standing in for a
+		// method of a named map type kept as a PMap
+		call := func(m *types.Func, arg string) string {
+			if fname, ok := t.pmapMethodFunc(m); ok {
+				if m.Pkg() != t.pkg {
+					fname = t.modRef(m.Pkg()) + "." + fname
+				}
+				r := lv
+				if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
+					r = "&" + lv
+				}
+				return fname + "(" + r + ", " + arg + ")"
+			}
+			return lv + "." + t.objName(m) + "(" + arg + ")"
+		}
 		if m, ok := jsonMethod(tt, "UnmarshalJSON", 1, 1); ok && t.isTranslatedObj(m) {
-			w.p("%s.%s(%s.raw().bytes()) or { st.set_err(err) }", lv, t.objName(m), j)
+			w.p("%s or { st.set_err(err) }", call(m, j+".raw().bytes()"))
 			return
 		}
 		if m, ok := jsonMethod(tt, "UnmarshalText", 1, 1); ok && t.isTranslatedObj(m) {
-			w.p("if %s.kind == .string_ { %s.%s(%s.s.bytes()) or { st.set_err(err) } } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, t.objName(m), j, j, j, tn)
+			w.p("if %s.kind == .string_ { %s or { st.set_err(err) } } else if %s.kind != .null { st.type_err(%s, %s) }", j, call(m, j+".s.bytes()"), j, j, tn)
 			return
 		}
 	}

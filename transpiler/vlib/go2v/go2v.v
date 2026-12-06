@@ -1897,6 +1897,20 @@ pub fn search(n int, f fn (int) bool) int {
 	return i
 }
 
+// search_sorted mirrors sort.SearchStrings/SearchInts/SearchFloat64s.
+pub fn search_sorted[T](a []T, x T) int {
+	mut i, mut j := 0, a.len
+	for i < j {
+		h := int(u32(i + j) >> 1)
+		if a[h] < x {
+			i = h + 1
+		} else {
+			j = h
+		}
+	}
+	return i
+}
+
 // is_graphic approximates unicode.IsGraphic.
 pub fn is_graphic(r rune) bool {
 	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
@@ -1934,6 +1948,14 @@ pub fn new_buffer_string(s string) &strings.Builder {
 // cp returns a copy of x (an rvalue), so boxing it does not move x to the heap.
 @[inline]
 pub fn cp[T](x T) T {
+	return x
+}
+
+// cpi is cp for interface values: V 0.5.2 checks every struct instance of
+// a generic fn against an interface instance's T (`X doesn't implement
+// context.Context` at 1:1), so interfaces get their own fn.
+@[inline]
+pub fn cpi[T](x T) T {
 	return x
 }
 
@@ -3130,6 +3152,16 @@ pub fn (mut b Go2vPtrBoxBuilder) write_string(s string) !int {
 	return s.len
 }
 
+pub fn (mut b Go2vPtrBoxBuilder) write_byte(c u8) ! {
+	b.p.write_u8(c)
+}
+
+pub fn (mut b Go2vPtrBoxBuilder) write_rune(r rune) !int {
+	s := r.str()
+	b.p.write_string(s)
+	return s.len
+}
+
 pub fn (b Go2vPtrBoxBuilder) str() string {
 	return b.p.bytestr()
 }
@@ -3519,6 +3551,25 @@ pub fn any_of[T](x T) Any {
 	return Any(x)
 }
 
+// any_is is `x.(T)`'s ok for a type parameter T (an interface T matches
+// any non-nil value: go2v cannot check method sets at run time).
+pub fn any_is[T](x Any) bool {
+	$if T is $interface {
+		return x !is Nil
+	} $else {
+		return any_tix(x) == typeof[T]().idx
+	}
+}
+
+// any_as is `x.(T)` for a type parameter T (after any_is).
+pub fn any_as[T](x Any) T {
+	$if T is $interface {
+		return unsafe { *(&T(voidptr(&x))) } // exact for T == Any
+	} $else {
+		return unsafe { *(&T(ikey(x))) }
+	}
+}
+
 // dup heap-copies x behind a voidptr (sized by T: V sizes a generic-typed
 // local by its last instance).
 pub fn dup[T](x T) voidptr {
@@ -3606,7 +3657,7 @@ pub fn zero[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -3722,6 +3773,20 @@ pub fn (r &Root) remove(name string) ! {
 		return
 	}
 	os.rm(p) or { return error('unlinkat ${name}: no such file or directory') }
+}
+
+pub fn (r &Root) open_root(name string) !&Root {
+	return open_root(r.path('openat', name)!)
+}
+
+pub fn (r &Root) chmod(name string, mode u32) ! {
+	os.chmod(r.path('chmodat', name)!, int(mode & 0o7777)) or {
+		return error('chmodat ${name}: no such file or directory')
+	}
+}
+
+pub fn (r &Root) remove_all(name string) ! {
+	os.rmdir_all(r.path('unlinkat', name)!) or {}
 }
 
 pub fn (r &Root) rename(oldname string, newname string) ! {
@@ -4079,7 +4144,7 @@ pub interface FmtState {
 	write(p []u8) !int
 	width() (int, bool)
 	precision() (int, bool)
-	flag(c int) bool
+	flag_(c int) bool
 }
 
 // Formatter is fmt.Formatter.
@@ -4096,7 +4161,7 @@ pub interface GoStringer {
 pub fn fmt_format_string(state FmtState, verb rune) string {
 	mut s := '%'
 	for c in '+-# 0' {
-		if state.flag(int(c)) {
+		if state.flag_(int(c)) {
 			s += c.ascii_str()
 		}
 	}
@@ -4278,4 +4343,131 @@ pub fn (e &LinkError) code() int {
 
 pub fn (e &LinkError) unwrap() IError {
 	return e.err_
+}
+
+// to_valid_utf8 is strings.ToValidUTF8: each run of invalid bytes becomes
+// one copy of rep.
+pub fn to_valid_utf8(s string, rep string) string {
+	mut b := strings.new_builder(s.len)
+	mut invalid := false
+	mut i := 0
+	for i < s.len {
+		c := s[i]
+		if c < 0x80 {
+			i++
+			invalid = false
+			b.write_u8(c)
+			continue
+		}
+		n := utf8_char_len(c)
+		if n > 1 && i + n <= s.len && utf8_valid_seq(s[i..i + n]) {
+			b.write_string(s[i..i + n])
+			i += n
+			invalid = false
+			continue
+		}
+		i++
+		if !invalid {
+			invalid = true
+			b.write_string(rep)
+		}
+	}
+	return b.str()
+}
+
+fn utf8_valid_seq(seq string) bool {
+	n := seq.len
+	mut r := u32(0)
+	match n {
+		2 { r = u32(seq[0] & 0x1f) }
+		3 { r = u32(seq[0] & 0x0f) }
+		4 { r = u32(seq[0] & 0x07) }
+		else { return false }
+	}
+	for j in 1 .. n {
+		if seq[j] & 0xc0 != 0x80 {
+			return false
+		}
+		r = (r << 6) | u32(seq[j] & 0x3f)
+	}
+	mins := [u32(0), 0, 0x80, 0x800, 0x10000]
+	return r >= mins[n] && r <= 0x10ffff && !(r >= 0xd800 && r <= 0xdfff)
+}
+
+// RuntimeFrame is runtime.Frame; go2v keeps no symbol table, so frames
+// carry no names.
+pub struct RuntimeFrame {
+pub mut:
+	pc       usize
+	function string
+	file     string
+	line     int
+	entry    usize
+}
+
+pub struct RuntimeFrames {
+mut:
+	pcs []usize
+	i   int
+}
+
+pub fn callers_frames(pcs []usize) &RuntimeFrames {
+	return &RuntimeFrames{
+		pcs: pcs
+	}
+}
+
+// next is Frames.Next: one nameless frame per pc.
+pub fn (mut f RuntimeFrames) next() (RuntimeFrame, bool) {
+	if f.i >= f.pcs.len {
+		return RuntimeFrame{}, false
+	}
+	pc := f.pcs[f.i]
+	f.i++
+	return RuntimeFrame{
+		pc: pc
+	}, f.i < f.pcs.len
+}
+
+// maps_equal is maps.Equal.
+// pmap_to_map copies m into a plain V map (a free fn: V instantiates
+// every method of each PMap instance, and map[Point]V has no cgen) (for hand-written shim parameters).
+pub fn pmap_to_map[K, V](m &PMap[K, V]) map[K]V {
+	mut out := map[K]V{}
+	if isnil(m) {
+		return out
+	}
+	for p, k in m.keys {
+		out[k] = m.vals[p] or { continue }
+	}
+	return out
+}
+
+// pmaps_equal is maps.Equal over PMaps (entries share mkey strings).
+pub fn pmaps_equal[K, V](a &PMap[K, V], b &PMap[K, V]) bool {
+	if a.len() != b.len() {
+		return false
+	}
+	if a.len() == 0 {
+		return true
+	}
+	for p, v in a.vals {
+		w := b.vals[p] or { return false }
+		if v != w {
+			return false
+		}
+	}
+	return true
+}
+
+pub fn maps_equal[K, V](a map[K]V, b map[K]V) bool {
+	if a.len != b.len {
+		return false
+	}
+	for k, v in a {
+		if k !in b || b[k] != v {
+			return false
+		}
+	}
+	return true
 }

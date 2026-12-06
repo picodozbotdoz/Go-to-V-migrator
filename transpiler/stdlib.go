@@ -123,6 +123,15 @@ var stdFuncs = map[string]string{
 	"bytes.NewBuffer":                  "go2v.new_buffer($0)",
 	"strings.LastIndexAny":             "go2v.last_index_any($0, $1)",
 	"sort.Search":                      "go2v.search($0, $1)",
+	"sort.SearchStrings":               "go2v.search_sorted($0, $1)",
+	"sort.SearchInts":                  "go2v.search_sorted($0, $1)",
+	"sort.SearchFloat64s":              "go2v.search_sorted($0, $1)",
+	"strings.Clone":                    "$0.clone()",
+	"strings.ToValidUTF8":              "go2v.to_valid_utf8($0, $1)",
+	"os.IsPathSeparator":               "($0 == u8(47))",
+	"os.DirFS":                         "go2v.EmbedFS{root: $0}",
+	"os.Truncate":                      "os.truncate($0, u64($1))",
+	"os.Chtimes":                       "os.utime($0, $1.unix(), $2.unix())",
 	"io/fs.ValidPath":                  "go2v.fs_valid_path($0)",
 	"io/fs.Glob":                       "$0.glob($1)",
 	"sort.Find":                        "go2v.sort_find($0, $1)",
@@ -140,6 +149,8 @@ var stdFuncs = map[string]string{
 	"fmt.Sscanln":                      "go2v.scan_unsupported()",
 	"runtime.Stack":                    "go2v.runtime_stack($0, $1)",
 	"runtime.Callers":                  "go2v.callers($0, $1)",
+	"runtime.CallersFrames":            "go2v.callers_frames($0)",
+	"maps.Equal":                       "go2v.maps_equal($0, $1)",
 	"runtime.KeepAlive":                "go2v.keep_alive($0)",
 	"runtime.Goexit":                   "go2v.goexit()",
 	"runtime.GOMAXPROCS":               "go2v.gomaxprocs($0)",
@@ -418,6 +429,14 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 				}
 			}
 		}
+		if path := t.promotedBuilderPath(t.typeOf(c.Args[0])); path != "" {
+			// Write promoted from an embedded strings.Builder
+			w0 := c.Args[0]
+			if u, ok := ast.Unparen(w0).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				w0 = u.X
+			}
+			return t.expr(w0) + path + ".write_string(" + s + ")", true
+		}
 		// any other io.Writer (an *os.File, a shim or translated type, an
 		// interface value): call its Write
 		if _, isCall := ast.Unparen(c.Args[0]).(*ast.CallExpr); isCall {
@@ -430,6 +449,20 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			w0 = u.X // Fprintf(&b, ...): V auto-references the receiver
 		}
 		return t.expr(w0) + ".write((" + s + ").bytes()) or { 0 }", true
+	case "errors.AsType":
+		if tu, ok := t.typeOf(c).(*types.Tuple); ok && tu.Len() == 2 {
+			if n, ok := tu.At(0).Type().(*types.Named); ok && t.needsErrBox(n) {
+				if box, ok := t.errBoxOf(n); ok {
+					t.imports["go_errors"] = true
+					return "go_errors.as_type_box[" + box + ", " + t.vType(n) + "](" + t.expr(c.Args[0]) + ")", true
+				}
+			}
+		}
+	case "maps.Equal":
+		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
+			t.imports["go2v"] = true
+			return "go2v.pmaps_equal(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
+		}
 	case "slices.Contains", "slices.Index":
 		// identity semantics for pointers and interfaces (V == compares pointees)
 		st, _ := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
@@ -757,6 +790,7 @@ var stdMethods = map[string]string{
 	"log.Logger.Prefix":                      "$r.prefix()",
 	"log.Logger.Flags":                       "$r.flags()",
 	"runtime.Func.Name":                      "$r.name",
+	"runtime.Frames.Next":                    "$r.next()",
 	"bytes.Buffer.WriteTo":                   "go_bytes.builder_write_to(mut $v, $0)",
 	"bytes.Buffer.ReadFrom":                  "go_bytes.builder_read_from(mut $v, $0)",
 	"bytes.Buffer.ReadString":                "go_bytes.builder_read_string(mut $v, $0)",
@@ -813,7 +847,7 @@ var stdMethods = map[string]string{
 	"fmt.State.Write":              "$r.write($0)",
 	"fmt.State.Width":              "$r.width()",
 	"fmt.State.Precision":          "$r.precision()",
-	"fmt.State.Flag":               "$r.flag($0)",
+	"fmt.State.Flag":               "$r.flag_($0)",
 	"os.File.Close":                "$r.close()",
 	"os.File.Sync":                 "$r.sync()",
 	"os.File.Chmod":                "$r.chmod(u32($0))",
@@ -928,8 +962,8 @@ var stdResultFuncs = map[string]bool{
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "io/fs.WalkDir": true, "fmt.Fscanln": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true, "os.Chmod": true, "os.Executable": true,
-	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "encoding/xml.Unmarshal": true, "encoding/xml.Marshal": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
-	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true, "os.File.ReadAt": true, "os.File.ReadDir": true, "io/fs.Glob": true, "os.File.WriteAt": true, "os.File.Truncate": true,
+	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "encoding/xml.Unmarshal": true, "encoding/xml.Marshal": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.OpenRoot": true, "os.Root.Chmod": true, "os.Root.RemoveAll": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true, "os.File.ReadAt": true, "os.File.ReadDir": true, "os.Truncate": true, "os.Chtimes": true, "io/fs.Glob": true, "os.File.WriteAt": true, "os.File.Truncate": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }
 
@@ -1255,6 +1289,23 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 			)
 			return okv, true
 		}
+		if p, ok := tt.(*types.Pointer); ok {
+			if n, ok := p.Elem().(*types.Named); ok && t.needsErrBox(n) {
+				if box, ok := t.errBoxOf(p.Elem()); ok {
+					// *T of a boxed non-struct error: V holds the value in
+					// its ErrBox; point at a copy
+					t.pre = append(t.pre,
+						v+" := go_errors.as_["+box+"]("+errArg(0)+")",
+						okv+" := "+v+" != none",
+						"if "+okv+" {",
+						tgtS+" = go2v.new_val["+t.vType(n)+"](("+v+" or { "+box+"{} }).v)",
+						"}",
+					)
+					t.imports["go2v"] = true
+					return okv, true
+				}
+			}
+		}
 		// pointer to struct error type: walk the tree for that dynamic type
 		t.pre = append(t.pre,
 			v+" := go_errors.as_["+t.vType(tt)+"]("+errArg(0)+")",
@@ -1367,4 +1418,36 @@ func tpMapCore(tp *types.TypeParam) *types.Map {
 		}
 	}
 	return nil
+}
+
+// promotedBuilderPath returns ".field.field" when type wt gets its Write
+// method from an embedded strings.Builder or bytes.Buffer, else "".
+func (t *pkgT) promotedBuilderPath(wt types.Type) string {
+	if wt == nil {
+		return ""
+	}
+	obj, idx, _ := types.LookupFieldOrMethod(wt, true, nil, "Write")
+	m, ok := obj.(*types.Func)
+	if !ok || len(idx) < 2 {
+		return ""
+	}
+	rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named)
+	if !ok || rn.Obj().Pkg() == nil {
+		return ""
+	}
+	if k := rn.Obj().Pkg().Path() + "." + rn.Obj().Name(); k != "strings.Builder" && k != "bytes.Buffer" {
+		return ""
+	}
+	path := ""
+	cur := wt
+	for _, d := range idx[:len(idx)-1] {
+		st, ok := derefType(cur).Underlying().(*types.Struct)
+		if !ok || d >= st.NumFields() {
+			return ""
+		}
+		f := st.Field(d)
+		path += "." + t.fieldVName(f)
+		cur = f.Type()
+	}
+	return path
 }

@@ -278,8 +278,26 @@ func (t *pkgT) nameMethods(named *types.Named) {
 		}
 		return ms[i].Exported() && !ms[j].Exported()
 	})
+	// promoted methods (sftp.Client gets Close from an embedded conn) keep
+	// their V name: an unexported method snaking to it (close) moves aside
+	promoted := map[string]bool{}
+	if _, isStruct := named.Underlying().(*types.Struct); isStruct {
+		declared := map[string]bool{}
+		for _, m := range ms {
+			declared[m.Name()] = true
+		}
+		mset := types.NewMethodSet(types.NewPointer(named))
+		for i := 0; i < mset.Len(); i++ {
+			if sel := mset.At(i); len(sel.Index()) > 1 && !declared[sel.Obj().Name()] {
+				promoted[safeIdent(snake(sel.Obj().Name()))] = true
+			}
+		}
+	}
 	for _, m := range ms {
 		nm := safeIdent(snake(m.Name()))
+		if !m.Exported() && promoted[nm] {
+			nm += "_"
+		}
 		if m.Name() == "Error" && implErr {
 			nm = "msg"
 		} else if m.Name() == "String" && isStringMethod(m) {
