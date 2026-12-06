@@ -1242,6 +1242,13 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 	case token.SHL, token.SHR:
 		// V requires matching widths for shift counts in some cases
 		r = t.expr(x.Y)
+		if t.info.Types[x.X].Value != nil && t.info.Types[x].Value == nil {
+			// 1 << n: V types the literal by the count (u8 n: 1<<8 == 0);
+			// Go gives it the shift expression's type
+			if b, ok := t.typeOf(x).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+				l = t.vType(t.typeOf(x)) + "(" + l + ")"
+			}
+		}
 		if tv := t.info.Types[x.Y]; tv.Value != nil {
 			r = tv.Value.ExactString()
 		} else if _, named := t.typeOf(x.Y).(*types.Named); named {
