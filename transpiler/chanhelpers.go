@@ -317,11 +317,10 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 		case a.send:
 			t.p("if %s < 0 {", sel)
 			t.ind++
-			if _, isSl := t.typeOf(a.cc.Comm.(*ast.SendStmt).Chan).Underlying().(*types.Chan).Elem().Underlying().(*types.Slice); isSl {
-				t.p("st := %s.try_push(&%s)", a.ch, a.sv) // V wants &sv for array elements
-			} else {
-				t.p("st := %s.try_push(%s)", a.ch, a.sv)
-			}
+			// explicit: V's own autoref of sv is wrong inside closures
+			// that sit in struct literals (`&(voidptr)sv`) and for array
+			// elements
+			t.p("st := %s.try_push(unsafe { voidptr(&%s) })", a.ch, a.sv)
 			t.p("if st == .success { %s = %d; go2v.sel_notify() } else if st == .closed { panic('send on closed channel') }", sel, i)
 			t.ind--
 			t.p("}")

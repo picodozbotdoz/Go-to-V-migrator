@@ -86,7 +86,7 @@ pub fn (h Header) get(key string) string {
 	return vs[0]
 }
 
-pub fn (h Header) values(key string) []string {
+pub fn (h Header) values_(key string) []string {
 	return h[canonical_header_key(key)] or { []string{} }
 }
 

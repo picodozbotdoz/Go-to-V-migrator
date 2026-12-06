@@ -535,6 +535,12 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				return
 			}
 		}
+		if !define && len(s.Rhs) == 1 && len(s.Lhs) > 1 {
+			// v, ok = f() with an interface v and a concrete result
+			if tu, ok := t.typeOf(s.Rhs[0]).(*types.Tuple); ok && tu.Len() == len(s.Lhs) && t.ifaceResultStore(s.Lhs, s.Rhs[0], t.expr(s.Rhs[0]), false) {
+				return
+			}
+		}
 		if !define && len(s.Rhs) == 1 && len(s.Lhs) > 1 && t.anyDeref(s.Lhs) {
 			t.emitTupleAssign(s.Lhs, t.expr(s.Rhs[0]), false) // *p, b = f()
 			return
@@ -938,7 +944,14 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 	if st := t.typeOf(r.X); true {
 		cond := t.ifaceTest(x, st, ty)
 		t.assignOrDefine(s.Lhs[1], cond, define)
-		t.assignOrDefine(s.Lhs[0], "if "+cond+" { "+t.ifaceExtract(x, st, ty)+" } else { "+t.zeroValue(ty)+" }", define)
+		ext := t.ifaceExtract(x, st, ty)
+		if strings.HasPrefix(ext, "go2v.any_as[") {
+			// an if-expression's type is fixed by the first instance of a
+			// generic fn; a call result is not
+			t.assignOrDefine(s.Lhs[0], "go2v.any_as_or"+strings.TrimPrefix(ext, "go2v.any_as"), define)
+			return
+		}
+		t.assignOrDefine(s.Lhs[0], "if "+cond+" { "+ext+" } else { "+t.zeroValue(ty)+" }", define)
 		return
 	}
 	tyName := t.matchTypeName(ty)
@@ -1239,7 +1252,7 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 // stores the raw pointer and lists it among the interface's variants.
 func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, define bool) bool {
 	tu, ok := t.typeOf(call).(*types.Tuple)
-	if ok && len(vals) > 1 && len(vals) == tu.Len()-1 && !define {
+	if ok && len(vals) > 1 && (len(vals) == tu.Len()-1 || len(vals) == tu.Len()) && !define {
 		// r.a, r.b = os.Pipe(): concrete results into interface targets
 		conv := false
 		for i, v := range vals {
@@ -1792,7 +1805,9 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			x = "(*" + x + ")[..]" // range over *[N]T walks the pointee
 		}
 	}
-	if _, isMap := xt.(*types.Map); isMap && isCompositeLitExpr(s.X) {
+	if _, isMap := xt.(*types.Map); (isMap || strings.Contains(x, "fn (")) && isCompositeLitExpr(s.X) {
+		// (a literal of closures: V drops the `;` after a void closure's
+		// last call when the literal is the range operand)
 		// `for k, mut v in {..}`: V's map literal is immutable; and
 		// `for v in T{..}` reads `T{` as the loop body
 		rl := t.tmp("rl")

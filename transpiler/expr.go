@@ -437,6 +437,9 @@ func (t *pkgT) expr(e ast.Expr) string {
 		if s, ok := t.boolMapLitIndex(x); ok {
 			return s
 		}
+		if tp, ok := t.tpFieldOperand(x.X); ok {
+			return "go2v.sb_at[" + t.vType(tp) + "](" + t.expr(x.X) + ", " + t.lenArg(x.Index) + ")"
+		}
 		if tv := t.info.Types[x.X]; tv.Type != nil {
 			if _, isSig := tv.Type.(*types.Signature); isSig {
 				// generic instantiation f[T]
@@ -510,6 +513,16 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return t.explicitInst(x.X)
 	case *ast.SliceExpr:
+		if tp, ok := t.tpFieldOperand(x.X); ok && !x.Slice3 {
+			lo, hi := "0", "-1"
+			if x.Low != nil {
+				lo = t.lenArg(x.Low)
+			}
+			if x.High != nil {
+				hi = t.lenArg(x.High)
+			}
+			return "go2v.sb_slice[" + t.vType(tp) + "](" + t.expr(x.X) + ", " + lo + ", " + hi + ")"
+		}
 		if se, ok := ast.Unparen(x.X).(*ast.StarExpr); ok && isArrayPtr(t.typeOf(se.X)) {
 			cp := *x
 			cp.X = se.X
@@ -1786,6 +1799,13 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 					if (named && srcSpelled != dstSpelled) || (!named && dstSpelled && !srcSpelled) {
 						s = "(" + s + ").map(fn (e " + from + ") " + to + " { return e })"
 					}
+				}
+			}
+			if id, ok := ast.Unparen(a).(*ast.Ident); ok {
+				if v, ok := t.info.Uses[id].(*types.Var); ok && t.mut[v] && t.fn != nil && t.fn.sig != nil && t.isParamOf(v, t.fn.sig) {
+					// `...p` of a mut []T param: V spreads the param's
+					// pointer (`_t.len` on an array*)
+					s = "unsafe { " + s + "[..] }"
 				}
 			}
 			s = "..." + s
@@ -3436,17 +3456,18 @@ func dedupe(xs []string) []string {
 // top-level function and returns a closure that only forwards to it: V
 // renders types inside a generic closure (interface casts, multi-return
 // structs, struct literals) with its first instance's type arguments,
-// while generic function calls are instantiated per instance. Closures
-// with mut captures keep their body (their copies must persist).
+// while generic function calls are instantiated per instance.
 func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []string, params, res, body string) string {
 	if len(t.duckLetters) > 0 || len(caps) < len(objs) || len(caps) > len(objs)+1 {
 		return "" // (one extra: the dummy capture of capture-less closures)
 	}
 	var hps, args []string
 	for i, c := range caps[:len(objs)] {
-		if strings.HasPrefix(c, "mut ") || t.boxed[objs[i]] {
+		if t.boxed[objs[i]] {
 			return ""
 		}
+		// a mut capture goes in as a mut param: the closure's own copy
+		// still holds the state between calls
 		hps = append(hps, c+" "+t.vType(objs[i].Type()))
 		args = append(args, c)
 	}
@@ -3774,3 +3795,43 @@ func (t *pkgT) promotedFromShim(sel *types.Selection) bool {
 
 // cellAddrRe matches `&x.v`, the address of a boxed local's value.
 var cellAddrRe = regexp.MustCompile(`^&(\w+)\.v$`)
+
+// tpFieldOperand: a struct field typed by a type parameter whose type set
+// is strings and byte slices (`data T` with T ~string|~[]byte). V types
+// such a field by the first instance inside the generic struct's methods,
+// so Iterator[[]u8] indexed it with string_at: go through generic fns.
+func (t *pkgT) tpFieldOperand(x ast.Expr) (*types.TypeParam, bool) {
+	se, ok := ast.Unparen(x).(*ast.SelectorExpr)
+	if !ok {
+		return nil, false
+	}
+	if sel := t.info.Selections[se]; sel == nil || sel.Kind() != types.FieldVal {
+		return nil, false
+	}
+	tp, ok := t.typeOf(x).(*types.TypeParam)
+	if !ok {
+		return nil, false
+	}
+	it, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return nil, false
+	}
+	str, bs := false, false
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		u, ok := it.EmbeddedType(i).(*types.Union)
+		if !ok {
+			continue
+		}
+		for j := 0; j < u.Len(); j++ {
+			switch tu := u.Term(j).Type().Underlying().(type) {
+			case *types.Basic:
+				str = str || tu.Info()&types.IsString != 0
+			case *types.Slice:
+				if b, ok := tu.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+					bs = true
+				}
+			}
+		}
+	}
+	return tp, str && bs
+}

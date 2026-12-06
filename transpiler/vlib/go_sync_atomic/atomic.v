@@ -11,6 +11,11 @@ mut:
 	p &T = unsafe { nil }
 }
 
+// str: V's auto str for `&T` with an array T derefs a string (bad C)
+pub fn (p &Pointer[T]) str() string {
+	return '{{} ' + if isnil(p.p) { 'nil' } else { '0x' + u64(unsafe { voidptr(p.p) }).hex() } + '}'
+}
+
 pub fn (mut a Pointer[T]) load() &T {
 	a.m.lock()
 	defer {

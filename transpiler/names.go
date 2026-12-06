@@ -306,6 +306,8 @@ func (t *pkgT) nameMethods(named *types.Named) {
 			nm = "string_" // V's str() must be `() string`
 		} else if vSpecialMethod[nm] {
 			nm += "_" // Go Str(x)/Msg(x)/Code(): V reserves these signatures
+		} else if (nm == "keys" || nm == "values") && isMap(named) {
+			nm += "_" // V resolves h.values() to the builtin map method
 		} else if nm == "clone" && isMapOrSlice(named) {
 			nm += "_" // V's cgen calls the builtin map/array clone instead
 		}
@@ -734,6 +736,11 @@ func (t *pkgT) calledMethodNames() map[string]bool {
 		}
 	}
 	return t.callMNames
+}
+
+func isMap(n *types.Named) bool {
+	_, ok := n.Underlying().(*types.Map)
+	return ok
 }
 
 func isMapOrSlice(n *types.Named) bool {

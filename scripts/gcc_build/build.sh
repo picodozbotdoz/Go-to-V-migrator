@@ -45,6 +45,7 @@ for f in out.h out_*.c; do echo "$f $(stat -c %Y $f)"; done > $T/mtimes.before
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
 python3 $S/dedupunion.py out.h
+python3 $S/fnalias.py out.h out_*.c
 # TYPEIDX=1 turns V's remaining type_idx() if-chains into tables. Off by
 # default: go2v's own code reads the type index of an any through
 # go2v.any_tix, so only calls in V's runtime are left

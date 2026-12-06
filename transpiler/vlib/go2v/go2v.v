@@ -164,6 +164,13 @@ pub mut:
 	vals map[string]V
 }
 
+// == stands in for V's generated struct eq, which compares the key maps
+// and breaks in C for fixed-array keys (map_eq of [N]T values). Go maps
+// are not comparable; an Any holding one only compares here, by key set.
+pub fn (a PMap[K, V]) == (b PMap[K, V]) bool {
+	return a.keys.len == b.keys.len && a.keys.keys() == b.keys.keys()
+}
+
 // clone is maps.Clone on a PMap (a nil map stays nil).
 pub fn (m &PMap[K, V]) clone() &PMap[K, V] {
 	if isnil(m) {
@@ -1967,15 +1974,21 @@ pub fn unbox_str[I, T](x I) T {
 
 // same is Go == on a comparable type parameter: identity for pointers and
 // interfaces (V would compare pointees), value equality otherwise.
+fn same_iface[T](a T, b T) bool {
+	return a.type_idx() == b.type_idx() && iface_id[T](a) == iface_id[T](b)
+}
+
 pub fn same[T](pa voidptr, pb voidptr) bool {
 	// through Cell: V's &T(p) is a value cast when T aliases a string
-	a := unsafe { (&Cell[T](pa)).v }
-	b := unsafe { (&Cell[T](pb)).v }
 	$if T is $interface {
-		return a.type_idx() == b.type_idx() && iface_id(a) == iface_id(b)
+		// no locals: an argument typed by V from the first interface
+		// instance got cast to the current one (WordPart -> ArithmExpr)
+		return same_iface[T](unsafe { (&Cell[T](pa)).v }, unsafe { (&Cell[T](pb)).v })
 	} $else $if T is $pointer {
-		return voidptr(a) == voidptr(b)
+		return unsafe { *(&voidptr(pa)) == *(&voidptr(pb)) }
 	} $else {
+		a := unsafe { (&Cell[T](pa)).v }
+		b := unsafe { (&Cell[T](pb)).v }
 		return a == b
 	}
 }
@@ -3567,6 +3580,14 @@ pub fn any_is[T](x Any) bool {
 	}
 }
 
+// any_as_or is `v, _ := x.(T)` for a type parameter T.
+pub fn any_as_or[T](x Any) T {
+	if any_is[T](x) {
+		return any_as[T](x)
+	}
+	return zero_b3[T]()
+}
+
 // any_as is `x.(T)` for a type parameter T (after any_is).
 pub fn any_as[T](x Any) T {
 	$if T is $interface {
@@ -3579,7 +3600,7 @@ pub fn any_as[T](x Any) T {
 // dup heap-copies x behind a voidptr (sized by T: V sizes a generic-typed
 // local by its last instance).
 pub fn dup[T](x T) voidptr {
-	mut c := x
+	mut c := unsafe { x }
 	return unsafe { memdup(voidptr(&c), int(sizeof(T))) }
 }
 
@@ -4476,4 +4497,17 @@ pub fn maps_equal[K, V](a map[K]V, b map[K]V) bool {
 		}
 	}
 	return true
+}
+
+// sb_at / sb_slice index and slice a string-or-bytes type parameter value
+// (see transpiler tpFieldOperand). hi < 0 means len.
+pub fn sb_at[T](x T, i int) u8 {
+	return x[i]
+}
+
+pub fn sb_slice[T](x T, lo int, hi int) T {
+	if hi < 0 {
+		return x[lo..]
+	}
+	return x[lo..hi]
 }

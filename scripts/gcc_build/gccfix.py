@@ -21,6 +21,9 @@ for fn in sys.argv[1:]:
     # request types) emits `_t2->v = /* autoref */&v;` though the field is T
     s2,c=re.subn(r'(go2v__new_cell_T_[A-Za-z0-9_]+\(([A-Za-z0-9_]+) v\) \{\n[^\n]*\n\t_t2->v = )/\* autoref \*/&v;',r'\1v;',s2)
     # V cgen state leak (whole-program only; not reproducible in isolation):
-    # `xs[i][k] = v` on [][N]T sometimes comes out as `(...)[k](v) });`
-    s2,e=re.subn(r'(\(\*\(Array_fixed_[A-Za-z0-9_]+\*\)builtin__array_get\([^;\n]*?\)\)\[[^\]\n]+\])\((.*)\) \}\);\n',r'\1 = \2;\n',s2)
-    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e)
+    # `xs[i][k] = v` / `m[k] = v` sometimes come out as `(*(T*)get(..))[k]v });`
+    s2,e=re.subn(r'^(\s*)(\(\*\([A-Za-z0-9_]+\*+\)builtin__(?:array_get|map_get_and_set)\(.*?\)\)(?:\[[^\]\n]+\])?)(?! =)(\S.*) \}\);$',r'\1\2 = \3;',s2,flags=re.M)
+    # C arrays cannot be initialized from an array lvalue (fixed-array map
+    # values): `T v = *(T*)x;` -> memcpy
+    s2,e2=re.subn(r'^(\s*)((?:[A-Za-z0-9_]+__)?(?:Go2vFixT_|Array_fixed_)[A-Za-z0-9_]+) ([A-Za-z0-9_]+) = (\(?\*\(\2\*\).*);$',r'\1\2 \3; memcpy(&\3, &(\4), sizeof(\3));',s2,flags=re.M)
+    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e,e2)
