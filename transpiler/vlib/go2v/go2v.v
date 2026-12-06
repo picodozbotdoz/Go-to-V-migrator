@@ -3890,7 +3890,9 @@ pub fn gosched() {
 
 // arr_view returns a heap slice header viewing n elements at p: Go's
 // (*[N]T)(unsafe.Pointer(p)) when [N]T is lowered to a V slice.
-pub fn arr_view[T](p voidptr, n int) voidptr {
+pub fn arr_view[T](p voidptr, n_ i64) voidptr {
+	// Go's (*[1<<48]byte)(p) views (bbolt's mmap) exceed V's 32-bit len
+	n := if n_ > i64(max_i32) { max_i32 } else { int(n_) }
 	mut h := &[]T{}
 	unsafe {
 		*h = array{

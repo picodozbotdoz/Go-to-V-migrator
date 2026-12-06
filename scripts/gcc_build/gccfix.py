@@ -1,5 +1,8 @@
 import re,sys
 # patch V C-bug shapes gcc rejects (tcc accepts them): &rvalue casts, == on array/struct aliases
+import os
+_h=os.path.join(os.path.dirname(sys.argv[1]) if len(sys.argv)>1 else '.','out.h')
+ifaces=set(re.findall(r'\bv_typeof_interface_(\w+)\(',open(_h,errors='replace').read())) if os.path.exists(_h) else set()
 for fn in sys.argv[1:]:
     s=open(fn,errors='surrogateescape').read()
     out=[];i=0;pat=re.compile(r'\*\(\(([A-Za-z0-9_]+) \*\)\(&([A-Za-z0-9_]+)\(')
@@ -29,4 +32,13 @@ for fn in sys.argv[1:]:
     # V types a generic fn's argument by its first interface instance and
     # casts it: I_WordPart_as_I_ArithmExpr(cell_of_ArithmExpr->v)
     s2,e3=re.subn(r'\bI_\w+?_as_I_(\w+)\((\(\(\(go2v__Cell_T_\1\*\)\(\w+\)\)\)->v)\)',r'\2',s2)
-    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e,e2,e3)
+    # V generic bug (whole-program state leak): x.type_name()/type_idx() in a
+    # generic go2v helper over interface I reads another interface's table:
+    # `v_typeof_interface_WordPart( (x)._typ )` inside fn(go_reflect__Type x).
+    # iface_id then took every &RType for a Go2vPtrBox and collided PMap keys.
+    def fixtn(m):
+        ty,body=m.group(1),m.group(2)
+        if ty not in ifaces: return m.group(0)
+        return m.group(0)[:len(m.group(0))-len(body)]+re.sub(r'\bv_typeof_interface_(idx_)?\w+\( \(x\)\._typ',lambda q:'v_typeof_interface_%s%s( (x)._typ'%(q.group(1) or '',ty),body)
+    s2,e4=re.subn(r'^\S[^\n]* go2v__\w+\((\w+) x\) \{\n((?:(?!\}\n)[^\n]*\n|\}\S[^\n]*\n)*?)(?=\}\n)',fixtn,s2,flags=re.M)
+    open(fn,'w',errors='surrogateescape').write(s2); print(fn,n,k,c,e,e2,e3,e4)

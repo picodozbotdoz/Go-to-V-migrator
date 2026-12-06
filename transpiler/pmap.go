@@ -133,6 +133,7 @@ func (p *Program) markRefMaps() {
 		}
 		p.markForeignFuncValues(pk)
 		p.markLazyMaps(pk)
+		p.markIfaceMaps(pk)
 		for _, tv := range pk.Info.Types {
 			walk(tv.Type)
 		}
@@ -777,6 +778,105 @@ func (p *Program) markLazyMaps(pk *Package) {
 				}
 				if r, ok := as.Rhs[0].(*ast.Ident); ok && pk.Info.Uses[r] == obj {
 					p.refMaps[refMapKey(m)] = true
+				}
+			}
+			return true
+		})
+	}
+}
+
+// markIfaceMaps makes PMaps of map types that are taken back out of an
+// interface (type assertion or type switch, directly or through local
+// copies) and then written: `switch t := h[k].(type) { case map[string]any:
+// h = t }; h[k2] = v` (BurntSushi/toml's parser). Boxing a V map into an
+// interface copies it, so the write would miss the map the interface holds.
+func (p *Program) markIfaceMaps(pk *Package) {
+	isMap := func(o types.Object) (*types.Map, bool) {
+		if o == nil {
+			return nil, false
+		}
+		m, ok := o.Type().Underlying().(*types.Map)
+		return m, ok && !fixedVMap(o.Type())
+	}
+	from := map[types.Object]bool{}
+	for _, o := range pk.Info.Implicits {
+		if _, ok := isMap(o); ok {
+			from[o] = true // type-switch case variable
+		}
+	}
+	objOf := func(e ast.Expr) types.Object {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+			if o := pk.Info.Uses[id]; o != nil {
+				return o
+			}
+			return pk.Info.Defs[id]
+		}
+		return nil
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, f := range pk.Files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				var lhs, rhs []ast.Expr
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					lhs, rhs = x.Lhs, x.Rhs
+				case *ast.ValueSpec:
+					for _, nm := range x.Names {
+						lhs = append(lhs, nm)
+					}
+					rhs = x.Values
+				default:
+					return true
+				}
+				for i, l := range lhs {
+					o := objOf(l)
+					if _, ok := isMap(o); !ok || from[o] {
+						continue
+					}
+					var r ast.Expr
+					if len(rhs) == len(lhs) {
+						r = rhs[i]
+					} else if len(rhs) == 1 && i == 0 {
+						r = rhs[0]
+					}
+					if r == nil {
+						continue
+					}
+					_, ta := ast.Unparen(r).(*ast.TypeAssertExpr)
+					if ro := objOf(r); ta || (ro != nil && from[ro]) {
+						from[o] = true
+						changed = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(from) == 0 {
+		return
+	}
+	mark := func(e ast.Expr) {
+		if o := objOf(e); o != nil && from[o] {
+			if m, ok := isMap(o); ok {
+				p.refMaps[refMapKey(m)] = true
+			}
+		}
+	}
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, l := range x.Lhs {
+					if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+						mark(ix.X)
+					}
+				}
+			case *ast.CallExpr:
+				if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "delete" && len(x.Args) == 2 {
+					if _, b := pk.Info.Uses[id].(*types.Builtin); b {
+						mark(x.Args[0])
+					}
 				}
 			}
 			return true

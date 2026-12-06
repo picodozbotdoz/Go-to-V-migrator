@@ -70,6 +70,23 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
 		return name
 	}
+	if _, pm := t.isPMap(el); pm {
+		if _, named := el.(*types.Named); !named {
+			// *map[K]V of a PMap-lowered map is &&go2v.PMap, which V's
+			// interfaces flatten to the map itself (toml.Decode(s, &m)
+			// then sees a non-pointer): box the pointer like *struct{...}
+			vn := t.vType(el)
+			name := "Go2vPtrBox" + mangle(vn)
+			key := "pbox_" + name + "|" + t.pkg.Path()
+			if _, done := t.helpers[key]; done {
+				return name
+			}
+			t.addHelper(key, "")
+			t.imports["go2v"] = true
+			t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
+			return name
+		}
+	}
 	nt, ok := el.(*types.Named)
 	if !ok || isErrorType(el) || types.IsInterface(el) {
 		return ""
