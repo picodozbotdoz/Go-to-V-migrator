@@ -9,27 +9,37 @@ pub:
 	root string
 }
 
+// base is the embedded tree's directory: root relative to the working
+// directory when it exists there (go run style), else next to the
+// executable, so an installed binary finds its .go2v_data beside it.
+fn (efs EmbedFS) base() string {
+	if os.is_abs_path(efs.root) || os.exists(efs.root) {
+		return efs.root
+	}
+	return os.join_path(os.dir(os.executable()), efs.root)
+}
+
 pub fn (efs EmbedFS) read_file(name string) ![]u8 {
-	return os.read_bytes(os.join_path(efs.root, name)) or {
+	return os.read_bytes(os.join_path(efs.base(), name)) or {
 		return error('open ' + name + ': file does not exist')
 	}
 }
 
 pub fn (efs EmbedFS) open(name string) !FsFile {
-	f := os_open(os.join_path(efs.root, name)) or {
+	f := os_open(os.join_path(efs.base(), name)) or {
 		return error('open ' + name + ': file does not exist')
 	}
 	return FsFile(f)
 }
 
 pub fn (efs EmbedFS) stat(name string) !FileInfo {
-	return os_stat(os.join_path(efs.root, name)) or {
+	return os_stat(os.join_path(efs.base(), name)) or {
 		return error('stat ' + name + ': file does not exist')
 	}
 }
 
 pub fn (efs EmbedFS) read_dir(dir string) ![]DirEntry {
-	return os_read_dir(os.join_path(efs.root, dir)) or {
+	return os_read_dir(os.join_path(efs.base(), dir)) or {
 		return error('open ' + dir + ': file does not exist')
 	}
 }
@@ -48,7 +58,7 @@ pub fn (efs EmbedFS) walk_dir(root string, f fn (string, DirEntry, IError) !) ! 
 	d := DirEntry{
 		name: os.base(root)
 		mode: info.mode & mode_type
-		path: os.join_path(efs.root, root)
+		path: os.join_path(efs.base(), root)
 	}
 	efs.walk_rec(root, d, f) or {
 		if err.msg() == err_skip_dir.msg() || err.msg() == err_skip_all.msg() {

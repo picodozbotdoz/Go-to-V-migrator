@@ -1034,7 +1034,10 @@ func (t *pkgT) isLenOf(cl *ast.CallExpr, want ast.Expr) bool {
 }
 
 // resliceFn registers (once per element type) and returns the name of the
-// grow-then-slice helper used for Go slices-past-len idioms.
+// helper for Go slices past len: within cap it is a view that keeps the
+// bytes already there and the remaining cap (V's a[lo..hi] sets cap to
+// hi-lo, so yaml's raw_buffer[:0] then looked full forever); past cap it
+// grows.
 func (t *pkgT) resliceFn(st *types.Slice) string {
 	elem := t.vType(st.Elem())
 	tps := ""
@@ -1049,7 +1052,8 @@ func (t *pkgT) resliceFn(st *types.Slice) string {
 			lit = "Go2vFnT_" + mangle(elem)
 			t.addHelper(lit, "type "+lit+" = "+elem+"\n")
 		}
-		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s%s(mut a []%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), tps, elem, elem, lit))
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s%s(mut a []%s, lo int, hi int) []%s {\n\tif hi <= a.cap {\n\t\treturn go2v.view(a, lo, hi)\n\t}\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), tps, elem, elem, lit))
+		t.imports["go2v"] = true
 	}
 	return fn
 }
@@ -2083,7 +2087,11 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 				}
 			}
 			s += "}"
-			constLen := t.info.Types[c.Args[1]].Value != nil
+			// V allocates a backing array only for a nonzero len or cap:
+			// known only when one of them is a nonzero constant
+			// (make([]T, 0, n) with n == 0 at run time was nil)
+			lt := t.info.Types[c.Args[1]]
+			constLen := lt.Value != nil && !isConstZero(lt)
 			if len(c.Args) > 2 && t.info.Types[c.Args[2]].Value != nil {
 				constLen = !isConstZero(t.info.Types[c.Args[2]]) || constLen
 			}

@@ -53,6 +53,23 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
 		return name
 	}
+	if st, ok := el.(*types.Struct); ok && st.NumFields() > 0 && !hasEmbedded(st) {
+		// *struct{...}: like basics, boxed per converting package (the
+		// hoisted AnonN is named per package), so reflect sees a pointer
+		// (toml.Decode(text, &struct{...}{}))
+		vn := t.vType(el)
+		if strings.ContainsAny(vn, ".[ ") {
+			return ""
+		}
+		name := "Go2vPtrBox" + vn
+		key := "pbox_" + name + "|" + t.pkg.Path()
+		if _, done := t.helpers[key]; done {
+			return name
+		}
+		t.addHelper(key, "")
+		t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
+		return name
+	}
 	nt, ok := el.(*types.Named)
 	if !ok || isErrorType(el) || types.IsInterface(el) {
 		return ""
@@ -1233,4 +1250,13 @@ func (t *pkgT) skippedPromoted(nt types.Type, m *types.Func, idx []int) bool {
 		cur = derefType(f.Type())
 	}
 	return t.skippedStdMethod(m)
+}
+
+func hasEmbedded(st *types.Struct) bool {
+	for i := 0; i < st.NumFields(); i++ {
+		if st.Field(i).Embedded() {
+			return true
+		}
+	}
+	return false
 }

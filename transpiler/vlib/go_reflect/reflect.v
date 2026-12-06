@@ -1891,7 +1891,20 @@ fn basic_to_any(d &RType, p voidptr) go2v.Any {
 			else {}
 		}
 	}
+	if d.kind == k_ptr {
+		// a pointer V cannot box (to a slice, map or alias: *[]T from
+		// v.Addr().Interface()): an opaque holder, so the usual interface
+		// probes (TextUnmarshaler, ...) answer no instead of panicking
+		return go2v.Any(OpaquePtr{p: unsafe { *(&voidptr(p)) }, idx: d.idx})
+	}
 	panic('reflect: cannot box a ${d.str_} value into an interface (no go2v type information)')
+}
+
+// OpaquePtr stands for a pointer value reflect cannot box as itself.
+pub struct OpaquePtr {
+pub:
+	p   voidptr
+	idx int
 }
 
 // basic_from_any stores the unnamed basic value held by a at p.

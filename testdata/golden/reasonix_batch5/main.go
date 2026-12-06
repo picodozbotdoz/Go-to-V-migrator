@@ -2,9 +2,40 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"time"
 )
+
+type item struct {
+	A int `json:"a"`
+}
+
+func listOf(n int) []item {
+	out := make([]item, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, item{i})
+	}
+	return out
+}
+
+type rd struct {
+	raw []byte
+	pos int
+	src []byte
+}
+
+func (r *rd) fill() {
+	if r.pos > 0 && r.pos < len(r.raw) {
+		copy(r.raw, r.raw[r.pos:])
+	}
+	r.raw = r.raw[:len(r.raw)-r.pos]
+	r.pos = 0
+	n := copy(r.raw[len(r.raw):cap(r.raw)], r.src)
+	r.src = r.src[n:]
+	r.raw = r.raw[:len(r.raw)+n]
+}
 
 type Fn func()
 
@@ -60,4 +91,21 @@ func main() {
 	fmt.Println(len(anchors), anchors["y"].n)
 	p, q := pick(&big{1}, &big{2}, false)
 	fmt.Println(p.n, q.n)
+	b0, _ := json.Marshal(listOf(0))
+	b2, _ := json.Marshal(listOf(2))
+	fmt.Println(string(b0), string(b2), listOf(0) == nil)
+	var iso struct {
+		Providers []item `json:"providers"`
+	}
+	rv := reflect.ValueOf(&iso)
+	fmt.Println(rv.Kind(), rv.Elem().Kind(), rv.Elem().NumField())
+	_ = json.Unmarshal([]byte(`{"providers":[{"a":7}]}`), &iso)
+	fmt.Println(len(iso.Providers), iso.Providers[0].A)
+	r := &rd{raw: make([]byte, 0, 4), src: []byte("abcdefg")}
+	for i := 0; i < 3; i++ {
+		r.fill()
+		fmt.Print(string(r.raw), cap(r.raw), ";")
+		r.pos = len(r.raw)
+	}
+	fmt.Println()
 }
