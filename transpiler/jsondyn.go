@@ -48,6 +48,7 @@ func (p *Program) jsonDynTargets() []types.Type {
 		return p.jsonDyn
 	}
 	p.jsonDynDone = true
+	p.jsonDynAnon = map[string][]types.Type{}
 	sinks := map[*types.Var]bool{}
 	paramVar := func(info *types.Info, e ast.Expr) *types.Var {
 		id, ok := ast.Unparen(e).(*ast.Ident)
@@ -70,6 +71,7 @@ func (p *Program) jsonDynTargets() []types.Type {
 		info *types.Info
 		c    *ast.CallExpr
 		fn   *types.Func
+		pkg  string
 	}
 	var calls []call
 	for _, pk := range pkgs {
@@ -86,7 +88,7 @@ func (p *Program) jsonDynTargets() []types.Type {
 					return true
 				}
 				if fn := calleeFunc(pk.Info, c); fn != nil {
-					calls = append(calls, call{pk.Info, c, fn})
+					calls = append(calls, call{pk.Info, c, fn, pk.Path})
 				}
 				return true
 			})
@@ -237,6 +239,16 @@ func (p *Program) jsonDynTargets() []types.Type {
 				return
 			}
 			if _, named := pt.Elem().(*types.Named); !named {
+				if st, ok := pt.Elem().(*types.Struct); ok && st.NumFields() > 0 {
+					// &struct{...}{} targets (session.strictPayload(raw,
+					// &body)): the hoisted AnonN is per package, so they
+					// dispatch only from the calling package
+					k := cl.pkg + "|" + pt.Elem().String()
+					if !seen[k] {
+						seen[k] = true
+						p.jsonDynAnon[cl.pkg] = append(p.jsonDynAnon[cl.pkg], pt.Elem())
+					}
+				}
 				return
 			}
 			if k := pt.Elem().String(); !seen[k] {
@@ -265,16 +277,18 @@ func (t *pkgT) jsonDynCall(data string, target ast.Expr, recv string) string {
 		} else {
 			fmt.Fprintf(&b, "fn %s(data []u8, x %s) ! {\n", name, t.vType(st))
 		}
-		for _, el := range t.prog.jsonDynTargets() {
-			n := el.(*types.Named)
-			if t.prog.mentionsPruned(el) {
-				continue // declaration dropped as unused
-			}
-			if pk := n.Obj().Pkg(); pk != t.pkg && !vis[pk] {
-				continue // not importable from here
-			}
-			if !n.Obj().Exported() && n.Obj().Pkg() != t.pkg {
-				continue
+		targets := append(append([]types.Type{}, t.prog.jsonDynTargets()...), t.prog.jsonDynAnon[t.pkg.Path()]...)
+		for _, el := range targets {
+			if n, ok := el.(*types.Named); ok {
+				if t.prog.mentionsPruned(el) {
+					continue // declaration dropped as unused
+				}
+				if pk := n.Obj().Pkg(); pk != t.pkg && !vis[pk] {
+					continue // not importable from here
+				}
+				if !n.Obj().Exported() && n.Obj().Pkg() != t.pkg {
+					continue
+				}
 			}
 			ct := types.NewPointer(el)
 			if !types.AssignableTo(ct, st) {

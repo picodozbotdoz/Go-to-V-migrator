@@ -220,6 +220,7 @@ type Program struct {
 	// jsonDyn: pointee types of pointers passed (through interface-typed
 	// params) to json.Unmarshal / Decoder.Decode with an interface target
 	jsonDyn     []types.Type
+	jsonDynAnon map[string][]types.Type // &struct{...} json targets per calling package
 	jsonDynDone bool
 	// partialFuncs: translated (T, error) funcs with a partial return.
 	partialFuncs map[*types.Func]bool

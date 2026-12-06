@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -49,7 +50,34 @@ func jsonSlices() {
 	fmt.Println(x.Users == nil)
 }
 
+type msg struct {
+	ID   string `json:"id"`
+	Text string `json:"text"`
+}
+
+// session.strictPayload: a Decoder into an interface-typed target that
+// callers pass as &struct{...}{}
+func strictPayload(payload []byte, target any) error {
+	d := json.NewDecoder(bytes.NewReader(payload))
+	d.DisallowUnknownFields()
+	return d.Decode(target)
+}
+
+func anonTargets() {
+	var body struct {
+		Message *msg `json:"message"`
+	}
+	err := strictPayload([]byte(`{"message":{"id":"m1","text":"hi"}}`), &body)
+	fmt.Println(err, body.Message != nil && body.Message.ID == "m1", body.Message.Text)
+	var other struct {
+		N int `json:"n"`
+	}
+	fmt.Println(strictPayload([]byte(`{"n":3}`), &other), other.N)
+	fmt.Println(strictPayload([]byte(`{"x":3}`), &other) != nil)
+}
+
 func main() {
+	anonTargets()
 	jsonSlices()
 	buf := []byte("bolt")
 	d := &db{data: (*[maxMapSize]byte)(unsafe.Pointer(&buf[0]))}

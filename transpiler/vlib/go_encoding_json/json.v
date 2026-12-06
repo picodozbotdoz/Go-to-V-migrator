@@ -1080,6 +1080,18 @@ pub mut:
 	struct_ string
 	path    []string
 	use_num bool
+	// Decoder.DisallowUnknownFields
+	disallow bool
+}
+
+pub fn (mut st DecState) unknown_field(k string) {
+	if !st.disallow {
+		return
+	}
+	if _ := st.err {
+		return
+	}
+	st.err = error('json: unknown field "' + k + '"')
 }
 
 // to_any decodes into interface{}, honoring Decoder.UseNumber.
@@ -1421,6 +1433,10 @@ pub fn new_decoder(r go_io.Reader) &Decoder {
 
 pub fn (mut d Decoder) use_number() {
 	d.use_num = true
+}
+
+pub fn (d &Decoder) disallows() bool {
+	return d.disallow
 }
 
 pub fn (mut d Decoder) disallow_unknown_fields() {

@@ -220,7 +220,7 @@ func (t *pkgT) jsonUnmarshalHelper(tt types.Type) string {
 	}
 	body := w.b.String()
 	t.helpers[name] = fmt.Sprintf("fn %s(data []u8, %s) ! {\n\tj := %s.parse(data)!\n\tmut st := %s.DecState{}\n%s\tst.finish()!\n}\n\n"+
-		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{\n\t\tuse_num: d.use_numbers()\n\t}\n%s\tst.finish()!\n}\n",
+		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{\n\t\tuse_num: d.use_numbers()\n\t\tdisallow: d.disallows()\n\t}\n%s\tst.finish()!\n}\n",
 		name, param, jmod, jmod, body, name, jmod, param, jmod, body)
 	return name
 }
@@ -1282,7 +1282,7 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 	w.p("for %s, %s in %s.keys {", ki, kk, j)
 	w.ind++
 	if len(fields) == 0 {
-		w.p("_ = %s", kk)
+		w.p("st.unknown_field(%s)", kk)
 		w.p("_ = %s", ki)
 	} else {
 		var exact, fold []string
@@ -1326,7 +1326,7 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 			w.ind--
 			w.p("}")
 		}
-		w.p("else {}")
+		w.p("else { st.unknown_field(%s) }", kk)
 		w.ind--
 		w.p("}")
 	}
