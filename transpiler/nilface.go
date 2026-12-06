@@ -2,6 +2,7 @@ package transpiler
 
 import (
 	"go/types"
+	"slices"
 	"strings"
 )
 
@@ -41,7 +42,11 @@ func (t *pkgT) nilIface(tt types.Type) string {
 		}
 		return name
 	case *types.Interface:
-		return "Go2vNil" + t.anonType(x)
+		an := t.anonType(x)
+		if i := strings.LastIndex(strings.Split(an, "[")[0], "."); i >= 0 {
+			return an[:i+1] + "Go2vNil" + an[i+1:] // another module's Anon
+		}
+		return "Go2vNil" + an
 	}
 	return ""
 }
@@ -67,19 +72,24 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 	t.p("")
 	for i := 0; i < u.NumMethods(); i++ {
 		m := u.Method(i)
+		// immutable: V accepts it for mut and immutable interface methods
+		// alike (an embedded go2v.Stringer keeps str immutable)
 		recv := "_ " + nm
-		if t.ifaceMethodMut(m) {
-			recv = "mut _ " + nm
-		}
 		t.sigMut0 = t.shimIfaceMutParam(m, 0)
+		t.sigNoNames = true // `session bool` would clash with an import
 		sigS := t.sigString2(m.Type().(*types.Signature), false, true)
-		t.sigMut0 = false
+		t.sigMut0, t.sigNoNames = false, false
 		t.p("%sfn (%s) %s%s {", pub, recv, t.objName(m), sigS)
 		t.p("\tpanic('runtime error: invalid memory address or nil pointer dereference')")
 		t.p("}")
 		t.p("")
 	}
-	if stringerOnly(u) {
+	hasStr := false
+	for i := 0; i < u.NumMethods(); i++ {
+		hasStr = hasStr || isStringMethod(u.Method(i))
+	}
+	if stringerOnly(u) || hasStr {
+		// (an embedded fmt.Stringer is go2v.Stringer, which carries the marker)
 		t.p("%sfn (_ %s) go2v_stringer() {}", pub, nm)
 		t.p("")
 	}
@@ -101,6 +111,11 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			// shim to shim interface (hash.Hash -> io.Writer): V casts
 			// to an embedded interface
 			return toV + "(" + v + ")"
+		}
+		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && types.IsInterface(from) && !isTypeParam(from) && !isEmptyIface(from) && !isErrorType(from) && !isErrorType(to) && t.nilIface(to) != "" {
+			// shim interface to a translated one (hash.Hash into a
+			// hashWriter field): V's interface-to-interface `as`
+			return "(" + v + " as " + t.vType(to) + ")"
 		}
 		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
 			// explicit: V's implicit cast inside a generic instance (PMap
@@ -137,7 +152,20 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 	}
 	key := "iconv_" + mangle(t.vType(from)) + "_" + mangle(toV)
 	fn := "go2v_" + strings.ToLower(key)
-	t.addHelper(key, "fn "+fn+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
+	tps := ""
+	if hasTypeParam(to) || hasTypeParam(from) {
+		names := typeParamNames(to)
+		for _, n := range typeParamNames(from) {
+			if !slices.Contains(names, n) {
+				names = append(names, n)
+			}
+		}
+		tps = "[" + strings.Join(names, ", ") + "]"
+	}
+	t.addHelper(key, "fn "+fn+tps+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
+	if tps != "" {
+		return fn + tps + "(" + v + ")" // (a result-only T is not inferable)
+	}
 	return fn + "(" + v + ")"
 }
 

@@ -7,6 +7,7 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -58,6 +59,19 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			return t.nilFor(target)
 		}
 	}
+	if tp, ok := target.(*types.TypeParam); ok {
+		// P interface{ *T; M() } assigned a *T (params = new(T)): the
+		// instance's P is that pointer; V rejects the cast P(&T)
+		if st := t.typeOf(e); st != nil && !types.IsInterface(st) {
+			if ci, ok := tp.Constraint().Underlying().(*types.Interface); ok {
+				for i := 0; i < ci.NumEmbeddeds(); i++ {
+					if types.Identical(ci.EmbeddedType(i), st) {
+						return t.expr(e)
+					}
+				}
+			}
+		}
+	}
 	if c, ok := e.(*ast.CallExpr); ok {
 		if _, pm := t.isPMap(target); pm {
 			if fn := calleeFunc(t.info, c); fn != nil {
@@ -92,6 +106,12 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			}
 			return t.vType(target) + "{" + strings.Join(fs, ", ") + "}"
 		}
+		if _, isSl := target.Underlying().(*types.Slice); isSl && dNamed && !sNamed && !hasTypeParam(target) {
+			if cl, ok := e.(*ast.CompositeLit); ok && len(cl.Elts) > 0 {
+				// `[a, b]` into a named slice type: V wants the alias cast
+				return t.vType(target) + "(" + t.expr(e) + ")"
+			}
+		}
 	}
 	if tb, ok := types.Unalias(target).(*types.Basic); ok && tb.Kind() == types.Int32 {
 		if sb, ok := types.Unalias(t.typeOf(e)).(*types.Basic); ok && sb.Kind() == types.Int32 && basicV(sb) != basicV(tb) {
@@ -106,12 +126,20 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			if _, isFn := st.Underlying().(*types.Signature); isFn {
 				// a push iterator body for a lowered iter.Seq: run it eagerly
 				t.imports["go2v"] = true
-				el := t.vType(types.Unalias(target).(*types.Named).TypeArgs().At(0))
+				el := t.elemType(types.Unalias(target).(*types.Named).TypeArgs().At(0))
 				return "go2v.seq_collect[" + el + "](" + t.expr(e) + ")"
 			}
 		}
 	}
 	tv := t.info.Types[e]
+	if tv.Value != nil && t.vType(target) == "int" && tv.Value.Kind() == constant.Int {
+		// V int is 32-bit: Go's MaxInt-style sentinels clamp to V's range
+		if i, ok := constant.Int64Val(tv.Value); ok && i > 1<<31-1 {
+			return "max_int"
+		} else if ok && i < -1<<31 {
+			return "min_int"
+		}
+	}
 	if tv.Value != nil {
 		var cid *ast.Ident
 		switch x := e.(type) {
@@ -178,6 +206,9 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 			if _, tp := p.Elem().(*types.TypeParam); tp {
 				// &T: V types the operand (a generic struct's field) by
 				// the first instance; an explicit type argument does not
+				if m := cellAddrRe.FindStringSubmatch(s); m != nil {
+					s = "go2v.cell_ptr[" + t.vType(p.Elem()) + "](" + m[1] + ")"
+				}
 				return "go2v.any_ptr[" + t.vType(p.Elem()) + "](" + s + ")"
 			}
 		}
@@ -219,7 +250,18 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 					// boxing a mut local makes V heap-allocate it and
 					// miscompile later updates; box a copy instead
 					t.imports["go2v"] = true
-					s = "go2v.cp(" + s + ")"
+					if types.IsInterface(st) {
+						s = "go2v.cpi(" + s + ")"
+					} else if _, lit := ast.Unparen(e).(*ast.CompositeLit); lit && !t.hoistingTP && t.fn != nil {
+						// a struct literal nested in a call whose other
+						// arguments expect interfaces (with_value(ctx,
+						// Any(K{}), ...)) is checked against those: bind it
+						lt := t.tmp("lit")
+						t.pre = append(t.pre, lt+" := "+s)
+						s = lt // (a fresh temp: no cp; cp[K] here tripped V's checker)
+					} else {
+						s = "go2v.cp(" + s + ")"
+					}
 				}
 			}
 			return vt + "(" + s + ")"
@@ -271,6 +313,9 @@ func (t *pkgT) nilFor(target types.Type) string {
 	if isIterSeq(target) {
 		return t.vType(target) + "{}"
 	}
+	if t.vType(target) == "go2v.EmbedFS" {
+		return "go2v.EmbedFS{}" // fs.FS is a struct in V: the empty tree
+	}
 	switch target.Underlying().(type) {
 	case *types.Slice, *types.Map:
 		return t.zeroValue(target)
@@ -308,7 +353,7 @@ func (t *pkgT) exprTo(e ast.Expr, target types.Type) string {
 func (t *pkgT) expr(e ast.Expr) string {
 	switch x := e.(type) {
 	case *ast.Ident:
-		return t.ident(x)
+		return t.recFnValue(x, t.ident(x))
 	case *ast.BasicLit:
 		tv := t.info.Types[x]
 		return t.constLit(tv.Value, tv.Type)
@@ -319,7 +364,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return "(" + in + ")"
 	case *ast.SelectorExpr:
-		return t.selector(x)
+		return t.recFnValue(x, t.selector(x))
 	case *ast.StarExpr:
 		if t.derefdIdent(x.X) {
 			if pt, ok := t.typeOf(x.X).(*types.Pointer); ok && !t.lvalue && t.derefStructCopy {
@@ -387,10 +432,13 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.BinaryExpr:
 		return t.binary(x)
 	case *ast.CallExpr:
-		return t.call(x)
+		return t.recFnResult(x, t.call(x))
 	case *ast.IndexExpr:
 		if s, ok := t.boolMapLitIndex(x); ok {
 			return s
+		}
+		if tp, ok := t.tpFieldOperand(x.X); ok {
+			return "go2v.sb_at[" + t.vType(tp) + "](" + t.expr(x.X) + ", " + t.lenArg(x.Index) + ")"
 		}
 		if tv := t.info.Types[x.X]; tv.Type != nil {
 			if _, isSig := tv.Type.(*types.Signature); isSig {
@@ -465,6 +513,16 @@ func (t *pkgT) expr(e ast.Expr) string {
 		}
 		return t.explicitInst(x.X)
 	case *ast.SliceExpr:
+		if tp, ok := t.tpFieldOperand(x.X); ok && !x.Slice3 {
+			lo, hi := "0", "-1"
+			if x.Low != nil {
+				lo = t.lenArg(x.Low)
+			}
+			if x.High != nil {
+				hi = t.lenArg(x.High)
+			}
+			return "go2v.sb_slice[" + t.vType(tp) + "](" + t.expr(x.X) + ", " + lo + ", " + hi + ")"
+		}
 		if se, ok := ast.Unparen(x.X).(*ast.StarExpr); ok && isArrayPtr(t.typeOf(se.X)) {
 			cp := *x
 			cp.X = se.X
@@ -541,7 +599,7 @@ func (t *pkgT) expr(e ast.Expr) string {
 	case *ast.CompositeLit:
 		return t.compositeLit(x)
 	case *ast.FuncLit:
-		return t.funcLit(x)
+		return t.recFnValue(x, t.funcLit(x))
 	case *ast.TypeAssertExpr:
 		st, ct := t.typeOf(x.X), t.typeOf(x.Type)
 		sv := t.expr(x.X)
@@ -623,6 +681,11 @@ func (t *pkgT) ident(x *ast.Ident) string {
 		if n, ok := t.foreignConst(o, tv.Type); ok {
 			return n // dot-imported constant
 		}
+		if o.Pkg() == t.pkg && o.Parent() != nil && o.Parent() != t.pkg.Scope() && o.Parent() != types.Universe && tv.Value != nil && tv.Type != nil {
+			// function-local constants are V locals: closures would
+			// have to capture them
+			return t.constLit(tv.Value, tv.Type)
+		}
 		if o.Pkg() != t.pkg || o.Parent() == types.Universe || isUntyped(o.Type()) {
 			return t.constLit(tv.Value, tv.Type)
 		}
@@ -682,7 +745,7 @@ func (t *pkgT) methodExprLit(sel *types.Selection) (string, bool) {
 		call += "!"
 	}
 	body := "return " + call
-	if res == "" {
+	if res == "" || res == "!" || res == "?" {
 		body = call
 	}
 	return "fn (" + strings.Join(params, ", ") + ") " + res + " { " + pre + body + " }", true
@@ -703,6 +766,28 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 			if v, ok := stdValues[key]; ok {
 				t.needImportsFor(v)
 				return v
+			}
+			if fn, ok := obj.(*types.Func); ok && t.isMapped(pn.Imported().Path()) && stdResultFuncs[key] {
+				if tmpl, ok := stdFuncs[key]; ok {
+					// an error-returning mapped function used as a value
+					// (var readFile = os.ReadFile): a closure propagating
+					// the template's result
+					sig := fn.Type().(*types.Signature)
+					if !sig.Variadic() {
+						var ps, args []string
+						for i := 0; i < sig.Params().Len(); i++ {
+							a := fmt.Sprintf("a%d", i)
+							args = append(args, a)
+							ps = append(ps, a+" "+t.vType(sig.Params().At(i).Type()))
+						}
+						body := t.applyTemplate(tmpl, args) + "!"
+						t.needImportsFor(body)
+						if sig.Results().Len() > 1 {
+							body = "return " + body
+						}
+						return "fn (" + strings.Join(ps, ", ") + ") " + t.resultString(sig) + " { " + body + " }"
+					}
+				}
 			}
 			if fn, ok := obj.(*types.Func); ok && t.isMapped(pn.Imported().Path()) && !stdResultFuncs[key] {
 				if tmpl, ok := stdFuncs[key]; ok {
@@ -776,7 +861,14 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	if sel != nil && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
 		isCallee := t.callFun == x
 		recv := t.expr(x.X)
-		if idx := sel.Index(); sel.Kind() == types.MethodVal && len(idx) > 1 && t.shadowedPromoted(sel) {
+		if n, ok := types.Unalias(sel.Recv()).(*types.Named); ok && sel.Kind() == types.MethodVal && !isIterSeq(n) {
+			if _, isSig := n.Underlying().(*types.Signature); isSig && !strings.HasPrefix(recv, t.vType(n)+"(") {
+				// named fn type parameters are spelled inline (paramVType):
+				// restore the type its methods are declared on
+				recv = t.vType(n) + "(" + recv + ")"
+			}
+		}
+		if idx := sel.Index(); sel.Kind() == types.MethodVal && len(idx) > 1 && (t.shadowedPromoted(sel) || t.promotedFromShim(sel)) {
 			// a promoted method whose V name collides with a shallower
 			// one (Go copyTo vs CopyTo): call it through the embedding path
 			if pp := t.promotedPath(sel, idx); pp != "" {
@@ -881,7 +973,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
 	st := sel.Recv()
 	path := ""
-	for _, d := range idx[:len(idx)-1] {
+	for hop, d := range idx[:len(idx)-1] {
 		var sf *types.Struct
 		for {
 			if u, ok := st.Underlying().(*types.Struct); ok {
@@ -908,11 +1000,20 @@ func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
 			return ""
 		}
 		if pk := t.prog.pkgOf(named.Obj().Pkg()); pk == nil || pk.Mode != modeTranslate {
-			return "" // flattened or renamed inside a shim / mapped package
+			// flattened or renamed inside a shim / mapped package; the
+			// last hop (c.Mutex for a promoted Lock) is still a plain
+			// embedded field of a translated struct
+			if hop != len(idx)-2 || pk == nil || pk.Mode != modeShim || sel.Kind() != types.MethodVal {
+				return ""
+			}
 		}
 		vt := t.vType(et)
 		if i := strings.LastIndex(vt, "."); i >= 0 {
 			vt = vt[i+1:]
+		}
+		if _, isPtr := emb.Type().(*types.Pointer); isPtr {
+			// a pointer embed is a named field in V (cond, unix_conn)
+			vt = t.fieldVName(emb)
 		}
 		path += "." + vt
 		st = emb.Type()
@@ -933,7 +1034,10 @@ func (t *pkgT) isLenOf(cl *ast.CallExpr, want ast.Expr) bool {
 }
 
 // resliceFn registers (once per element type) and returns the name of the
-// grow-then-slice helper used for Go slices-past-len idioms.
+// helper for Go slices past len: within cap it is a view that keeps the
+// bytes already there and the remaining cap (V's a[lo..hi] sets cap to
+// hi-lo, so yaml's raw_buffer[:0] then looked full forever); past cap it
+// grows.
 func (t *pkgT) resliceFn(st *types.Slice) string {
 	elem := t.vType(st.Elem())
 	tps := ""
@@ -942,15 +1046,30 @@ func (t *pkgT) resliceFn(st *types.Slice) string {
 	}
 	fn := "go2v_reslice_" + mangle(elem)
 	if _, done := t.helpers[fn]; !done {
-		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s%s(mut a []%s, lo int, hi int) []%s {\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), tps, elem, elem, elem))
+		lit := elem
+		if strings.HasPrefix(elem, "fn ") || strings.HasPrefix(elem, "fn(") {
+			// `[]fn (){len: n}` misparses: name the element type
+			lit = "Go2vFnT_" + mangle(elem)
+			t.addHelper(lit, "type "+lit+" = "+elem+"\n")
+		}
+		t.addHelper(fn, fmt.Sprintf("fn go2v_reslice_%s%s(mut a []%s, lo int, hi int) []%s {\n\tif hi <= a.cap {\n\t\treturn go2v.view(a, lo, hi)\n\t}\n\tif hi > a.len {\n\t\ta << []%s{len: hi - a.len}\n\t}\n\treturn a[lo..hi]\n}\n", mangle(elem), tps, elem, elem, lit))
+		t.imports["go2v"] = true
 	}
 	return fn
 }
 
 func (t *pkgT) needImportsFor(v string) {
-	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v.", "go_syscall.", "go_bytes."} {
-		if strings.Contains(v, m) && !strings.Contains(v, "."+m) {
-			t.imports[strings.TrimSuffix(m, ".")] = true
+	for _, m := range []string{"os.", "strings.", "strconv.", "math.", "time.", "rand.", "json.", "sync.", "go2v.", "go_syscall.", "go_bytes.", "go_time."} {
+		for i := strings.Index(v, m); i >= 0; {
+			if i == 0 || !(isIdentByte(v[i-1]) || v[i-1] == '.') {
+				t.imports[strings.TrimSuffix(m, ".")] = true
+				break
+			}
+			j := strings.Index(v[i+1:], m)
+			if j < 0 {
+				break
+			}
+			i += 1 + j
 		}
 	}
 }
@@ -1002,15 +1121,23 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 		}
 		if at, ok := t.typeOf(x.X).Underlying().(*types.Array); ok && !t.loweredArray(at) {
 			// V cannot reference a stack fixed array outside unsafe
-			return "unsafe { &" + t.expr(x.X) + " }"
+			return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
 		}
 		if ix, ok := ast.Unparen(x.X).(*ast.IndexExpr); ok {
 			switch t.typeOf(ix.X).Underlying().(type) {
 			case *types.Slice, *types.Array:
-				return "unsafe { &" + t.expr(x.X) + " }"
+				return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
 			case *types.Pointer:
 				if isArrayPtr(t.typeOf(ix.X)) {
-					return "unsafe { &" + t.expr(x.X) + " }"
+					return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
+				}
+			}
+		}
+		if inner := fieldBase(x.X); inner != x.X {
+			// &xs[i].f: V treats the element as a stack value too
+			if ix, ok := inner.(*ast.IndexExpr); ok {
+				if _, isSl := t.typeOf(ix.X).Underlying().(*types.Slice); isSl {
+					return "unsafe { &" + stripUnsafe(t.expr(x.X)) + " }"
 				}
 			}
 		}
@@ -1035,6 +1162,9 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 func (t *pkgT) binary(x *ast.BinaryExpr) string {
 	if tv := t.info.Types[x]; tv.Value != nil {
 		return t.constLit(tv.Value, tv.Type)
+	}
+	if b, ok := t.balanceChain(x); ok {
+		return t.expr(b)
 	}
 	// nil comparisons
 	if x.Op == token.EQL || x.Op == token.NEQ {
@@ -1112,6 +1242,13 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 	case token.SHL, token.SHR:
 		// V requires matching widths for shift counts in some cases
 		r = t.expr(x.Y)
+		if t.info.Types[x.X].Value != nil && t.info.Types[x].Value == nil {
+			// 1 << n: V types the literal by the count (u8 n: 1<<8 == 0);
+			// Go gives it the shift expression's type
+			if b, ok := t.typeOf(x).Underlying().(*types.Basic); ok && b.Info()&types.IsInteger != 0 {
+				l = t.vType(t.typeOf(x)) + "(" + l + ")"
+			}
+		}
 		if tv := t.info.Types[x.Y]; tv.Value != nil {
 			r = tv.Value.ExactString()
 		} else if _, named := t.typeOf(x.Y).(*types.Named); named {
@@ -1120,6 +1257,12 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		if x.Op == token.SHR && t.vType(lt) == "rune" {
 			// V's rune is unsigned: Go's arithmetic shift needs the signed type
 			return "rune(i32(" + l + ") >> " + r + ")"
+		}
+		if tv := t.info.Types[x.Y]; tv.Value != nil && t.vType(lt) == "int" {
+			if n, ok := constant.Int64Val(constant.ToInt(tv.Value)); ok && n >= 32 {
+				// Go's int is 64-bit, V's 32: x >> 63 (sign mask) in i64
+				return "int(i64(" + l + ") " + op + " " + r + ")"
+			}
 		}
 	case token.LSS, token.GTR, token.LEQ, token.GEQ:
 		// V's rune is u32 while Go's rune is i32: order comparisons on a
@@ -1303,6 +1446,11 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 		if fn, ok := t.info.Uses[selIdent(ix.X)].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "reflect" && fn.Name() == "TypeFor" {
 			return t.reflectStaticType(t.info.Types[ix.Index].Type)
 		}
+		if fn, ok := t.info.Uses[selIdent(ix.X)].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "errors" && fn.Name() == "AsType" {
+			if s, ok := t.stdCall("errors", "AsType", c); ok {
+				return s
+			}
+		}
 	}
 	if sel, ok := fun.(*ast.SelectorExpr); ok {
 		if id, ok := sel.X.(*ast.Ident); ok {
@@ -1324,6 +1472,19 @@ func (t *pkgT) call(c *ast.CallExpr) string {
 	sig, _ := ftv.Type.Underlying().(*types.Signature)
 	t.callFun = fun
 	f := t.expr(fun)
+	if ix, ok := fun.(*ast.IndexExpr); ok {
+		switch t.typeOf(ix.X).Underlying().(type) {
+		case *types.Slice, *types.Array, *types.Map, *types.Pointer:
+			// fns[i](x): V reads name[expr](...) as a generic call
+			f = "(" + f + ")"
+		}
+	}
+	if u, ok := fun.(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+		// (<-ch)(): V parses <-ch() and miscompiles the parenthesized form
+		tmp := t.tmp("rf")
+		t.pre = append(t.pre, tmp+" := "+f)
+		f = tmp
+	}
 	if strings.HasPrefix(f, "*") {
 		// V cannot call `(*p)(args)` (it reads `(*p)` then `(args)`)
 		tmp := t.tmp("fp")
@@ -1436,7 +1597,7 @@ func (t *pkgT) inferredTypeArgs(fun ast.Expr, c *ast.CallExpr) string {
 		if shim && i < tps.Len() && isSliceConstraint(tps.At(i)) {
 			continue
 		}
-		as = append(as, t.vType(inst.TypeArgs.At(i)))
+		as = append(as, t.elemType(inst.TypeArgs.At(i))) // `[fn ()]` misparses
 	}
 	if d := t.duckTypeArgs(fun, c); d != "" {
 		as = append(as, strings.TrimPrefix(d, ", "))
@@ -1538,11 +1699,20 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 			}
 		}
 		s := t.valueExpr(a, pt, false)
+		if pt != nil && !fixedVMap(pt) {
+			if _, pm := t.isPMap(pt); pm {
+				if cf := calleeFunc(t.info, c); cf != nil && cf.Pkg() != nil && t.isShim(cf.Pkg().Path()) {
+					// a hand-written shim takes a plain V map
+					t.imports["go2v"] = true
+					s = "go2v.pmap_to_map(" + s + ")"
+				}
+			}
+		}
 		if id, ok := ast.Unparen(a).(*ast.Ident); ok && pt != nil && types.IsInterface(pt) && calleeFunc(t.info, c) == nil {
 			if o := t.info.Uses[id]; o != nil && t.mutParam[o] && s == t.objName(o) {
 				// V passes a mut interface param to a fn value by address
 				t.imports["go2v"] = true
-				s = "go2v.cp(" + s + ")"
+				s = "go2v.cpi(" + s + ")"
 			}
 		}
 		if pv != nil && pt != nil && hasTypeParam(pv.Type()) {
@@ -1606,7 +1776,7 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 				s = t.expr(u.X)
 				inner = ast.Unparen(u.X)
 			}
-			if !t.addressable(inner) || !vLvalue(s) || (shimForced == pv && sliceArg) {
+			if !t.addressable(inner) || !vLvalue(s) || (shimForced == pv && sliceArg) || t.shimPkgVar(inner) {
 				// V can only pass variables as mut
 				tmp := t.tmp("marg")
 				init := s
@@ -1640,6 +1810,13 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 					if (named && srcSpelled != dstSpelled) || (!named && dstSpelled && !srcSpelled) {
 						s = "(" + s + ").map(fn (e " + from + ") " + to + " { return e })"
 					}
+				}
+			}
+			if id, ok := ast.Unparen(a).(*ast.Ident); ok {
+				if v, ok := t.info.Uses[id].(*types.Var); ok && t.mut[v] && t.fn != nil && t.fn.sig != nil && t.isParamOf(v, t.fn.sig) {
+					// `...p` of a mut []T param: V spreads the param's
+					// pointer (`_t.len` on an array*)
+					s = "unsafe { " + s + "[..] }"
 				}
 			}
 			s = "..." + s
@@ -1682,6 +1859,11 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 	a := t.expr(arg)
 	tu := to.Underlying()
 	fu := from.Underlying()
+	if _, ok := tu.(*types.Chan); ok {
+		if _, ok := fu.(*types.Chan); ok {
+			return a // (<-chan T)(ch): V has no directional channel types
+		}
+	}
 	if id, ok := ast.Unparen(arg).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil && t.fn.sig.Variadic() {
 		// V cannot cast a variadic parameter: slice it into a plain array
 		ps := t.fn.sig.Params()
@@ -1736,6 +1918,9 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 			if f.Info()&types.IsString != 0 {
 				if _, named := to.(*types.Named); named {
 					return t.vType(to) + "(" + a + ")"
+				}
+				if _, named := from.(*types.Named); named {
+					return "string(" + a + ")" // V string aliases do not mix in +
 				}
 				return a
 			}
@@ -1826,7 +2011,7 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		}
 		tmp := t.tmp("sc")
 		t.pre = append(t.pre, tmp+" := unsafe { "+stripUnsafe(a)+" }")
-		return "unsafe { *(&" + t.vType(to) + "(voidptr(&" + tmp + "))) }"
+		return "unsafe { (*(&" + t.vType(to) + "(voidptr(&" + tmp + ")))) }"
 	}
 	return t.vType(to) + "(" + a + ")"
 }
@@ -1854,7 +2039,8 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		if hasTypeParam(st.Elem()) {
 			tps = "[" + strings.Join(typeParamNames(st.Elem()), ", ") + "]"
 		}
-		t.addHelper("append_"+elem, fmt.Sprintf("fn go2v_append_%s%s(a []%s, b []%s) []%s {\n\tmut r := unsafe { a }\n\tr << b\n\treturn r\n}\n", mangle(elem), tps, elem, elem, elem))
+		push := "\tr << b\n"
+		t.addHelper("append_"+elem, fmt.Sprintf("fn go2v_append_%s%s(a []%s, b []%s) []%s {\n\tmut r := unsafe { a }\n%s\treturn r\n}\n", mangle(elem), tps, elem, elem, elem, push))
 		fn := "go2v_append_" + mangle(elem)
 
 		base := t.expr(c.Args[0])
@@ -1908,7 +2094,11 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 				}
 			}
 			s += "}"
-			constLen := t.info.Types[c.Args[1]].Value != nil
+			// V allocates a backing array only for a nonzero len or cap:
+			// known only when one of them is a nonzero constant
+			// (make([]T, 0, n) with n == 0 at run time was nil)
+			lt := t.info.Types[c.Args[1]]
+			constLen := lt.Value != nil && !isConstZero(lt)
 			if len(c.Args) > 2 && t.info.Types[c.Args[2]].Value != nil {
 				constLen = !isConstZero(t.info.Types[c.Args[2]]) || constLen
 			}
@@ -1930,10 +2120,20 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			}
 			return t.vType(ty) + "{}"
 		case *types.Chan:
-			if len(c.Args) > 1 {
-				return "chan " + t.vType(u.Elem()) + "{cap: int(" + t.expr(c.Args[1]) + ")}"
+			el := t.vType(u.Elem())
+			if strings.HasPrefix(el, "fn ") || strings.HasPrefix(el, "fn(") {
+				// `chan fn (){cap: n}` misparses: name the element type
+				lit := "Go2vFnT_" + mangle(el)
+				t.addHelper(lit, "type "+lit+" = "+el+"\n")
+				el = lit
 			}
-			return "chan " + t.vType(u.Elem()) + "{}"
+			if len(c.Args) > 1 {
+				return "chan " + el + "{cap: int(" + t.expr(c.Args[1]) + ")}"
+			}
+			if t.prog.selSendElems[types.TypeString(u.Elem(), nil)] {
+				return "chan " + el + "{cap: 1}" // see markSelectSends
+			}
+			return "chan " + el + "{}"
 		}
 	case "new":
 		ty := t.typeOf(c.Args[0])
@@ -2022,7 +2222,11 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 		}
 		vt := t.vType(rt)
 		key := name + "_" + vt
-		t.addHelper(key, fmt.Sprintf("fn go2v_%s_%s(a %s, b ...%s) %s {\n\tmut m := a\n\tfor x in b {\n\t\tif x %s m {\n\t\t\tm = x\n\t\t}\n\t}\n\treturn m\n}\n", name, mangle(vt), vt, vt, vt, op))
+		tps := ""
+		if hasTypeParam(rt) {
+			tps = "[" + strings.Join(typeParamNames(rt), ", ") + "]"
+		}
+		t.addHelper(key, fmt.Sprintf("fn go2v_%s_%s%s(a %s, b ...%s) %s {\n\tmut m := a\n\tfor x in b {\n\t\tif x %s m {\n\t\t\tm = x\n\t\t}\n\t}\n\treturn m\n}\n", name, mangle(vt), tps, vt, vt, vt, op))
 		return fmt.Sprintf("go2v_%s_%s(%s)", name, mangle(vt), strings.Join(as, ", "))
 	case "clear":
 		at := t.typeOf(c.Args[0])
@@ -2369,8 +2573,12 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 					// string() casts, and a cast first key forces C temps that
 					// corrupt the value array's temps (`volatilego2v__Any`)
 					ks += t.elemValue(kv.Key, pm.Key())
+				} else if ke := t.elemValue(kv.Key, pm.Key()); strings.HasSuffix(ke, "]!") {
+					// a cast fixed literal becomes `(({..}))`, which gcc
+					// rejects inside a const's array initializer
+					ks += ke
 				} else {
-					ks += kvT + "(" + t.elemValue(kv.Key, pm.Key()) + ")"
+					ks += kvT + "(" + ke + ")"
 				}
 				if _, lit := ast.Unparen(kv.Value).(*ast.BasicLit); lit && i == 0 && types.IsInterface(pm.Elem()) {
 					// V emits `volatileT` (no space) for a cast literal as the
@@ -2581,12 +2789,14 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 	t.redoWrapped = false
 	t.stmtList(fl.Body.List)
 	t.redoVLabel = savedRedo
-	if t.redoWrapped {
-		t.p("panic('go2v: unreachable')")
-		t.redoWrapped = false
+	if t.redoWrapped && (hasTopLabel(fl.Body.List) || !endsInReturn(fl.Body.List)) {
+		t.panicUnreachable()
 	}
+	t.redoWrapped = false
 	if len(t.fn.named) > 0 && !terminates(fl.Body.List) {
 		t.emitReturn(&ast.ReturnStmt{})
+	} else if sig.Results().Len() > 0 && (endsInfiniteFor(fl.Body.List) || endsSelect(fl.Body.List)) {
+		t.panicUnreachable() // a final `for {}`: V wants a return
 	}
 	body := t.out.String()
 	t.fn, t.out, t.ind = saved, savedOut, savedInd
@@ -2669,7 +2879,14 @@ func (t *pkgT) funcLit(fl *ast.FuncLit) string {
 			i = end + 1
 		}
 	}
-	lit := "fn " + capList(caps) + gen + "(" + params + ")" + t.resultString(sig) + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
+	res := t.resultString(sig)
+	if r := recFnOf(sig); r != nil {
+		// returns voidptr like the alias, so the literal needs no cast
+		t.recSelf = r
+		res = t.resultString(sig)
+		t.recSelf = nil
+	}
+	lit := "fn " + capList(caps) + gen + "(" + params + ")" + res + " {\n" + body + strings.Repeat("\t", t.ind) + "}"
 	t.pre = savedPre
 	if gen != "" {
 		if name := t.monoClosure(fl, caps, tps, params, t.resultString(sig), body); name != "" {
@@ -2937,7 +3154,7 @@ func (t *pkgT) explicitInst(fun ast.Expr) string {
 	}
 	var args []string
 	for i := 0; i < inst.TypeArgs.Len(); i++ {
-		args = append(args, t.vType(inst.TypeArgs.At(i)))
+		args = append(args, t.elemType(inst.TypeArgs.At(i)))
 	}
 	return base + "[" + strings.Join(args, ", ") + "]"
 }
@@ -3077,6 +3294,20 @@ func (t *pkgT) fsInfoValue(e ast.Expr, target types.Type) (string, bool) {
 	if st == nil || types.IsInterface(st) {
 		return "", false
 	}
+	tmp := t.tmp("fi")
+	t.pre = append(t.pre, tmp+" := "+t.expr(e))
+	mt := ""
+	if kind == "FileInfo" {
+		mt = t.tmp("mt")
+	}
+	pre, v := t.fsInfoBuild(tmp, st, kind, mt)
+	t.pre = append(t.pre, pre...)
+	return v, true
+}
+
+// fsInfoBuild renders the go2v.FileInfo/DirEntry struct for value v of
+// concrete type st (statements to run first, then the struct literal).
+func (t *pkgT) fsInfoBuild(v string, st types.Type, kind, mt string) ([]string, string) {
 	meth := func(name string) string {
 		obj, _, _ := types.LookupFieldOrMethod(st, true, nil, name)
 		if f, ok := obj.(*types.Func); ok {
@@ -3084,15 +3315,11 @@ func (t *pkgT) fsInfoValue(e ast.Expr, target types.Type) (string, bool) {
 		}
 		return snake(name)
 	}
-	tmp := t.tmp("fi")
-	t.pre = append(t.pre, tmp+" := "+t.expr(e))
 	t.imports["go2v"] = true
 	if kind == "DirEntry" {
-		return "go2v.DirEntry{name: " + tmp + "." + meth("Name") + "(), mode: u32(" + tmp + "." + meth("Type") + "())}", true
+		return nil, "go2v.DirEntry{name: " + v + "." + meth("Name") + "(), mode: u32(" + v + "." + meth("Type") + "())}"
 	}
-	mt := t.tmp("mt")
-	t.pre = append(t.pre, mt+" := "+tmp+"."+meth("ModTime")+"()")
-	return "go2v.FileInfo{name: " + tmp + "." + meth("Name") + "(), size: i64(" + tmp + "." + meth("Size") + "()), mode: u32(" + tmp + "." + meth("Mode") + "()), mtime_sec: " + mt + ".unix(), mtime_nsec: i64(" + mt + ".nanosecond())}", true
+	return []string{mt + " := " + v + "." + meth("ModTime") + "()"}, "go2v.FileInfo{name: " + v + "." + meth("Name") + "(), size: i64(" + v + "." + meth("Size") + "()), mode: u32(" + v + "." + meth("Mode") + "()), mtime_sec: " + mt + ".unix(), mtime_nsec: i64(" + mt + ".nanosecond())}"
 }
 
 // duckTypeArgs lists (", A, B") the concrete argument types passed to duck
@@ -3247,15 +3474,20 @@ func dedupe(xs []string) []string {
 // top-level function and returns a closure that only forwards to it: V
 // renders types inside a generic closure (interface casts, multi-return
 // structs, struct literals) with its first instance's type arguments,
-// while generic function calls are instantiated per instance. Closures
-// with mut captures keep their body (their copies must persist).
+// while generic function calls are instantiated per instance.
 func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []string, params, res, body string) string {
 	if len(t.duckLetters) > 0 || len(caps) < len(objs) || len(caps) > len(objs)+1 {
 		return "" // (one extra: the dummy capture of capture-less closures)
 	}
 	var hps, args []string
 	for i, c := range caps[:len(objs)] {
-		if strings.HasPrefix(c, "mut ") || t.boxed[objs[i]] {
+		if t.boxed[objs[i]] {
+			return ""
+		}
+		// a mut capture goes in as a mut param: the closure's own copy
+		// still holds the state between calls. Not for pointers: V passes
+		// `*s` for a `mut s &T` param's mut-method receiver
+		if _, isPtr := objs[i].Type().Underlying().(*types.Pointer); isPtr && strings.HasPrefix(c, "mut ") {
 			return ""
 		}
 		hps = append(hps, c+" "+t.vType(objs[i].Type()))
@@ -3388,6 +3620,22 @@ func (t *pkgT) shadowedPromoted(sel *types.Selection) bool {
 			return true
 		}
 	}
+	// another embedded field also provides it (deeper, so Go picks this
+	// one; V reports the call as ambiguous)
+	if st, ok := base.Underlying().(*types.Struct); ok && len(sel.Index()) > 1 {
+		for i := 0; i < st.NumFields(); i++ {
+			f := st.Field(i)
+			if !f.Embedded() || i == sel.Index()[0] {
+				continue
+			}
+			fms := types.NewMethodSet(types.NewPointer(derefType(f.Type())))
+			for j := 0; j < fms.Len(); j++ {
+				if t.objName(fms.At(j).Obj()) == name {
+					return true
+				}
+			}
+		}
+	}
 	return false
 }
 
@@ -3477,4 +3725,135 @@ func isMethodCall(info *types.Info, c *ast.CallExpr) bool {
 func isLoweredArr(t *pkgT, n *types.Named) bool {
 	a, ok := n.Underlying().(*types.Array)
 	return ok && t.loweredArray(a)
+}
+
+func (t *pkgT) panicUnreachable() {
+	t.p("panic('go2v: unreachable')")
+}
+
+// balanceChain rebuilds a long left-deep chain of one logical operator
+// (a || b || c ...) as a balanced tree: V's checker stops at 40 nested
+// expression levels.
+func (t *pkgT) balanceChain(x *ast.BinaryExpr) (ast.Expr, bool) {
+	if x.Op != token.LOR && x.Op != token.LAND {
+		return nil, false
+	}
+	var ops []ast.Expr
+	var walk func(e ast.Expr)
+	walk = func(e ast.Expr) {
+		if b, ok := e.(*ast.BinaryExpr); ok && b.Op == x.Op {
+			walk(b.X)
+			walk(b.Y)
+			return
+		}
+		ops = append(ops, e)
+	}
+	walk(x)
+	if len(ops) <= 16 {
+		return nil, false
+	}
+	tv := t.info.Types[x]
+	var build func(xs []ast.Expr) ast.Expr
+	build = func(xs []ast.Expr) ast.Expr {
+		if len(xs) == 1 {
+			return xs[0]
+		}
+		m := len(xs) / 2
+		be := &ast.BinaryExpr{X: build(xs[:m]), Op: x.Op, OpPos: x.OpPos, Y: build(xs[m:])}
+		pe := &ast.ParenExpr{X: be}
+		t.info.Types[be] = tv
+		t.info.Types[pe] = tv
+		return pe
+	}
+	l, r := build(ops[:len(ops)/2]), build(ops[len(ops)/2:])
+	nb := &ast.BinaryExpr{X: l, Op: x.Op, OpPos: x.OpPos, Y: r}
+	t.info.Types[nb] = tv
+	return nb, true
+}
+
+// shimPkgVar reports a package variable of a shim package (io.Discard):
+// the shims declare them as V constants, which cannot be passed as mut.
+func (t *pkgT) shimPkgVar(e ast.Expr) bool {
+	se, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	v, ok := t.info.Uses[se.Sel].(*types.Var)
+	if !ok || v.Pkg() == nil || v.Pkg() == t.pkg || v.Parent() != v.Pkg().Scope() {
+		return false
+	}
+	pk := t.prog.byPath[v.Pkg().Path()]
+	return pk != nil && pk.Mode != modeTranslate
+}
+
+// fieldBase strips value field selections (a.b.c -> a), stopping at a
+// pointer hop (the pointee is on the heap anyway).
+func fieldBase(e ast.Expr) ast.Expr {
+	e = ast.Unparen(e)
+	for {
+		se, ok := e.(*ast.SelectorExpr)
+		if !ok {
+			return e
+		}
+		e = ast.Unparen(se.X)
+	}
+}
+
+// promotedFromShim: a method promoted from an embedded shim struct
+// (sync.Mutex.Lock): V may find it at several depths (ambiguous method)
+// where Go picks the shallowest, so the call names the embedding path.
+func (t *pkgT) promotedFromShim(sel *types.Selection) bool {
+	m, ok := sel.Obj().(*types.Func)
+	if !ok || m.Pkg() == nil || t.isTranslated(m.Pkg().Path()) {
+		return false
+	}
+	rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named)
+	if !ok || types.IsInterface(rn) {
+		return false
+	}
+	_, isStruct := rn.Underlying().(*types.Struct)
+	return isStruct
+}
+
+// cellAddrRe matches `&x.v`, the address of a boxed local's value.
+var cellAddrRe = regexp.MustCompile(`^&(\w+)\.v$`)
+
+// tpFieldOperand: a struct field typed by a type parameter whose type set
+// is strings and byte slices (`data T` with T ~string|~[]byte). V types
+// such a field by the first instance inside the generic struct's methods,
+// so Iterator[[]u8] indexed it with string_at: go through generic fns.
+func (t *pkgT) tpFieldOperand(x ast.Expr) (*types.TypeParam, bool) {
+	se, ok := ast.Unparen(x).(*ast.SelectorExpr)
+	if !ok {
+		return nil, false
+	}
+	if sel := t.info.Selections[se]; sel == nil || sel.Kind() != types.FieldVal {
+		return nil, false
+	}
+	tp, ok := t.typeOf(x).(*types.TypeParam)
+	if !ok {
+		return nil, false
+	}
+	it, ok := tp.Constraint().Underlying().(*types.Interface)
+	if !ok {
+		return nil, false
+	}
+	str, bs := false, false
+	for i := 0; i < it.NumEmbeddeds(); i++ {
+		u, ok := it.EmbeddedType(i).(*types.Union)
+		if !ok {
+			continue
+		}
+		for j := 0; j < u.Len(); j++ {
+			switch tu := u.Term(j).Type().Underlying().(type) {
+			case *types.Basic:
+				str = str || tu.Info()&types.IsString != 0
+			case *types.Slice:
+				if b, ok := tu.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Byte {
+					bs = true
+				}
+			}
+		}
+	}
+	return tp, str && bs
 }

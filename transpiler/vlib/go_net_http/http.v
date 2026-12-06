@@ -86,7 +86,7 @@ pub fn (h Header) get(key string) string {
 	return vs[0]
 }
 
-pub fn (h Header) values(key string) []string {
+pub fn (h Header) values_(key string) []string {
 	return h[canonical_header_key(key)] or { []string{} }
 }
 
@@ -108,6 +108,26 @@ fn (h Header) sorted_keys() []string {
 	mut ks := h.keys()
 	ks.sort()
 	return ks
+}
+
+// write_subset is Header.WriteSubset: wire format, sorted keys, keys in
+// exclude left out.
+pub fn (h Header) write_subset(w go_io.Writer, exclude map[string]bool) ! {
+	mut ww := w
+	for k in h.sorted_keys() {
+		if exclude[k] {
+			continue
+		}
+		for v in h[k] {
+			line := k + ': ' + v.replace_each(['\r', ' ', '\n', ' ']).trim_space() + '\r\n'
+			ww.write(line.bytes())!
+		}
+	}
+}
+
+// write is Header.Write.
+pub fn (h Header) write(w go_io.Writer) ! {
+	h.write_subset(w, map[string]bool{})!
 }
 
 // ---- status ----
@@ -188,6 +208,15 @@ pub mut:
 	path_values    map[string]string
 	pattern        string
 	get_body       fn () !go_io.ReadCloser = unsafe { nil }
+	tls            &TLSConnState = unsafe { nil } // go2v serves plain HTTP only
+}
+
+// TLSConnState stands in for tls.ConnectionState (never set).
+pub struct TLSConnState {
+pub:
+	version            u16
+	handshake_complete bool
+	server_name        string
 }
 
 pub fn no_body() go_io.ReadCloser {
@@ -257,7 +286,51 @@ pub fn (r &Request) referer() string {
 	return r.header.get('Referer')
 }
 
+// parse_form is Request.ParseForm: the URL query plus an urlencoded body.
+pub fn (r &Request) parse_form() ! {
+	if r.form.len > 0 {
+		return
+	}
+	mut f := map[string][]string{}
+	if r.url != unsafe { nil } {
+		q := go_net_url.parse_query(r.url.raw_query) or { go_net_url.Values(map[string][]string{}) }
+		for k, v in q {
+			f[k] = v.clone()
+		}
+	}
+	if r.method in ['POST', 'PUT', 'PATCH']
+		&& r.header.get('Content-Type').starts_with('application/x-www-form-urlencoded') {
+		data := go_io.read_all(r.body)!
+		q := go_net_url.parse_query(data.bytestr())!
+		for k, v in q {
+			mut cur := f[k] or { []string{} }
+			cur << v
+			f[k] = cur
+		}
+	}
+	unsafe {
+		mut p := r
+		p.form = go_net_url.Values(f)
+	}
+}
+
+// cookie is Request.Cookie.
+pub fn (r &Request) cookie(name string) !&Cookie {
+	cs := r.cookies()
+	for i in 0 .. cs.len {
+		if cs[i].name == name {
+			return cs[i]
+		}
+	}
+	return err_no_cookie
+}
+
 pub fn (r &Request) form_value(key string) string {
+	if v := r.form[key] {
+		if v.len > 0 {
+			return v[0]
+		}
+	}
 	q := r.url.query()
 	if v := q[key] {
 		if v.len > 0 {
@@ -923,6 +996,49 @@ pub mut:
 	force_attempt_http2     bool
 	proxy                   fn (&Request) !&go_net_url.URL = unsafe { nil }
 	dial_context            fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
+	dial_tls                fn (string, string) !go_net.Conn = unsafe { nil }
+	dial_tls_context        fn (go_context.Context, string, string) !go_net.Conn = unsafe { nil }
+	protocols               &Protocols = unsafe { nil } // go2v speaks HTTP/1.1 only
+	tls_client_config       &TLSConfig = unsafe { nil }
+}
+
+// TLSConfig holds the tls.Config fields code sets on a Transport (the V
+// client does its own TLS; these are recorded, not acted on).
+pub struct TLSConfig {
+pub mut:
+	next_protos          []string
+	server_name          string
+	insecure_skip_verify bool
+}
+
+// Protocols is http.Protocols (recorded, not acted on: go2v is HTTP/1.1).
+pub struct Protocols {
+mut:
+	bits int
+}
+
+pub fn (p &Protocols) http1() bool {
+	return p.bits & 1 != 0
+}
+
+pub fn (mut p Protocols) set_http1(ok bool) {
+	p.bits = if ok { p.bits | 1 } else { p.bits & ~1 }
+}
+
+pub fn (p &Protocols) http2() bool {
+	return p.bits & 2 != 0
+}
+
+pub fn (mut p Protocols) set_http2(ok bool) {
+	p.bits = if ok { p.bits | 2 } else { p.bits & ~2 }
+}
+
+pub fn (p &Protocols) unencrypted_http2() bool {
+	return p.bits & 4 != 0
+}
+
+pub fn (mut p Protocols) set_unencrypted_http2(ok bool) {
+	p.bits = if ok { p.bits | 4 } else { p.bits & ~4 }
 }
 
 pub fn (mut t Transport) round_trip(r &Request) !&Response {
@@ -1329,8 +1445,46 @@ pub mut:
 	unparsed    []string
 }
 
+// str is Cookie.String: the Set-Cookie serialization (or the Cookie
+// header form when only name and value are set).
 pub fn (c &Cookie) str() string {
-	return c.name + '=' + c.value
+	mut b := c.name + '=' + c.value
+	if c.path.len > 0 {
+		b += '; Path=' + c.path
+	}
+	if c.domain.len > 0 {
+		b += '; Domain=' + c.domain.trim_left('.')
+	}
+	if !c.expires.is_zero() {
+		b += '; Expires=' + c.expires.utc().format('Mon, 02 Jan 2006 15:04:05 GMT')
+	}
+	if c.max_age > 0 {
+		b += '; Max-Age=' + c.max_age.str()
+	} else if c.max_age < 0 {
+		b += '; Max-Age=0'
+	}
+	if c.http_only {
+		b += '; HttpOnly'
+	}
+	if c.secure {
+		b += '; Secure'
+	}
+	match c.same_site {
+		2 { b += '; SameSite=Lax' }
+		3 { b += '; SameSite=Strict' }
+		4 { b += '; SameSite=None' }
+		else {}
+	}
+	if c.partitioned {
+		b += '; Partitioned'
+	}
+	return b
+}
+
+// set_cookie is http.SetCookie.
+pub fn set_cookie(w ResponseWriter, c &Cookie) {
+	mut ww := w
+	ww.header().add('Set-Cookie', c.str())
 }
 
 fn cookie_line(cs []&Cookie) string {

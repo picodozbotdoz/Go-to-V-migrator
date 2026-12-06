@@ -391,8 +391,41 @@ func terminates(list []ast.Stmt) bool {
 		}
 	case *ast.ForStmt:
 		return s.Cond == nil && !hasBreak(s.Body)
+	case *ast.SwitchStmt:
+		return clausesTerminate(s.Body)
+	case *ast.TypeSwitchStmt:
+		return clausesTerminate(s.Body)
 	}
 	return false
+}
+
+// clausesTerminate is Go's terminating-statement rule for a switch body:
+// a default clause, no break, and every clause terminating or falling
+// through.
+func clausesTerminate(body *ast.BlockStmt) bool {
+	hasDefault := false
+	for _, c := range body.List {
+		cc, ok := c.(*ast.CaseClause)
+		if !ok {
+			return false
+		}
+		if cc.List == nil {
+			hasDefault = true
+		}
+		blk := &ast.BlockStmt{List: cc.Body}
+		if hasBreak(blk) {
+			return false
+		}
+		if n := len(cc.Body); n > 0 {
+			if b, ok := cc.Body[n-1].(*ast.BranchStmt); ok && b.Tok == token.FALLTHROUGH {
+				continue
+			}
+		}
+		if !terminates(cc.Body) {
+			return false
+		}
+	}
+	return hasDefault
 }
 
 func hasBreak(b *ast.BlockStmt) bool {

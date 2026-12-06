@@ -131,7 +131,12 @@ func (t *pkgT) redoSafeStmts(list []ast.Stmt, obj types.Object) bool {
 				used := t.info.Uses[st.Label]
 				return !inLoop && used != nil && t.objName(used) == t.objName(obj)
 			}
-			return st.Label == nil // labeled break/continue would mis-bind
+			if st.Tok == token.FALLTHROUGH {
+				return true
+			}
+			// labeled break/continue would mis-bind; unlabeled ones outside
+			// an inner loop would bind to the wrapper loop
+			return st.Label == nil && inLoop
 		case *ast.LabeledStmt:
 			return walkStmt(st.Stmt, inLoop)
 		case *ast.BlockStmt:
@@ -174,6 +179,9 @@ func (t *pkgT) stmt(s ast.Stmt) {
 	case *ast.ExprStmt:
 		t.emitExprStmt(s.X)
 	case *ast.AssignStmt:
+		if t.droppedShimFieldAssign(s) {
+			return
+		}
 		t.emitAssign(s)
 	case *ast.IncDecStmt:
 		if se, ok := ast.Unparen(s.X).(*ast.StarExpr); ok {
@@ -311,13 +319,25 @@ func (t *pkgT) emitExprStmt(e ast.Expr) {
 		t.p("_ := %s", t.expr(e))
 		return
 	}
-	t.p("%s", t.expr(e))
+	x := t.expr(e)
+	if isIdentLike(x) && !strings.HasSuffix(x, ")") {
+		// a call lowered to a value (errors.As -> its ok temp): V rejects
+		// an unused expression
+		t.p("_ = %s", x)
+		return
+	}
+	t.p("%s", x)
 }
 
 func (t *pkgT) resultZeros(sig *types.Signature) string {
 	r := sig.Results()
 	var zs []string
 	for i := 0; i < r.Len()-1; i++ {
+		if r.Len() > 2 && isErrorType(r.At(i).Type()) {
+			t.imports["go2v"] = true
+			zs = append(zs, "go2v.ErrV{}") // see resultString
+			continue
+		}
 		zs = append(zs, t.zeroValue(r.At(i).Type()))
 	}
 	return strings.Join(zs, ", ")
@@ -378,9 +398,17 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 		}
 	}
 	if define && len(s.Rhs) == 1 && len(s.Lhs) == 1 {
-		if _, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
+		if st, star := ast.Unparen(s.Rhs[0]).(*ast.StarExpr); star {
 			t.derefCopy = true
 			defer func() { t.derefCopy = false }()
+			if id, ok := ast.Unparen(st.X).(*ast.Ident); ok {
+				if v, ok := t.info.Uses[id].(*types.Var); ok && t.mutParam[v] && !t.copyParm[v] {
+					// x := *p of a `mut p T` param: V types p as &T, so a
+					// plain copy would alias the caller's struct
+					t.derefStructCopy = true
+					defer func() { t.derefStructCopy = false }()
+				}
+			}
 		}
 	}
 	if len(s.Rhs) == 1 && t.allBlankIdents(s.Lhs) {
@@ -388,6 +416,12 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			if tv, ok := t.info.Types[c.Fun]; !ok || !tv.IsType() {
 				// _, _ = f(): a call statement (mapped methods such as
 				// strings.Builder.write_rune return nothing in V)
+				if id, ok := ast.Unparen(c.Fun).(*ast.Ident); ok {
+					if b, ok := t.info.Uses[id].(*types.Builtin); ok && b.Name() == "append" {
+						t.p("_ = %s", t.expr(c)) // _ = append(dst[:0], x...)
+						return
+					}
+				}
 				t.emitExprStmt(c)
 				return
 			}
@@ -501,6 +535,16 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 				return
 			}
 		}
+		if !define && len(s.Rhs) == 1 && len(s.Lhs) > 1 {
+			// v, ok = f() with an interface v and a concrete result
+			if tu, ok := t.typeOf(s.Rhs[0]).(*types.Tuple); ok && tu.Len() == len(s.Lhs) && t.ifaceResultStore(s.Lhs, s.Rhs[0], t.expr(s.Rhs[0]), false) {
+				return
+			}
+		}
+		if !define && len(s.Rhs) == 1 && len(s.Lhs) > 1 && t.anyDeref(s.Lhs) {
+			t.emitTupleAssign(s.Lhs, t.expr(s.Rhs[0]), false) // *p, b = f()
+			return
+		}
 		if define {
 			t.predeclareBoxed(s.Lhs)
 		}
@@ -527,7 +571,7 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 			}
 			define = false
 		}
-		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs)) {
+		if !define && len(s.Rhs) == len(s.Lhs) && (t.anyDeref(s.Lhs) || t.tupleCallOnTarget(s) || t.anyForeignGlobal(s.Lhs) || t.anyFixedArray(s.Lhs) || t.anyPMapIndex(s.Lhs) || t.anySelfMethodCall(s)) {
 			// V rejects derefs in parallel assignment, foreign globals must
 			// store through their setters, and call results cannot be
 			// assigned twice: go through temps
@@ -695,6 +739,44 @@ func (t *pkgT) emitSelfReslice(l ast.Expr, sl *ast.SliceExpr) {
 }
 
 // emitStore assigns val to an lvalue.
+// hoistMapIndexInLHS binds map reads used as slice/array indexes on the
+// left side (`out[at[k]].f = v`) to temps: V's cgen turns the inner map
+// read into a map store with no value.
+func (t *pkgT) hoistMapIndexInLHS(l ast.Expr) ast.Expr {
+	switch x := ast.Unparen(l).(type) {
+	case *ast.SelectorExpr:
+		if _, isPkg := t.info.Uses[identOf(x.X)].(*types.PkgName); isPkg {
+			return l
+		}
+		nx := t.hoistMapIndexInLHS(x.X)
+		if nx != x.X {
+			cp := *x
+			cp.X = nx
+			return &cp
+		}
+	case *ast.IndexExpr:
+		if _, isMap := t.typeOf(x.X).Underlying().(*types.Map); isMap {
+			return l
+		}
+		nx := t.hoistMapIndexInLHS(x.X)
+		idx := x.Index
+		if mi, ok := ast.Unparen(x.Index).(*ast.IndexExpr); ok {
+			if _, isMap := t.typeOf(mi.X).Underlying().(*types.Map); isMap {
+				tmp := t.tmp("mi")
+				it := t.typeOf(x.Index)
+				t.p("%s := %s", tmp, t.expr(x.Index))
+				idx = t.synthIdent(tmp, it)
+			}
+		}
+		if nx != x.X || idx != x.Index {
+			cp := *x
+			cp.X, cp.Index = nx, idx
+			return &cp
+		}
+	}
+	return l
+}
+
 func (t *pkgT) emitStore(l ast.Expr, val string) {
 	for strings.HasPrefix(val, "unsafe { unsafe { ") && strings.HasSuffix(val, " } }") {
 		val = val[len("unsafe { ") : len(val)-2] // V rejects nested unsafe
@@ -702,6 +784,20 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 	if t.pmapStore(l, val) {
 		return
 	}
+	if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+		if mt, isMap := t.typeOf(ix.X).Underlying().(*types.Map); isMap {
+			if _, isCall := ast.Unparen(ix.Index).(*ast.CallExpr); isCall {
+				// `m[string(k)] = v`: V's cgen garbles a cast key in an
+				// index store (`&(string[]){*((string *)(&k)) = }`)
+				tmp := t.tmp("mk")
+				t.p("%s := %s", tmp, t.valueExpr(ix.Index, mt.Key(), true))
+				cp := *ix
+				cp.Index = t.synthIdent(tmp, mt.Key())
+				l = &cp
+			}
+		}
+	}
+	l = t.hoistMapIndexInLHS(l)
 	if sel, ok := ast.Unparen(l).(*ast.SelectorExpr); ok {
 		// a shim package variable that V declares const (time.Local,
 		// net.DefaultResolver): assigned through the shim's setter
@@ -731,7 +827,7 @@ func (t *pkgT) emitStore(l ast.Expr, val string) {
 			t.p("%s := %s", tmp, target)
 			target = tmp
 		}
-		t.p("unsafe { *%s = %s }", strings.ReplaceAll(target, "unsafe { nil }", "nil"), strings.ReplaceAll(val, "unsafe { nil }", "nil"))
+		t.p("unsafe { *%s = %s }", stripUnsafe(strings.ReplaceAll(target, "unsafe { nil }", "nil")), stripUnsafe(strings.ReplaceAll(val, "unsafe { nil }", "nil")))
 		return
 	}
 	if _, isPtr := t.typeOf(l).(*types.Pointer); isPtr && isIdentLike(val) {
@@ -804,6 +900,19 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 				t.p(format, target, "go2v.str_bytes("+t.expr(arg)+")")
 				return true
 			}
+		}
+		if types.IsInterface(st.Elem()) {
+			// []any << xs: V's escape check rejects the array (or the
+			// struct holding it) as a stack value; push element-wise
+			it := t.tmp("ae")
+			src := t.expr(arg)
+			if src == target {
+				src += ".clone()" // append(xs, xs...)
+			}
+			t.p("for %s in %s {", it, src)
+			t.p("\t"+format, target, it)
+			t.p("}")
+			return true
 		}
 		t.p(format, target, t.expr(arg))
 		return true
@@ -887,7 +996,14 @@ func (t *pkgT) emitCommaOkAssert(s *ast.AssignStmt, r *ast.TypeAssertExpr, defin
 	if st := t.typeOf(r.X); true {
 		cond := t.ifaceTest(x, st, ty)
 		t.assignOrDefine(s.Lhs[1], cond, define)
-		t.assignOrDefine(s.Lhs[0], "if "+cond+" { "+t.ifaceExtract(x, st, ty)+" } else { "+t.zeroValue(ty)+" }", define)
+		ext := t.ifaceExtract(x, st, ty)
+		if strings.HasPrefix(ext, "go2v.any_as[") {
+			// an if-expression's type is fixed by the first instance of a
+			// generic fn; a call result is not
+			t.assignOrDefine(s.Lhs[0], "go2v.any_as_or"+strings.TrimPrefix(ext, "go2v.any_as"), define)
+			return
+		}
+		t.assignOrDefine(s.Lhs[0], "if "+cond+" { "+ext+" } else { "+t.zeroValue(ty)+" }", define)
 		return
 	}
 	tyName := t.matchTypeName(ty)
@@ -948,19 +1064,40 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 	errL := lhs[len(lhs)-1]
 	vals := lhs[:len(lhs)-1]
 	errName := ""
-	if obj := t.identObj(errL); obj != nil && t.boxed[obj] {
+	// `result, err = f(result, err)`: the call reads the error variable, so
+	// it is cleared only after a successful call, not before it
+	obj0 := t.identObj(errL)
+	readsErr := false
+	if obj0 != nil && !(define && t.isNewDef(errL)) {
+		ast.Inspect(call, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && t.info.Uses[id] == obj0 {
+				readsErr = true
+			}
+			return !readsErr
+		})
+	}
+	okFlag := ""
+	clearErr := func(name string) {
+		if readsErr {
+			okFlag = t.tmp("eok")
+			t.p("mut %s := true", okFlag)
+			return
+		}
+		t.p("%s = IError(none)", name)
+	}
+	if obj := obj0; obj != nil && t.boxed[obj] {
 		errName = t.objName(obj) + ".v"
 		if define && t.isNewDef(errL) && !t.boxDeclared[obj] {
 			t.p("%s", t.defineLine(obj, "IError(none)"))
 		} else {
-			t.p("%s = IError(none)", errName)
+			clearErr(errName)
 		}
 	} else if obj != nil && t.errVar[obj] {
 		errName = t.objName(obj)
 		if define && t.isNewDef(errL) {
 			t.p("mut %s := IError(none)", errName)
 		} else {
-			t.p("%s = IError(none)", errName)
+			clearErr(errName)
 		}
 	} else if obj != nil && !t.errVar[obj] {
 		// error variable is never read
@@ -979,6 +1116,10 @@ func (t *pkgT) emitResultAssign(lhs []ast.Expr, call ast.Expr, define bool) {
 		zeros = t.partialZeros(sig)
 	} else if errName != "" {
 		onErr = errName + " = err; "
+	}
+	if okFlag != "" {
+		onErr = okFlag + " = false; " + onErr
+		defer t.p("if %s { %s = IError(none) }", okFlag, errName)
 	}
 	orBlock := " or { " + onErr + zeros + " }"
 	if zeros == "" {
@@ -1052,6 +1193,39 @@ func (t *pkgT) emitTupleAssign(vals []ast.Expr, rhs string, define bool) {
 			tmp := t.tmp("sv")
 			t.p("%s := %s", tmp, rhs)
 			t.emitStore(vals[0], tmp)
+			return
+		}
+	}
+	if !define && len(vals) > 1 {
+		hasStar := false
+		for _, v := range vals {
+			if _, isStar := ast.Unparen(v).(*ast.StarExpr); isStar {
+				hasStar = true
+			}
+		}
+		if hasStar {
+			// *p, b = f(): V needs deref stores in unsafe; go through temps
+			var tmps []string
+			for _, v := range vals {
+				if id, ok := v.(*ast.Ident); ok && id.Name == "_" {
+					tmps = append(tmps, "_")
+				} else {
+					tmps = append(tmps, t.tmp("sv"))
+				}
+			}
+			t.p("%s := %s", strings.Join(tmps, ", "), rhs)
+			for i, v := range vals {
+				if tmps[i] != "_" {
+					val := tmps[i]
+					if lt := t.typeOf(v); lt != nil {
+						switch lt.Underlying().(type) {
+						case *types.Slice, *types.Map:
+							val = "unsafe { " + val + " }" // V: array2 = array1
+						}
+					}
+					t.emitStore(v, val)
+				}
+			}
 			return
 		}
 	}
@@ -1155,6 +1329,39 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 // stores the raw pointer and lists it among the interface's variants.
 func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, define bool) bool {
 	tu, ok := t.typeOf(call).(*types.Tuple)
+	if ok && len(vals) > 1 && (len(vals) == tu.Len()-1 || len(vals) == tu.Len()) && !define {
+		// r.a, r.b = os.Pipe(): concrete results into interface targets
+		conv := false
+		for i, v := range vals {
+			lt := t.typeOf(v)
+			if id, ok := v.(*ast.Ident); ok && id.Name == "_" {
+				continue
+			}
+			conv = conv || lt != nil && types.IsInterface(lt) && !types.IsInterface(tu.At(i).Type())
+		}
+		if !conv {
+			return false
+		}
+		var tmps []string
+		for i := range vals {
+			tmps = append(tmps, t.tmp("cr"))
+			_ = i
+		}
+		t.p("%s := %s", strings.Join(tmps, ", "), rhs)
+		for i, v := range vals {
+			if id, ok := v.(*ast.Ident); ok && id.Name == "_" {
+				continue
+			}
+			rt := tu.At(i).Type()
+			id := ast.NewIdent(tmps[i])
+			vr := types.NewVar(call.Pos(), t.pkg, tmps[i], rt)
+			t.info.Uses[id] = vr
+			t.info.Types[id] = types.TypeAndValue{Type: rt}
+			t.nm.names[vr] = tmps[i]
+			t.emitStore(v, t.valueExpr(id, t.typeOf(v), false))
+		}
+		return true
+	}
 	if len(vals) != 1 || !ok || tu.Len() != 2 || define && t.isNewDef(vals[0]) {
 		return false
 	}
@@ -1177,6 +1384,30 @@ func (t *pkgT) ifaceResultStore(vals []ast.Expr, call ast.Expr, rhs string, defi
 
 func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 	ctx := t.fn
+	if ctx != nil && ctx.parent == nil && len(s.Results) == 1 && headerRefSig(ctx.sig) {
+		if _, isCall := ast.Unparen(s.Results[0]).(*ast.CallExpr); !isCall {
+			t.p("return unsafe { &%s }", t.expr(s.Results[0]))
+			return
+		}
+	}
+	if len(s.Results) == 1 && ctx != nil && !ctx.defersBeforeReturn && len(ctx.named) == 0 {
+		if c, ok := ast.Unparen(s.Results[0]).(*ast.CallExpr); ok && len(c.Args) == 1 {
+			if se, ok := c.Fun.(*ast.SelectorExpr); ok {
+				if m, ok := t.info.Uses[se.Sel].(*types.Func); ok && (t.stdMethodKey(m) == "bytes.Buffer.WriteString" || t.stdMethodKey(m) == "strings.Builder.WriteString") {
+					// `return b.WriteString(s)`: V's Builder.write_string
+					// returns nothing
+					tmp := t.tmp("ws")
+					t.p("%s := %s", tmp, t.expr(c.Args[0]))
+					saved := c.Args[0]
+					c.Args[0] = t.synthIdent(tmp, types.Typ[types.String])
+					t.stmt(&ast.ExprStmt{X: c})
+					c.Args[0] = saved
+					t.p("return %s.len", tmp)
+					return
+				}
+			}
+		}
+	}
 	if ctx != nil && ctx.parent != nil {
 		// `return &f` of a closure-local struct: V refuses the address of
 		// a closure's stack value; f is dead after return, so copy it
@@ -1216,10 +1447,23 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 				var tmps []string
 				for i, r := range s.Results {
 					tmp := t.tmp("rv")
-					t.p("%s := %s", tmp, t.valueExpr(r, ctx.named[i].Type(), false))
+					v := t.valueExpr(r, ctx.named[i].Type(), false)
+					switch ctx.named[i].Type().Underlying().(type) {
+					case *types.Slice, *types.Map:
+						if _, pm := t.isPMap(ctx.named[i].Type()); !pm && isIdentLike(v) {
+							v = "unsafe { " + v + " }" // V: cannot copy map
+						}
+					}
+					t.p("%s := %s", tmp, v)
 					tmps = append(tmps, tmp)
 				}
 				for i, l := range lhs {
+					switch ctx.named[i].Type().Underlying().(type) {
+					case *types.Slice, *types.Map:
+						if _, pm := t.isPMap(ctx.named[i].Type()); !pm {
+							tmps[i] = "unsafe { " + tmps[i] + " }" // V rejects array = array, map = map
+						}
+					}
 					t.emitStore(l, tmps[i])
 				}
 			} else {
@@ -1259,6 +1503,9 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 		var vs []string
 		for i, r := range results {
 			vs = append(vs, t.retValue(r, sig.Results().At(i).Type(), len(results) > 1))
+		}
+		if ctx.parent != nil && len(vs) == 1 && recFnOf(sig) != nil {
+			vs[0] = "voidptr(" + vs[0] + ")" // the literal returns voidptr (funcLit)
 		}
 		t.p("return %s", strings.Join(vs, ", "))
 		return
@@ -1470,8 +1717,14 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 	if s.Init == nil && s.Post == nil {
 		if s.Cond == nil {
 			t.p("%sfor {", lbl)
+		} else if c := t.cond(s.Cond); strings.Contains(strings.ReplaceAll(c, "unsafe {", ""), "{") {
+			// a struct literal in a V for header misparses
+			t.p("%sfor {", lbl)
+			t.p("\tif !(%s) {", c)
+			t.p("\t\tbreak")
+			t.p("\t}")
 		} else {
-			t.p("%sfor %s {", lbl, t.cond(s.Cond))
+			t.p("%sfor %s {", lbl, c)
 		}
 		t.block(s.Body.List)
 		t.p("}")
@@ -1483,14 +1736,23 @@ func (t *pkgT) emitFor(s *ast.ForStmt, label string) {
 		// braces (a struct literal) in a V for header misparse
 		simpleInit = false
 	}
-	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost && lbl == "" {
+	if s.Cond != nil && (s.Init != nil || s.Post != nil) && simpleInit && simplePost {
+		// a cond with a struct literal misparses too (only when the
+		// three-clause header is used; `for cond {` parses fine)
+		saved := t.pre
+		if strings.Contains(stripUnsafe(t.cond(s.Cond)), "{") {
+			simpleInit = false
+		}
+		t.pre = saved
+	}
+	if as, ok := s.Init.(*ast.AssignStmt); ok && as.Tok != token.DEFINE && simpleInit && simplePost {
 		// V's for-init must declare; hoist a plain assignment
 		t.p("%s", init)
 		init = ""
 	}
 	_, isExprInit := s.Init.(*ast.ExprStmt)
 	_, isIncInit := s.Init.(*ast.IncDecStmt)
-	if (isExprInit || isIncInit) && simpleInit && simplePost && lbl == "" {
+	if (isExprInit || isIncInit) && simpleInit && simplePost {
 		t.p("%s", init) // for f(); cond; post: V's for-init must declare
 		init = ""
 	}
@@ -1620,6 +1882,27 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			x = "(*" + x + ")[..]" // range over *[N]T walks the pointee
 		}
 	}
+	if id, ok := ast.Unparen(s.X).(*ast.Ident); ok && t.assignedIn(s.Body, t.info.Uses[id]) {
+		// Go evaluates the range operand once; V re-reads a variable the
+		// body reassigns (`for k, v in m { m = f(v) }` lost entries)
+		ro := t.tmp("ro")
+		t.p("%s := unsafe { %s }", ro, x)
+		x = ro
+	} else if _, isMap := xt.(*types.Map); (isMap || strings.Contains(x, "fn (")) && isCompositeLitExpr(s.X) {
+		// (a literal of closures: V drops the `;` after a void closure's
+		// last call when the literal is the range operand)
+		// `for k, mut v in {..}`: V's map literal is immutable; and
+		// `for v in T{..}` reads `T{` as the loop body
+		rl := t.tmp("rl")
+		t.p("mut %s := %s", rl, x)
+		x = rl
+	} else if !isCompositeLitExpr(s.X) && hasCompositeLit(s.X) {
+		// `for v in f(T{..})`: V's parser reads `T{` as the loop body
+		// (parentheses do not help); evaluate it first
+		rx := t.tmp("rx")
+		t.p("mut %s := %s", rx, x)
+		x = rx
+	}
 	var prologue []string
 	if kpro != "" {
 		prologue = append(prologue, kpro)
@@ -1645,8 +1928,22 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 				}
 			}
 		} else {
-			// integer range
-			t.p("%sfor %s in 0 .. %s {", lbl, k, x)
+			// integer range (a named int type: both bounds of that type)
+			lo := "0"
+			if _, named := t.typeOf(s.X).(*types.Named); named {
+				// V ranges only over plain integers: loop on an int and
+				// convert (k of the named type)
+				ri := t.tmp("ri")
+				if k != "_" {
+					prologue = append([]string{k + " := " + t.vType(t.typeOf(s.X)) + "(" + ri + ")"}, prologue...)
+				}
+				k, x = ri, "int("+x+")"
+			} else if tv := t.info.Types[s.X]; tv.Value != nil {
+				if vt := t.vType(tv.Type); vt != "int" && !isUntyped(tv.Type) {
+					lo = vt + "(0)"
+				}
+			}
+			t.p("%sfor %s in %s .. %s {", lbl, k, lo, x)
 		}
 	case *types.Slice, *types.Array:
 		if v == "_" {
@@ -1656,6 +1953,17 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 				t.p("%sfor %s in 0 .. %s.len {", lbl, k, x)
 			}
 		} else {
+			if el := elemOf(xt); strings.HasPrefix(v, "mut ") && el != nil && isPointerType(el) && isIdentLike(x) && !strings.Contains(x, "(") {
+				// `for i, mut p in ptrs`: V binds p as &&T (a returned p
+				// derefs once); walk the indexes and copy the pointer
+				ik := k
+				if ik == "_" {
+					ik = t.tmp("ri")
+				}
+				t.p("%sfor %s in 0 .. %s.len {", lbl, ik, x)
+				prologue = append([]string{v + " := " + x + "[" + ik + "]"}, prologue...)
+				goto bodyEmit
+			}
 			if strings.HasPrefix(v, "mut ") {
 				if _, lit := ast.Unparen(s.X).(*ast.CompositeLit); lit {
 					// V iterates a literal immutably: bind it first
@@ -1692,10 +2000,10 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		case ys == nil || ys.Params().Len() == 0:
 			t.p("%sfor _ in go2v.seq0_collect(%s) {", lbl, x)
 		case ys.Params().Len() == 1:
-			t.p("%sfor %s in go2v.seq_collect[%s](%s) {", lbl, k, t.vType(ys.Params().At(0).Type()), x)
+			t.p("%sfor %s in go2v.seq_collect[%s](%s) {", lbl, k, t.elemType(ys.Params().At(0).Type()), x)
 		default:
 			pr := t.tmp("kv")
-			t.p("%sfor %s in go2v.seq2_collect[%s, %s](%s) {", lbl, pr, t.vType(ys.Params().At(0).Type()), t.vType(ys.Params().At(1).Type()), x)
+			t.p("%sfor %s in go2v.seq2_collect[%s, %s](%s) {", lbl, pr, t.elemType(ys.Params().At(0).Type()), t.elemType(ys.Params().At(1).Type()), x)
 			var bind []string
 			if k != "_" {
 				bind = append(bind, k+" := "+pr+".k")
@@ -1709,6 +2017,7 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		t.warn(s, "unsupported range over %s", xt)
 		t.p("%sfor %s, %s in %s {", lbl, k, v, x)
 	}
+bodyEmit:
 	t.ind++
 	for _, p := range prologue {
 		t.p("%s", p)
@@ -1852,7 +2161,7 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 		}
 		pre := t.pre
 		t.pre = saved
-		cond := strings.Join(conds, " || ")
+		cond := joinBalanced(conds, " || ")
 		switch {
 		case first:
 			t.pre = append(t.pre, pre...)
@@ -1914,7 +2223,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 			}
 		}
 		if len(cs) > 0 {
-			conds[cc] = strings.Join(cs, " || ")
+			conds[cc] = joinBalanced(cs, " || ")
 			all = append(all, cs...)
 		}
 	}
@@ -1924,7 +2233,7 @@ func (t *pkgT) emitSwitchFallthrough(s *ast.SwitchStmt) {
 		if !ok {
 			cond = "true"
 			if len(all) > 0 {
-				cond = "!(" + strings.Join(all, " || ") + ")"
+				cond = "!(" + joinBalanced(all, " || ") + ")"
 			}
 		}
 		t.p("if %s || (!%s && (%s)) {", fall, matched, cond)
@@ -2221,7 +2530,7 @@ func (t *pkgT) emitDeferSetup(body *ast.BlockStmt) {
 func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	call := s.Call
 	// defer func() { ... }()
-	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) && !containsDefer(fl.Body) {
+	if fl, ok := call.Fun.(*ast.FuncLit); ok && len(call.Args) == 0 && t.fn.deferStack == "" && !containsReturn(fl.Body) && !containsDefer(fl.Body) && !containsLoop(fl.Body) {
 		t.p("defer {")
 		saved := t.fn
 		t.fn = &funcCtx{sig: t.info.Types[fl].Type.(*types.Signature), parent: saved, errRename: saved.errRename}
@@ -2242,6 +2551,15 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 		t.p("%s := %s", tmp, t.expr(inner))
 		fid := t.synthIdent(tmp, ft)
 		fid.NamePos = call.Pos() // keeps the temp outside the call's span for capture analysis
+		nc.Fun = fid
+	} else if fl, ok := call.Fun.(*ast.FuncLit); ok && containsLoop(fl.Body) {
+		// V rejects `break` anywhere inside a defer block, even in a
+		// nested closure: build the closure first, defer only its call
+		tmp := t.tmp("dfn")
+		ft := t.typeOf(fl)
+		t.p("%s := %s", tmp, t.expr(fl))
+		fid := t.synthIdent(tmp, ft)
+		fid.NamePos = call.Pos()
 		nc.Fun = fid
 	}
 	for i, a := range call.Args {
@@ -2264,7 +2582,11 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 			mutArg = true // PMap operations take a mut receiver
 		}
 		if mutArg {
-			t.p("mut %s := %s", tmp, t.valueExpr(a, pt, false))
+			v := t.valueExpr(a, pt, false)
+			if _, isSl := at.Underlying().(*types.Slice); isSl && isIdentLike(v) {
+				v = "unsafe { " + v + " }" // V: `mut a2 := a1` wants clone; Go shares
+			}
+			t.p("mut %s := %s", tmp, v)
 		} else {
 			t.p("%s := %s", tmp, t.valueExpr(a, pt, false))
 		}
@@ -2443,7 +2765,13 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			if pre != "" {
 				prologue = append(prologue, pre)
 			}
-			head = t.expr(comm.Chan) + " <- " + val + " {"
+			chs := t.expr(comm.Chan)
+			if !isPlainIdent(chs) {
+				tmp := t.tmp("sc")
+				prologue = append(prologue, tmp+" := "+chs)
+				chs = tmp
+			}
+			head = chs + " <- " + val + " {"
 			// wake selects parked in go2v.sel_park
 			t.imports["go2v"] = true
 			armPre = "go2v.sel_notify()"
@@ -2582,12 +2910,23 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 	if _, isPtr := rt.(*types.Pointer); isPtr && multi && t.derefdIdent(r) {
 		return "unsafe { " + t.vType(rt) + "(voidptr(&" + t.expr(r) + ")) }"
 	}
+	if _, isPtr := rt.(*types.Pointer); isPtr {
+		if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil {
+			if v, ok := t.info.Uses[id].(*types.Var); ok && t.isParamOf(v, t.fn.sig) && !t.derefdIdent(r) {
+				// V's escape check rejects returning a pointer param
+				// unless its type is @[heap]
+				if e := t.expr(r); !strings.HasPrefix(e, "unsafe {") {
+					return "unsafe { " + e + " }"
+				}
+			}
+		}
+	}
 	if id, ok := ast.Unparen(r).(*ast.Ident); ok && multi && types.IsInterface(rt) {
 		if st := t.typeOf(id); st != nil && types.Identical(st, rt) {
 			if _, isVar := t.info.Uses[id].(*types.Var); isVar {
 				// V double-derefs a `mut` interface param in a multi-return
 				t.imports["go2v"] = true
-				return "go2v.cp(" + t.expr(id) + ")"
+				return "go2v.cpi(" + t.expr(id) + ")"
 			}
 		}
 	}
@@ -3013,4 +3352,157 @@ func (t *pkgT) anyFixedArray(lhs []ast.Expr) bool {
 		}
 	}
 	return false
+}
+
+// containsLoop reports a for/range statement in body outside nested
+// function literals: V rejects break (also `or { break }` of a channel
+// range) inside defer blocks, so such deferred literals run as closures.
+func containsLoop(body *ast.BlockStmt) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.ForStmt, *ast.RangeStmt:
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+// joinBalanced joins conditions with op, nesting long lists as a balanced
+// tree: V's checker stops at 40 nested expression levels.
+func joinBalanced(xs []string, op string) string {
+	if len(xs) <= 16 {
+		return strings.Join(xs, op)
+	}
+	m := len(xs) / 2
+	return "(" + joinBalanced(xs[:m], op) + ")" + op + "(" + joinBalanced(xs[m:], op) + ")"
+}
+
+// anyPMapIndex reports a PMap element among lhs: its store is a set()
+// call, which cannot take part in a parallel assignment.
+func (t *pkgT) anyPMapIndex(lhs []ast.Expr) bool {
+	for _, l := range lhs {
+		if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+			if _, pm := t.isPMap(t.typeOf(ix.X)); pm {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// droppedShimFields are fields of shim structs that go2v does not model
+// (HTTP/2 negotiation): plain assignments to them are dropped.
+var droppedShimFields = map[string]bool{
+	"net/http.Transport.TLSNextProto": true,
+}
+
+func (t *pkgT) droppedShimFieldAssign(s *ast.AssignStmt) bool {
+	if len(s.Lhs) != 1 || s.Tok != token.ASSIGN {
+		return false
+	}
+	se, ok := ast.Unparen(s.Lhs[0]).(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	sel := t.info.Selections[se]
+	if sel == nil || sel.Kind() != types.FieldVal {
+		return false
+	}
+	rn, ok := derefType(sel.Recv()).(*types.Named)
+	if !ok || rn.Obj().Pkg() == nil {
+		return false
+	}
+	return droppedShimFields[rn.Obj().Pkg().Path()+"."+rn.Obj().Name()+"."+se.Sel.Name]
+}
+
+func hasCompositeLit(e ast.Expr) bool {
+	found := false
+	ast.Inspect(e, func(n ast.Node) bool {
+		if _, ok := n.(*ast.CompositeLit); ok {
+			found = true
+		}
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		return !found
+	})
+	return found
+}
+
+func isCompositeLitExpr(e ast.Expr) bool {
+	_, ok := ast.Unparen(e).(*ast.CompositeLit)
+	return ok
+}
+
+// anySelfMethodCall: `a, b = a.m(), b.m()` on string variables; V's cgen
+// takes the receivers' addresses as temporaries of the wrong type.
+func (t *pkgT) anySelfMethodCall(s *ast.AssignStmt) bool {
+	if len(s.Lhs) < 2 {
+		return false
+	}
+	names := map[string]bool{}
+	for _, l := range s.Lhs {
+		if id, ok := ast.Unparen(l).(*ast.Ident); ok {
+			names[id.Name] = true
+		}
+	}
+	for _, r := range s.Rhs {
+		if c, ok := ast.Unparen(r).(*ast.CallExpr); ok {
+			// receivers, and args of std calls that map to string methods
+			// (strings.TrimSpace(a) -> a.trim_space())
+			cands := append([]ast.Expr{}, c.Args...)
+			if se, ok := ast.Unparen(c.Fun).(*ast.SelectorExpr); ok {
+				cands = append(cands, se.X)
+			}
+			for _, x := range cands {
+				if id, ok := ast.Unparen(x).(*ast.Ident); ok && names[id.Name] {
+					if b, ok := t.typeOf(id).Underlying().(*types.Basic); ok && b.Info()&types.IsString != 0 {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func elemOf(tt types.Type) types.Type {
+	switch u := tt.(type) {
+	case *types.Slice:
+		return u.Elem()
+	case *types.Array:
+		return u.Elem()
+	}
+	return nil
+}
+
+func isPointerType(tt types.Type) bool {
+	_, ok := tt.Underlying().(*types.Pointer)
+	return ok
+}
+
+// assignedIn reports whether body assigns obj (plain or op assignment).
+func (t *pkgT) assignedIn(body ast.Node, obj types.Object) bool {
+	if obj == nil || body == nil {
+		return false
+	}
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if a, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range a.Lhs {
+				if id, ok := ast.Unparen(l).(*ast.Ident); ok && (t.info.Uses[id] == obj) {
+					found = true
+				}
+			}
+		}
+		return true
+	})
+	return found
 }

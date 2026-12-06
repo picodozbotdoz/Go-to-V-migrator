@@ -213,3 +213,28 @@ pub const err_unsupported = new('unsupported operation')
 pub fn as_dyn(e IError, target go2v.Any) bool {
 	return false
 }
+
+fn zero_of[T]() T {
+	$if T is $pointer {
+		return unsafe { nil }
+	} $else {
+		return T{}
+	}
+}
+
+// as_type is errors.AsType (Go 1.26).
+// as_type_box is as_type for a non-struct error type T, which travels in
+// IError as its generated box B{v: T}.
+pub fn as_type_box[B, T](e IError) (T, bool) {
+	if r := as_[B](e) {
+		return r.v, true
+	}
+	return zero_of[T](), false
+}
+
+pub fn as_type[T](e IError) (T, bool) {
+	if r := as_[T](e) {
+		return r, true
+	}
+	return zero_of[T](), false
+}

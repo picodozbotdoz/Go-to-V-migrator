@@ -58,9 +58,11 @@ GC_push_other_roots_proc GC_get_push_other_roots(void);
 // libgc's thread wrappers (what gc.h does with GC_THREADS): carriers and the
 // monitor are registered with the collector
 int GC_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
-int GC_pthread_sigmask(int, const sigset_t *, sigset_t *);
 #define pthread_create GC_pthread_create
-#define pthread_sigmask GC_pthread_sigmask
+// pthread_sigmask stays glibc's own: GC_pthread_sigmask drops the suspend
+// signal from every mask, and gc_block below must really block it, or a
+// collection can stop a carrier halfway through a switch (stack bottom of
+// one stack, sp on the other) and miss a goroutine's live stack.
 
 #define STACK_SIZE (8u << 20) /* same as V's spawn */
 #define GUARD 4096

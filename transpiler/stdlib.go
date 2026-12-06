@@ -55,6 +55,7 @@ var stdFuncs = map[string]string{
 	"strings.SplitSeq":                 "go2v_split($0, $1)", // iter.Seq is lowered to []T
 	"strings.FieldsSeq":                "$0.fields()",
 	"strings.SplitN":                   "$0.split_nth($1, $2)",
+	"strings.SplitAfterN":              "go2v.split_after_n($0, $1, $2)",
 	"strings.Join":                     "$0.join($1)",
 	"strings.Repeat":                   "$0.repeat($1)",
 	"strings.ReplaceAll":               "$0.replace($1, $2)",
@@ -122,6 +123,17 @@ var stdFuncs = map[string]string{
 	"bytes.NewBuffer":                  "go2v.new_buffer($0)",
 	"strings.LastIndexAny":             "go2v.last_index_any($0, $1)",
 	"sort.Search":                      "go2v.search($0, $1)",
+	"sort.SearchStrings":               "go2v.search_sorted($0, $1)",
+	"sort.SearchInts":                  "go2v.search_sorted($0, $1)",
+	"sort.SearchFloat64s":              "go2v.search_sorted($0, $1)",
+	"strings.Clone":                    "$0.clone()",
+	"strings.ToValidUTF8":              "go2v.to_valid_utf8($0, $1)",
+	"os.IsPathSeparator":               "($0 == u8(47))",
+	"os.DirFS":                         "go2v.EmbedFS{root: $0}",
+	"os.Truncate":                      "os.truncate($0, u64($1))",
+	"os.Chtimes":                       "os.utime($0, $1.unix(), $2.unix())",
+	"io/fs.ValidPath":                  "go2v.fs_valid_path($0)",
+	"io/fs.Glob":                       "$0.glob($1)",
 	"sort.Find":                        "go2v.sort_find($0, $1)",
 	"unicode.IsGraphic":                "go2v.is_graphic($0)",
 	"runtime.Caller":                   "go2v.caller($0)",
@@ -137,6 +149,8 @@ var stdFuncs = map[string]string{
 	"fmt.Sscanln":                      "go2v.scan_unsupported()",
 	"runtime.Stack":                    "go2v.runtime_stack($0, $1)",
 	"runtime.Callers":                  "go2v.callers($0, $1)",
+	"runtime.CallersFrames":            "go2v.callers_frames($0)",
+	"maps.Equal":                       "go2v.maps_equal($0, $1)",
 	"runtime.KeepAlive":                "go2v.keep_alive($0)",
 	"runtime.Goexit":                   "go2v.goexit()",
 	"runtime.GOMAXPROCS":               "go2v.gomaxprocs($0)",
@@ -164,6 +178,7 @@ var stdFuncs = map[string]string{
 	"os.Expand":                            "go2v.os_expand($0, $1)",
 	"os.ExpandEnv":                         "go2v.os_expand($0, os.getenv)",
 	"runtime/debug.Stack":                  "go2v.debug_stack()",
+	"runtime/debug.PrintStack":             "print_backtrace()",
 	"os.Open":                              "go2v.os_open($0)",
 	"os.Create":                            "go2v.os_create($0)",
 	"os.OpenFile":                          "go2v.os_open_file($0, $1, u32($2))",
@@ -183,6 +198,12 @@ var stdFuncs = map[string]string{
 	"maps.Clone":                           "$0.clone()",
 	"os.Exit":                              "exit($0)",
 	"os.Getenv":                            "os.getenv($0)",
+	"fmt.FormatString":                     "go2v.fmt_format_string($0, $1)",
+	"runtime/debug.SetCrashOutput":         "go2v.set_crash_output($0, $1)",
+	"os/user.Current":                      "go2v.os_user_current()",
+	"os.Pipe":                              "go2v.os_pipe()",
+	"os.NewFile":                           "go2v.os_new_file($0, $1)",
+	"os.SameFile":                          "go2v.os_same_file($0, $1)",
 	"os.ReadFile":                          "go2v.os_read_file($0)",
 	"os.WriteFile":                         "go2v.write_file($0, $1, u32($2))",
 	"os.MkdirAll":                          "go2v.mkdir_all($0, u32($1))",
@@ -266,6 +287,12 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 	}
 	if s, ok := t.errStdCall(key, c); ok {
 		return s, true
+	}
+	if key == "unsafe.Sizeof" && len(c.Args) == 1 {
+		if _, lit := ast.Unparen(c.Args[0]).(*ast.CompositeLit); lit {
+			// unsafe.Sizeof(T{}): V's sizeof takes the type
+			return "usize(sizeof(" + t.vType(t.typeOf(c.Args[0])) + "))", true
+		}
 	}
 	if key == "strconv.FormatComplex" {
 		// V has no complex numbers (go2v keeps the real part)
@@ -391,9 +418,24 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 					if u, ok := ast.Unparen(target).(*ast.UnaryExpr); ok && u.Op == token.AND {
 						target = u.X
 					}
-					return t.expr(target) + ".write_string(" + s + ")", true
+					tv := t.expr(target)
+					if _, isCall := ast.Unparen(target).(*ast.CallExpr); isCall {
+						// a temporary (bytes.NewBuffer(b)): V needs a mut variable
+						tmp := t.tmp("wb")
+						t.pre = append(t.pre, "mut "+tmp+" := "+tv)
+						tv = tmp
+					}
+					return tv + ".write_string(" + s + ")", true
 				}
 			}
+		}
+		if path := t.promotedBuilderPath(t.typeOf(c.Args[0])); path != "" {
+			// Write promoted from an embedded strings.Builder
+			w0 := c.Args[0]
+			if u, ok := ast.Unparen(w0).(*ast.UnaryExpr); ok && u.Op == token.AND {
+				w0 = u.X
+			}
+			return t.expr(w0) + path + ".write_string(" + s + ")", true
 		}
 		// any other io.Writer (an *os.File, a shim or translated type, an
 		// interface value): call its Write
@@ -402,7 +444,25 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			t.imports["go2v"] = true
 			return "go2v.fwrite(" + t.expr(c.Args[0]) + ", (" + s + ").bytes())", true
 		}
-		return t.expr(c.Args[0]) + ".write((" + s + ").bytes()) or { 0 }", true
+		w0 := c.Args[0]
+		if u, ok := ast.Unparen(w0).(*ast.UnaryExpr); ok && u.Op == token.AND {
+			w0 = u.X // Fprintf(&b, ...): V auto-references the receiver
+		}
+		return t.expr(w0) + ".write((" + s + ").bytes()) or { 0 }", true
+	case "errors.AsType":
+		if tu, ok := t.typeOf(c).(*types.Tuple); ok && tu.Len() == 2 {
+			if n, ok := tu.At(0).Type().(*types.Named); ok && t.needsErrBox(n) {
+				if box, ok := t.errBoxOf(n); ok {
+					t.imports["go_errors"] = true
+					return "go_errors.as_type_box[" + box + ", " + t.vType(n) + "](" + t.expr(c.Args[0]) + ")", true
+				}
+			}
+		}
+	case "maps.Equal":
+		if _, pm := t.isPMap(t.typeOf(c.Args[0])); pm {
+			t.imports["go2v"] = true
+			return "go2v.pmaps_equal(" + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
+		}
 	case "slices.Contains", "slices.Index":
 		// identity semantics for pointers and interfaces (V == compares pointees)
 		st, _ := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
@@ -434,6 +494,25 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			return "go2v_grow_" + mangle(elem) + "(mut " + t.expr(c.Args[0]) + ", " + t.expr(c.Args[1]) + ")", true
 		}
 	case "sort.Sort", "sort.Stable":
+		if ic, ok := ast.Unparen(c.Args[0]).(*ast.CallExpr); ok && len(ic.Args) == 1 {
+			if fn := calleeFunc(t.info, ic); fn != nil && fn.Pkg() != nil && fn.Pkg().Path() == "sort" && fn.Name() == "Reverse" {
+				// sort.Sort(sort.Reverse(x)): insertion sort with swapped less
+				t.addHelper("sortsortrev", "fn go2v_sort_sort_rev[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j - 1, j); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
+				a := t.expr(ic.Args[0])
+				if n, ok := types.Unalias(t.typeOf(ic.Args[0])).(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sort" {
+					switch n.Obj().Name() {
+					case "StringSlice", "IntSlice", "Float64Slice":
+						// plain V arrays: sort descending in place
+						tmp := t.tmp("rev")
+						t.pre = append(t.pre, "mut "+tmp+" := unsafe { "+a+" }")
+						return tmp + ".sort(a > b)", true
+					}
+				}
+				tmp := t.tmp("rev")
+				t.pre = append(t.pre, "mut "+tmp+" := "+a)
+				return "go2v_sort_sort_rev(mut " + tmp + ")", true
+			}
+		}
 		t.addHelper("sortsort", "fn go2v_sort_sort[T](mut x T) {\n\tn := x.len()\n\tfor i in 1 .. n {\n\t\tfor j := i; j > 0 && x.less(j, j - 1); j-- {\n\t\t\tx.swap(j, j - 1)\n\t\t}\n\t}\n}\n")
 		switch ast.Unparen(c.Args[0]).(type) {
 		case *ast.CompositeLit, *ast.CallExpr:
@@ -453,6 +532,19 @@ func (t *pkgT) stdCall(path, name string, c *ast.CallExpr) (string, bool) {
 			t.imports["go2v"] = true
 			return "go2v.new_replacer(..." + t.expr(c.Args[0]) + ")", true
 		}
+	case "sort.IsSorted":
+		if n, ok := types.Unalias(t.typeOf(c.Args[0])).(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sort" {
+			switch n.Obj().Name() {
+			case "StringSlice", "IntSlice", "Float64Slice":
+				t.addHelper("arrissorted", "fn go2v_arr_is_sorted[T](a []T) bool {\n\tfor i := a.len - 1; i > 0; i-- {\n\t\tif a[i] < a[i - 1] {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn true\n}\n")
+				return "go2v_arr_is_sorted(" + t.expr(c.Args[0]) + ")", true
+			}
+		}
+		t.addHelper("sortissorted", "fn go2v_sort_is_sorted[T](x T) bool {\n\tfor i := x.len() - 1; i > 0; i-- {\n\t\tif x.less(i, i - 1) {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn true\n}\n")
+		return "go2v_sort_is_sorted(" + t.expr(c.Args[0]) + ")", true
+	case "sort.SliceIsSorted":
+		t.addHelper("sliceissorted", "fn go2v_slice_is_sorted(n int, less fn (int, int) bool) bool {\n\tfor i := n - 1; i > 0; i-- {\n\t\tif less(i, i - 1) {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn true\n}\n")
+		return "go2v_slice_is_sorted(" + t.expr(c.Args[0]) + ".len, " + t.expr(c.Args[1]) + ")", true
 	case "sort.Slice", "sort.SliceStable":
 		st := t.typeOf(c.Args[0]).Underlying().(*types.Slice)
 		elem := t.vType(st.Elem())
@@ -698,6 +790,7 @@ var stdMethods = map[string]string{
 	"log.Logger.Prefix":                      "$r.prefix()",
 	"log.Logger.Flags":                       "$r.flags()",
 	"runtime.Func.Name":                      "$r.name",
+	"runtime.Frames.Next":                    "$r.next()",
 	"bytes.Buffer.WriteTo":                   "go_bytes.builder_write_to(mut $v, $0)",
 	"bytes.Buffer.ReadFrom":                  "go_bytes.builder_read_from(mut $v, $0)",
 	"bytes.Buffer.ReadString":                "go_bytes.builder_read_string(mut $v, $0)",
@@ -713,7 +806,7 @@ var stdMethods = map[string]string{
 	"io/fs.FileInfo.Name":      "$r.name",
 	"io/fs.FileInfo.Mode":      "$r.mode",
 	"io/fs.FileInfo.ModTime":   "go_time.unix($r.mtime_sec, $r.mtime_nsec)",
-	"io/fs.FileInfo.Sys":       "go2v.Any(go2v.Empty{})",
+	"io/fs.FileInfo.Sys":       "$r.sys()",
 	"io/fs.FileMode.IsDir":     "($r & go2v.mode_dir != 0)",
 	"io/fs.FileMode.IsRegular": "($r & go2v.mode_type == 0)",
 	"io/fs.FileMode.Perm":      "($r & 0o777)",
@@ -748,6 +841,13 @@ var stdMethods = map[string]string{
 	"os.File.Name":                 "$r.name()",
 	"os.File.ReadFrom":             "go_io.copy_(go_io.Writer($r), $0)",
 	"os.File.Fd":                   "$r.fd()",
+	"fmt.Stringer.String":          "$r.str()",
+	"fmt.GoStringer.GoString":      "$r.go_string()",
+	"fmt.Formatter.Format":         "$r.format($0, $1)",
+	"fmt.State.Write":              "$r.write($0)",
+	"fmt.State.Width":              "$r.width()",
+	"fmt.State.Precision":          "$r.precision()",
+	"fmt.State.Flag":               "$r.flag_($0)",
 	"os.File.Close":                "$r.close()",
 	"os.File.Sync":                 "$r.sync()",
 	"os.File.Chmod":                "$r.chmod(u32($0))",
@@ -755,6 +855,10 @@ var stdMethods = map[string]string{
 	"os.File.WriteString":          "$r.write_string($0)",
 	"os.File.Read":                 "$r.read(mut $0)",
 	"os.File.Seek":                 "$r.seek($0, $1)",
+	"os.File.ReadAt":               "$r.read_at(mut $0, $1)",
+	"os.File.ReadDir":              "$r.read_dir($0)",
+	"os.File.WriteAt":              "$r.write_at($0, $1)",
+	"os.File.Truncate":             "$r.truncate($0)",
 	"embed.FS.ReadFile":            "$r.read_file($0)",
 }
 
@@ -846,6 +950,8 @@ func (t *pkgT) stdMethodCall(s *types.Selection, sel *ast.SelectorExpr, c *ast.C
 // stdResultFuncs lists Go stdlib functions returning error whose V mapping
 // is a V result (!T) expression. Others (like fmt.Println) ignore errors.
 var stdResultFuncs = map[string]bool{
+	"fmt.State.Write":              true,
+	"runtime/debug.SetCrashOutput": true, "os/user.Current": true, "os.Pipe": true,
 	"os.FindProcess": true, "os.Process.Signal": true, "os.Process.Kill": true, "os.Process.Release": true,
 	"strconv.Atoi": true, "strconv.ParseInt": true, "strconv.ParseFloat": true,
 	"strconv.ParseBool": true, "strconv.ParseUint": true, "strconv.Unquote": true,
@@ -856,8 +962,8 @@ var stdResultFuncs = map[string]bool{
 	// go:embed support (mapped to Go2vEmbedFS methods)
 	"io/fs.Stat": true, "io/fs.ReadFile": true, "io/fs.ReadDir": true, "io/fs.WalkDir": true, "fmt.Fscanln": true, "embed.FS.ReadFile": true,
 	"os.Open": true, "os.Create": true, "os.OpenFile": true, "os.CreateTemp": true, "os.Rename": true, "os.Chmod": true, "os.Executable": true,
-	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "encoding/xml.Unmarshal": true, "encoding/xml.Marshal": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
-	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
+	"os.UserHomeDir": true, "os.UserCacheDir": true, "os.UserConfigDir": true, "log.Logger.Output": true, "net/http/httputil.DumpRequestOut": true, "net/http/httputil.DumpRequest": true, "net/http/httputil.DumpResponse": true, "fmt.Sscanf": true, "encoding/xml.Unmarshal": true, "encoding/xml.Marshal": true, "fmt.Sscan": true, "fmt.Sscanln": true, "os.File.Close": true, "os.OpenRoot": true, "os.Root.Open": true, "os.Root.Create": true, "os.Root.OpenFile": true, "os.Root.Mkdir": true, "os.Root.MkdirAll": true, "os.Root.Remove": true, "os.Root.Rename": true, "os.Root.ReadFile": true, "os.Root.WriteFile": true, "os.Root.Stat": true, "os.Root.OpenRoot": true, "os.Root.Chmod": true, "os.Root.RemoveAll": true, "os.Root.Lstat": true, "os.Root.Close": true, "io/fs.File.Stat": true, "io/fs.File.Close": true, "io/fs.File.Read": true, "os.File.Sync": true, "os.File.Chmod": true,
+	"os.File.Write": true, "os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true, "os.File.ReadAt": true, "os.File.ReadDir": true, "os.Truncate": true, "os.Chtimes": true, "io/fs.Glob": true, "os.File.WriteAt": true, "os.File.Truncate": true,
 	"os.Stat": true, "os.Lstat": true, "os.File.Stat": true, "io/fs.DirEntry.Info": true, "os.MkdirTemp": true, "os.RemoveAll": true, "os.Setenv": true, "os.Unsetenv": true,
 }
 
@@ -1080,6 +1186,35 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 		}
 		ptr, ok := ast.Unparen(c.Args[1]).(*ast.UnaryExpr)
 		if !ok || ptr.Op != token.AND {
+			if pt, isPtr := t.typeOf(c.Args[1]).(*types.Pointer); isPtr {
+				if nc, ok := ast.Unparen(c.Args[1]).(*ast.CallExpr); ok {
+					if id, ok := nc.Fun.(*ast.Ident); ok && id.Name == "new" && !types.IsInterface(pt.Elem()) {
+						// errors.As(err, new(*T)): only the type test matters
+						if ep, ok := pt.Elem().(*types.Pointer); ok {
+							if _, ok := types.Unalias(ep.Elem()).(*types.Named); ok {
+								return "(go_errors.as_[" + t.vType(pt.Elem()) + "](" + errArg(0) + ") != none)", true
+							}
+						}
+					}
+				}
+				if n, isN := types.Unalias(pt.Elem()).(*types.Named); isN && !types.IsInterface(n) {
+					if _, isSt := n.Underlying().(*types.Struct); isSt {
+						// a *T target held in a variable: store through it
+						v := t.tmp("asv")
+						okv := t.tmp("asok")
+						tp := t.tmp("ast")
+						t.pre = append(t.pre,
+							"mut "+tp+" := unsafe { "+t.expr(c.Args[1])+" }",
+							v+" := go_errors.as_["+t.vType(n)+"]("+errArg(0)+")",
+							okv+" := "+v+" != none",
+							"if "+okv+" {",
+							"	unsafe { *"+tp+" = "+v+" or { "+t.vType(n)+"{} } }",
+							"}",
+						)
+						return okv, true
+					}
+				}
+			}
 			if types.IsInterface(t.typeOf(c.Args[1])) {
 				// a dynamic target (forwarding As methods): the matching
 				// needs runtime type info go2v does not keep
@@ -1153,6 +1288,23 @@ func (t *pkgT) errStdCall(key string, c *ast.CallExpr) (string, bool) {
 				"}",
 			)
 			return okv, true
+		}
+		if p, ok := tt.(*types.Pointer); ok {
+			if n, ok := p.Elem().(*types.Named); ok && t.needsErrBox(n) {
+				if box, ok := t.errBoxOf(p.Elem()); ok {
+					// *T of a boxed non-struct error: V holds the value in
+					// its ErrBox; point at a copy
+					t.pre = append(t.pre,
+						v+" := go_errors.as_["+box+"]("+errArg(0)+")",
+						okv+" := "+v+" != none",
+						"if "+okv+" {",
+						tgtS+" = go2v.new_val["+t.vType(n)+"](("+v+" or { "+box+"{} }).v)",
+						"}",
+					)
+					t.imports["go2v"] = true
+					return okv, true
+				}
+			}
 		}
 		// pointer to struct error type: walk the tree for that dynamic type
 		t.pre = append(t.pre,
@@ -1266,4 +1418,36 @@ func tpMapCore(tp *types.TypeParam) *types.Map {
 		}
 	}
 	return nil
+}
+
+// promotedBuilderPath returns ".field.field" when type wt gets its Write
+// method from an embedded strings.Builder or bytes.Buffer, else "".
+func (t *pkgT) promotedBuilderPath(wt types.Type) string {
+	if wt == nil {
+		return ""
+	}
+	obj, idx, _ := types.LookupFieldOrMethod(wt, true, nil, "Write")
+	m, ok := obj.(*types.Func)
+	if !ok || len(idx) < 2 {
+		return ""
+	}
+	rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named)
+	if !ok || rn.Obj().Pkg() == nil {
+		return ""
+	}
+	if k := rn.Obj().Pkg().Path() + "." + rn.Obj().Name(); k != "strings.Builder" && k != "bytes.Buffer" {
+		return ""
+	}
+	path := ""
+	cur := wt
+	for _, d := range idx[:len(idx)-1] {
+		st, ok := derefType(cur).Underlying().(*types.Struct)
+		if !ok || d >= st.NumFields() {
+			return ""
+		}
+		f := st.Field(d)
+		path += "." + t.fieldVName(f)
+		cur = f.Type()
+	}
+	return path
 }

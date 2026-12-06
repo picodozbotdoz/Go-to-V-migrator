@@ -144,6 +144,11 @@ func (t *pkgT) jsonDecodeTarget(e ast.Expr) (string, string, bool) {
 	if u, ok := ast.Unparen(e).(*ast.UnaryExpr); ok && u.Op.String() == "&" {
 		if t.jsonByRefT(elem) {
 			arg = "&" + t.lvalueExpr(u.X)
+		} else if _, lit := ast.Unparen(u.X).(*ast.CompositeLit); lit {
+			// &T{}: decode into a throwaway variable
+			tmp := t.tmp("jv")
+			t.pre = append(t.pre, "mut "+tmp+" := "+t.expr(u.X))
+			arg = "mut " + tmp
 		} else {
 			arg = "mut " + t.lvalueExpr(u.X)
 		}
@@ -215,7 +220,7 @@ func (t *pkgT) jsonUnmarshalHelper(tt types.Type) string {
 	}
 	body := w.b.String()
 	t.helpers[name] = fmt.Sprintf("fn %s(data []u8, %s) ! {\n\tj := %s.parse(data)!\n\tmut st := %s.DecState{}\n%s\tst.finish()!\n}\n\n"+
-		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{\n\t\tuse_num: d.use_numbers()\n\t}\n%s\tst.finish()!\n}\n",
+		"fn %s_s(mut d %s.Decoder, %s) ! {\n\tj := d.next_value()!\n\tmut st := %s.DecState{\n\t\tuse_num: d.use_numbers()\n\t\tdisallow: d.disallows()\n\t}\n%s\tst.finish()!\n}\n",
 		name, param, jmod, jmod, body, name, jmod, param, jmod, body)
 	return name
 }
@@ -1046,17 +1051,32 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		return
 	case isNamedFrom(tt, "time", "Time"):
 		w.p("if %s.kind == .string_ {", j)
-		w.p("\t%s = go_time.parse(go_time.rfc3339, %s.s) or { st.set_err(err); %s }", lv, j, lv)
+		w.p("\tif tpv_ := go_time.parse(go_time.rfc3339, %s.s) {\n\t\t%s = tpv_\n\t} else {\n\t\tst.set_err(err)\n\t}", j, lv)
 		w.p("} else if %s.kind != .null { st.type_err(%s, %s) }", j, j, tn)
 		return
 	}
 	if _, isPtr := tt.Underlying().(*types.Pointer); !isPtr {
+		// call renders lv.m(arg), or the free function standing in for a
+		// method of a named map type kept as a PMap
+		call := func(m *types.Func, arg string) string {
+			if fname, ok := t.pmapMethodFunc(m); ok {
+				if m.Pkg() != t.pkg {
+					fname = t.modRef(m.Pkg()) + "." + fname
+				}
+				r := lv
+				if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
+					r = "&" + lv
+				}
+				return fname + "(" + r + ", " + arg + ")"
+			}
+			return lv + "." + t.objName(m) + "(" + arg + ")"
+		}
 		if m, ok := jsonMethod(tt, "UnmarshalJSON", 1, 1); ok && t.isTranslatedObj(m) {
-			w.p("%s.%s(%s.raw().bytes()) or { st.set_err(err) }", lv, t.objName(m), j)
+			w.p("%s or { st.set_err(err) }", call(m, j+".raw().bytes()"))
 			return
 		}
 		if m, ok := jsonMethod(tt, "UnmarshalText", 1, 1); ok && t.isTranslatedObj(m) {
-			w.p("if %s.kind == .string_ { %s.%s(%s.s.bytes()) or { st.set_err(err) } } else if %s.kind != .null { st.type_err(%s, %s) }", j, lv, t.objName(m), j, j, j, tn)
+			w.p("if %s.kind == .string_ { %s or { st.set_err(err) } } else if %s.kind != .null { st.type_err(%s, %s) }", j, call(m, j+".s.bytes()"), j, j, tn)
 			return
 		}
 	}
@@ -1091,8 +1111,9 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.ind--
 		w.p("}")
 	case *types.Slice:
+		t.imports["go2v"] = true
 		w.p("if %s.kind == .null {", j)
-		w.p("\t%s.clear()", lv)
+		w.p("\tgo2v.json_nil(mut %s)", lv)
 		if isByteElem(u.Elem()) {
 			w.p("} else if %s.kind == .string_ {", j)
 			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); []u8{} }", lv, jmod, j)
@@ -1103,6 +1124,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		_ = tmp
 		tmp = lv
 		w.p("%s.clear()", lv) // V miscompiles assigning a fresh array to a mut array parameter
+		w.p("go2v.json_non_nil(mut %s)", lv)
 		w.p("for %s in %s.arr {", ji, j)
 		w.ind++
 		e := w.tmp("e")
@@ -1260,7 +1282,7 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 	w.p("for %s, %s in %s.keys {", ki, kk, j)
 	w.ind++
 	if len(fields) == 0 {
-		w.p("_ = %s", kk)
+		w.p("st.unknown_field(%s)", kk)
 		w.p("_ = %s", ki)
 	} else {
 		var exact, fold []string
@@ -1304,7 +1326,7 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 			w.ind--
 			w.p("}")
 		}
-		w.p("else {}")
+		w.p("else { st.unknown_field(%s) }", kk)
 		w.ind--
 		w.p("}")
 	}

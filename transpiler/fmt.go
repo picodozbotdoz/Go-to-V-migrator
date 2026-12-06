@@ -315,7 +315,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				m = "msg"
 			}
 			h := "go2v_pstr_" + mangle(t.vType(tt))
-			t.addHelper(h, "fn "+h+"(p "+t.vType(tt)+") string {\n\tmut q := unsafe { p }\n\treturn q."+m+"()\n}\n")
+			t.addHelper(h, "fn "+h+"(p "+t.vType(tt)+") string {\n\tmut go2v_q := unsafe { p }\n\treturn go2v_q."+m+"()\n}\n")
 			return t.methodFinish(h+"("+x+")", verb, f)
 		}
 		if (t.hasMethod(tt, "Error") || t.hasMethod(tt, "String")) && t.fmtMethodMut(tt) && !isIdentLike(x) {
@@ -471,7 +471,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				if f.plain() {
 					return vx + ".str()"
 				}
-				return "'${" + vx + ":" + f.intSpec() + "d}'"
+				return "'${" + vx + ":" + f.intSpec() + "}'"
 			}
 			// 'v' (the + flag never signs %v, even for integers)
 			// precision on integers means minimum digits, zero-padded
@@ -1373,7 +1373,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			if f.plain() {
 				return vx + ".str()"
 			}
-			return "'${" + vx + ":" + f.intSpec() + "d}'"
+			return "'${" + vx + ":" + f.intSpec() + "}'"
 		}
 		return t.fmtOf(x, tt, 'd', false, f)
 	case 'f', 'F':
@@ -1670,8 +1670,8 @@ fn go2v_quote_rune(r rune) string {
 	if r == `+"`'`"+` {
 		return "'\\\\''"
 	}
-	q := go2v_quote(r.str())
-	return "'" + q[1..q.len - 1] + "'"
+	go2v_q := go2v_quote(r.str())
+	return "'" + go2v_q[1..go2v_q.len - 1] + "'"
 }
 `)
 }

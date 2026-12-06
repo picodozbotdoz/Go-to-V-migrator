@@ -1,0 +1,40 @@
+// go2v overlay of regexp2's bufferpool.go: no pooling. The generic pool
+// hands out *[]T, which V cannot return or store for a type parameter;
+// pooling is only an allocation optimization, so get always allocates and
+// returns no pool handle (callers then never call put).
+package regexp2
+
+import "bytes"
+
+type runeBufferPool struct{}
+
+func (runeBufferPool) get(neededSize, maxSize int) ([]rune, *[]rune) {
+	return make([]rune, neededSize), nil
+}
+
+func (runeBufferPool) put(bufp *[]rune) {}
+
+type byteBufferPool struct{}
+
+func (byteBufferPool) get(neededSize, maxSize int) ([]byte, *[]byte) {
+	return make([]byte, neededSize), nil
+}
+
+func (byteBufferPool) put(bufp *[]byte) {}
+
+var (
+	pooledRuneBuffers runeBufferPool
+	pooledByteBuffers byteBufferPool
+)
+
+func getPooledReplaceBuffer(neededBytes, maxSize int) (*bytes.Buffer, *[]byte) {
+	buf, pooled := pooledByteBuffers.get(neededBytes, maxSize)
+	return bytes.NewBuffer(buf[:0]), pooled
+}
+
+func putPooledReplaceBuffer(buf *bytes.Buffer, pooled *[]byte) {
+	if pooled != nil {
+		*pooled = buf.Bytes()
+		pooledByteBuffers.put(pooled)
+	}
+}
