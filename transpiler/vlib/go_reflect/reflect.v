@@ -199,6 +199,10 @@ __global named_pending = []&RType{}
 __global name_scans = 0
 __global unlinked = []&RType{}
 __global fields_mu = &sync.Mutex{}
+// reg_mu guards the registry (type_reg, type_keep, named_pending, unlinked,
+// type_by_name): descriptors are also registered and synthesized at run
+// time, from any goroutine (any_desc, pointer_to, slice_of, ...).
+__global reg_mu = &sync.Mutex{}
 
 // RtRes carries a dispatcher result.
 pub struct RtRes {
@@ -335,6 +339,10 @@ fn (d &RType) call0_(p voidptr, s string) ?[]go2v.Any {
 
 // register records d (first registration of an index wins).
 pub fn register(d &RType) {
+	reg_mu.lock()
+	defer {
+		reg_mu.unlock()
+	}
 	if d.idx != 0 && !reg_has(d.idx) {
 		reg_set(d.idx, d)
 	}
@@ -884,6 +892,13 @@ fn any_desc(a go2v.Any) &RType {
 			}
 		}
 	}
+	reg_mu.lock()
+	defer {
+		reg_mu.unlock()
+	}
+	if d0 := reg_get(idx) {
+		return d0
+	}
 	reg_set(idx, d)
 	return d
 }
@@ -1272,7 +1287,9 @@ fn pointer_desc(d &RType) &RType {
 		return by_idx(d.ptr_to)
 	}
 	key := '*' + d.str_
+	reg_mu.lock()
 	if pd := name_get(key) {
+		reg_mu.unlock()
 		return pd
 	}
 	pd := &RType{
@@ -1283,6 +1300,7 @@ fn pointer_desc(d &RType) &RType {
 		comparable_: true
 	}
 	type_by_name[key] = pd
+	reg_mu.unlock()
 	return pd
 }
 
@@ -2181,7 +2199,9 @@ pub fn slice_of(t Type) Type {
 		return Type(by_idx(d.slice_of))
 	}
 	key := '[]' + d.str_
+	reg_mu.lock()
 	if sd := name_get(key) {
+		reg_mu.unlock()
 		return Type(sd)
 	}
 	sd := &RType{
@@ -2191,6 +2211,7 @@ pub fn slice_of(t Type) Type {
 		elem_idx: d.idx
 	}
 	type_by_name[key] = sd
+	reg_mu.unlock()
 	return Type(sd)
 }
 
@@ -2198,7 +2219,9 @@ pub fn slice_of(t Type) Type {
 pub fn array_of(n int, t Type) Type {
 	d := t.go2v_rtype()
 	key := '[${n}]' + d.str_
+	reg_mu.lock()
 	if ad := name_get(key) {
+		reg_mu.unlock()
 		return Type(ad)
 	}
 	ad := &RType{
@@ -2210,6 +2233,7 @@ pub fn array_of(n int, t Type) Type {
 		comparable_: d.comparable_
 	}
 	type_by_name[key] = ad
+	reg_mu.unlock()
 	return Type(ad)
 }
 
@@ -2414,7 +2438,9 @@ pub fn map_of(k Type, e Type) Type {
 	kd := k.go2v_rtype()
 	ed := e.go2v_rtype()
 	key := 'map[' + kd.str_ + ']' + ed.str_
+	reg_mu.lock()
 	if sd := name_get(key) {
+		reg_mu.unlock()
 		return Type(sd)
 	}
 	sd := &RType{
@@ -2425,6 +2451,7 @@ pub fn map_of(k Type, e Type) Type {
 		key_idx:  kd.idx
 	}
 	type_by_name[key] = sd
+	reg_mu.unlock()
 	return Type(sd)
 }
 
