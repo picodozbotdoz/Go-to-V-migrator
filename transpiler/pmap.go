@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -134,6 +135,7 @@ func (p *Program) markRefMaps() {
 		p.markForeignFuncValues(pk)
 		p.markLazyMaps(pk)
 		p.markIfaceMaps(pk)
+		p.markNilMaps(pk)
 		for _, tv := range pk.Info.Types {
 			walk(tv.Type)
 		}
@@ -881,6 +883,104 @@ func (p *Program) markIfaceMaps(pk *Package) {
 			}
 			return true
 		})
+	}
+}
+
+// markNilMaps makes PMaps of map-typed struct fields whose nil-ness carries
+// meaning: compared with nil somewhere, and made only under a condition that
+// is not that nil test (bbolt: `if tx.writable { b.nodes = make(...) }`,
+// later `Assert(b.nodes != nil)`). V maps cannot be nil, and go2v reads
+// `m != nil` as `m.len != 0`, which fails for a made but empty map. Lazy
+// init (`if x.m == nil { x.m = make(...) }`) keeps the V map.
+func (p *Program) markNilMaps(pk *Package) {
+	fieldOf := func(e ast.Expr) *types.Var {
+		sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
+		if !ok {
+			return nil
+		}
+		v, _ := pk.Info.Uses[sel.Sel].(*types.Var)
+		if v == nil || !v.IsField() {
+			return nil
+		}
+		if _, ok := v.Type().Underlying().(*types.Map); !ok || fixedVMap(v.Type()) {
+			return nil
+		}
+		return v
+	}
+	isNil := func(e ast.Expr) bool {
+		id, ok := ast.Unparen(e).(*ast.Ident)
+		if !ok {
+			return false
+		}
+		_, n := pk.Info.Uses[id].(*types.Nil)
+		return n
+	}
+	nilCmp := map[*types.Var]bool{}
+	nilCmpOf := func(cond ast.Node) map[*types.Var]bool {
+		out := map[*types.Var]bool{}
+		if cond == nil || reflect.ValueOf(cond).IsNil() {
+			return out
+		}
+		ast.Inspect(cond, func(n ast.Node) bool {
+			if be, ok := n.(*ast.BinaryExpr); ok && (be.Op == token.EQL || be.Op == token.NEQ) {
+				for _, pr := range [][2]ast.Expr{{be.X, be.Y}, {be.Y, be.X}} {
+					if v := fieldOf(pr[0]); v != nil && isNil(pr[1]) {
+						out[v] = true
+					}
+				}
+			}
+			return true
+		})
+		return out
+	}
+	condMade := map[*types.Var]bool{}
+	for _, f := range pk.Files {
+		for v := range nilCmpOf(f) {
+			nilCmp[v] = true
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			is, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			guard := nilCmpOf(is.Cond)
+			for _, st := range is.Body.List {
+				as, ok := st.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != len(as.Rhs) {
+					continue
+				}
+				for i, l := range as.Lhs {
+					v := fieldOf(l)
+					if v == nil || guard[v] {
+						continue
+					}
+					switch r := ast.Unparen(as.Rhs[i]).(type) {
+					case *ast.CallExpr:
+						if id, ok := r.Fun.(*ast.Ident); ok && id.Name == "make" {
+							condMade[v] = true
+						}
+					case *ast.CompositeLit:
+						condMade[v] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	// refMaps is per map type, program-wide: only types naming one of this
+	// package's own types qualify, so map[string]string stays a V map
+	own := func(tt types.Type) bool {
+		if pt, ok := tt.(*types.Pointer); ok {
+			tt = pt.Elem()
+		}
+		n, ok := types.Unalias(tt).(*types.Named)
+		return ok && n.Obj().Pkg() == pk.Types
+	}
+	for v := range condMade {
+		m := v.Type().Underlying().(*types.Map)
+		if nilCmp[v] && (own(m.Key()) || own(m.Elem())) {
+			p.refMaps[refMapKey(v.Type().Underlying())] = true
+		}
 	}
 }
 
