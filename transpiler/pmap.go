@@ -136,6 +136,7 @@ func (p *Program) markRefMaps() {
 		p.markLazyMaps(pk)
 		p.markIfaceMaps(pk)
 		p.markNilMaps(pk)
+		p.markSelectSends(pk)
 		for _, tv := range pk.Info.Types {
 			walk(tv.Type)
 		}
@@ -981,6 +982,42 @@ func (p *Program) markNilMaps(pk *Package) {
 		if nilCmp[v] && (own(m.Key()) || own(m.Elem())) {
 			p.refMaps[refMapKey(v.Type().Underlying())] = true
 		}
+	}
+}
+
+// markSelectSends records the element types of channels sent on in select
+// arms. go2v's selects poll (try_push/try_pop), as does V's own select, and
+// on an unbuffered channel neither side ever waits for the other: a select
+// sender and a select receiver on the same channel never meet (Reasonix's
+// provider stream). make(chan T) of these element types gets a one-slot
+// buffer (expr.go).
+func (p *Program) markSelectSends(pk *Package) {
+	if p.selSendElems == nil {
+		p.selSendElems = map[string]bool{}
+	}
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectStmt)
+			if !ok {
+				return true
+			}
+			var sends []*ast.SendStmt
+			for _, c := range sel.Body.List {
+				cc := c.(*ast.CommClause)
+				if cc.Comm == nil {
+					return true // a default: the send must not succeed unmet
+				}
+				if ss, ok := cc.Comm.(*ast.SendStmt); ok {
+					sends = append(sends, ss)
+				}
+			}
+			for _, ss := range sends {
+				if ct, ok := pk.Info.TypeOf(ss.Chan).Underlying().(*types.Chan); ok {
+					p.selSendElems[types.TypeString(ct.Elem(), nil)] = true
+				}
+			}
+			return true
+		})
 	}
 }
 

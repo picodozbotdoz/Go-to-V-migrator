@@ -2130,6 +2130,9 @@ func (t *pkgT) builtinCall(name string, c *ast.CallExpr) string {
 			if len(c.Args) > 1 {
 				return "chan " + el + "{cap: int(" + t.expr(c.Args[1]) + ")}"
 			}
+			if t.prog.selSendElems[types.TypeString(u.Elem(), nil)] {
+				return "chan " + el + "{cap: 1}" // see markSelectSends
+			}
 			return "chan " + el + "{}"
 		}
 	case "new":

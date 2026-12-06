@@ -252,6 +252,7 @@ type Program struct {
 	prunedSpecs    map[ast.Node]bool
 	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
+	selSendElems   map[string]bool         // channel element types sent in select arms (pmap.go)
 	refMaps        map[string]bool         // map types stored as elements of other maps (pmap.go)
 	ifaceMethods   map[string]bool         // interface method names in the program (pmap.go)
 	anyKeyStructs  map[string]*types.Named // struct types used as map[any]V key expressions (pmap.go)
