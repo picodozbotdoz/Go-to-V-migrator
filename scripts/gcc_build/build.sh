@@ -76,5 +76,7 @@ LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
 # tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr.
 # -no-pie: a PIE needs ~250k start-up relocations (6 MB .rela.dyn) that touch
 # the data pages of every V const/vtable: non-PIE starts faster with 7 MB less RSS.
-gcc -no-pie -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+# defsym.txt (fnalias.py): link-time aliases for generic instances V
+# prototyped but never emitted
+gcc -no-pie -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr $(cat defsym.txt 2>/dev/null) out_*.o drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT

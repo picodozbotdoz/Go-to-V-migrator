@@ -64,7 +64,7 @@ def pmap_twins(h, srcs):
     used = set()
     for fn in srcs:
         used |= set(re.findall(r'\b(go2v__PMap_T_\w+)\(', open(fn, errors='surrogateescape').read()))
-    defs = []
+    defs, syms = [], []
     # V calls some generic-method instances without their `_T_<args>`
     # suffix (box forwarders of ClientRequest[&X]): bind the bare name to
     # the one declared instance that extends it
@@ -107,7 +107,14 @@ def pmap_twins(h, srcs):
             return fnsig.get(v, v)
         cands = [q + '_' + rest for q in structs if q != p and q + '_' + rest in defined and vsig(q) == vsig(p)]
         if len(cands) == 1:
-            defs.append('#define %s %s' % (u, cands[0]))
+            if u in decl:
+                # prototyped (maybe used inside out.h already): alias the
+                # symbol at link time instead
+                syms.append('-Wl,--defsym,%s=%s' % (u, cands[0]))
+            else:
+                defs.append('#define %s %s' % (u, cands[0]))
+    import os
+    open(os.path.join(os.path.dirname(os.path.abspath(hdr)), 'defsym.txt'), 'w').write(' '.join(syms) + '\n')
     return defs
 
 def autoref_fix(h, srcs):
