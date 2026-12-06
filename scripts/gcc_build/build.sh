@@ -67,7 +67,7 @@ for d in library include 3rdparty/everest/include 3rdparty/everest/include/evere
 F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 ${GC_DIVISOR:+-DGO2V_GC_DIVISOR=$GC_DIVISOR} $INC"
 # HANDLE_FORK: os/exec forks from a multithreaded program and the child
 # allocates before execve; without the GC's atfork handlers it can deadlock
-[ -f gc.o ] || gcc $F -O2 -DHANDLE_FORK=1 -c $VROOT/thirdparty/libgc/gc.c -o gc.o
+[ -f gc.o ] || gcc $F -O2 -DHANDLE_FORK=1 -DALL_INTERIOR_POINTERS=1 -c $VROOT/thirdparty/libgc/gc.c -o gc.o
 # biggest chunk first so it never shares memory with many others
 [ -z "$TODO" ] || ls -S $TODO | xargs -P${JOBS:-3} -I{} sh -c "gcc $F -c {} -o \$(basename {} .c).o 2> \$(basename {} .c).err || { echo FAIL {}; head -5 \$(basename {} .c).err; }"
 # thirdparty objects and -l libraries from V's #flag lines
