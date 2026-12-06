@@ -89,6 +89,13 @@ func errFields() {
 	c := withErr{N: 1}
 	d := withErr{Err: errors.New("y"), N: 1}
 	fmt.Println(reflect.DeepEqual(a, b), reflect.DeepEqual(a, c), reflect.DeepEqual(c, withErr{N: 1}), reflect.DeepEqual(a, d))
+	// transport diagnostics: reflect on an arbitrary error value
+	v := reflect.ValueOf(a.Err)
+	if v.Kind() == reflect.Pointer && !v.IsNil() {
+		v = v.Elem()
+	}
+	fmt.Println(v.Type().PkgPath() == "net/http", v.Kind() == reflect.Struct, reflect.ValueOf(a.Err).Interface().(error).Error())
+	fmt.Println(reflect.DeepEqual(a, b), reflect.DeepEqual(a, d))
 }
 
 func main() {

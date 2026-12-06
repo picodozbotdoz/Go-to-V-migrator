@@ -156,6 +156,7 @@ pub mut:
 	iface_get_id int
 	iface_set_id int
 	call0_id     int
+	opaque    bool // any_desc: a V-native value held as its Any
 	ptr_to    int // index of the pointer type *T when registered
 	slice_of  int // index of []T when registered
 }
@@ -832,7 +833,7 @@ fn value_from_any(a go2v.Any) Value {
 	if a is go2v.Nil {
 		return Value{}
 	}
-	d := by_idx(go2v.any_tix(a))
+	d := any_desc(a)
 	p := new_zero(d)
 	d.unbox_into(a, p)
 	return Value{
@@ -849,7 +850,42 @@ pub fn type_of(a go2v.Any) Type {
 	if a is go2v.Nil {
 		return Type(&RType{})
 	}
-	return Type(by_idx(go2v.any_tix(a)))
+	return Type(any_desc(a))
+}
+
+// any_desc is the descriptor of a's dynamic type. V-native values go2v has
+// no descriptor for (V's error() behind errors.New, shim error structs) get
+// an opaque one: a field-less struct whose storage is the Any itself, so
+// ValueOf(err).Kind()/Type()/Interface() work (Reasonix's transport
+// diagnostics reflect on every error).
+fn any_desc(a go2v.Any) &RType {
+	idx := go2v.any_tix(a)
+	if d := reg_get(idx) {
+		return d
+	}
+	if !go2v.is_error(a) {
+		return by_idx(idx) // panics with the index
+	}
+	d := &RType{
+		kind:   k_struct
+		idx:    idx
+		opaque: true
+		str_:   a.type_name()
+		size:   int(sizeof(go2v.Any))
+		fns:    &RFns{
+			zero_fn:  fn (p voidptr) {
+				store[go2v.Any](p, go2v.Any(go2v.Nil{}))
+			}
+			to_any:   fn (p voidptr) go2v.Any {
+				return load[go2v.Any](p)
+			}
+			from_any: fn (a go2v.Any, p voidptr) {
+				store[go2v.Any](p, a)
+			}
+		}
+	}
+	reg_set(idx, d)
+	return d
 }
 
 // type_of_idx is TypeOf for a statically known type (no boxing).
@@ -1793,7 +1829,7 @@ fn deep_value_equal(a Value, b Value, depth int) bool {
 			}
 			x, y := a.typ.iface_get_(a.ptr), b.typ.iface_get_(b.ptr)
 			tx, ty := go2v.any_tix(x), go2v.any_tix(y)
-			if !known_idx(tx) || !known_idx(ty) {
+			if !known_idx(tx) || !known_idx(ty) || by_idx(tx).opaque || by_idx(ty).opaque {
 				// V-native dynamic types (errors.New is V's error()) have no
 				// descriptor: same type and, for errors, the same message
 				if tx != ty {
