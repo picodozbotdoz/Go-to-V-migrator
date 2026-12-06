@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"unsafe"
@@ -30,7 +31,26 @@ type db struct{ data *[maxMapSize]byte }
 
 func (d *db) at(i int) byte { return d.data[i] }
 
+type acc struct {
+	Users  []string
+	Groups []string
+}
+
+// cloneBotConfig: JSON round trip, then DeepEqual against the original
+func jsonSlices() {
+	for _, b := range []acc{{}, {Users: []string{}}, {Users: []string{"u"}}} {
+		data, _ := json.Marshal(b)
+		var out acc
+		json.Unmarshal(data, &out)
+		fmt.Println(string(data), reflect.DeepEqual(b, out), out.Users == nil)
+	}
+	x := acc{Users: []string{"a"}}
+	json.Unmarshal([]byte(`{"Users":null}`), &x)
+	fmt.Println(x.Users == nil)
+}
+
 func main() {
+	jsonSlices()
 	buf := []byte("bolt")
 	d := &db{data: (*[maxMapSize]byte)(unsafe.Pointer(&buf[0]))}
 	fmt.Println(d.at(0), d.at(3))

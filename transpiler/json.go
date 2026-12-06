@@ -1111,8 +1111,9 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		w.ind--
 		w.p("}")
 	case *types.Slice:
+		t.imports["go2v"] = true
 		w.p("if %s.kind == .null {", j)
-		w.p("\t%s.clear()", lv)
+		w.p("\tgo2v.json_nil(mut %s)", lv)
 		if isByteElem(u.Elem()) {
 			w.p("} else if %s.kind == .string_ {", j)
 			w.p("\t%s = %s.bytes_of(%s.s) or { st.set_err(error('illegal base64 data')); []u8{} }", lv, jmod, j)
@@ -1123,6 +1124,7 @@ func (t *pkgT) jDecUnder(w *jw, lv string, tt types.Type, j string) {
 		_ = tmp
 		tmp = lv
 		w.p("%s.clear()", lv) // V miscompiles assigning a fresh array to a mut array parameter
+		w.p("go2v.json_non_nil(mut %s)", lv)
 		w.p("for %s in %s.arr {", ji, j)
 		w.ind++
 		e := w.tmp("e")

@@ -2061,6 +2061,27 @@ pub fn view_from[T](a []T, lo int) []T {
 
 // empty returns a non-nil empty slice (Go's make([]T, 0) or []T{}): V's
 // empty arrays have no backing store, which go2v reads as a nil slice.
+// json_nil / json_non_nil: encoding/json sets a slice to nil for `null`
+// and to a non-nil (possibly empty) slice for `[...]`, in place (the target
+// may be a mut parameter, which V miscompiles on reassignment).
+pub fn json_nil[T](mut a []T) {
+	a.clear()
+	unsafe {
+		mut arr := &array(&a)
+		arr.data = nil
+		arr.cap = 0
+	}
+}
+
+pub fn json_non_nil[T](mut a []T) {
+	if isnil(a.data) {
+		unsafe {
+			mut arr := &array(&a)
+			arr.data = malloc(1)
+		}
+	}
+}
+
 pub fn empty[T]() []T {
 	mut a := []T{}
 	unsafe {
