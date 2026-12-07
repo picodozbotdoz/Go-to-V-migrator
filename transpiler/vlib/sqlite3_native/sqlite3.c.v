@@ -168,3 +168,98 @@ pub fn column_blob(st usize, i int) []u8 {
 	}
 	return unsafe { (&u8(p)).vbytes(n) }.clone()
 }
+
+// Application-defined scalar functions: SQLite calls xfunc, which hands the
+// call to the dispatcher the overlay installed (function id in user data).
+fn C.sqlite3_create_function_v2(&C.sqlite3, &char, int, int, voidptr, voidptr, voidptr, voidptr, voidptr) int
+fn C.sqlite3_user_data(voidptr) voidptr
+fn C.sqlite3_value_type(voidptr) int
+fn C.sqlite3_value_int64(voidptr) i64
+fn C.sqlite3_value_double(voidptr) f64
+fn C.sqlite3_value_text(voidptr) &u8
+fn C.sqlite3_value_blob(voidptr) voidptr
+fn C.sqlite3_value_bytes(voidptr) int
+fn C.sqlite3_result_null(voidptr)
+fn C.sqlite3_result_int64(voidptr, i64)
+fn C.sqlite3_result_double(voidptr, f64)
+fn C.sqlite3_result_text(voidptr, &char, int, voidptr)
+fn C.sqlite3_result_blob(voidptr, voidptr, int, voidptr)
+fn C.sqlite3_result_error(voidptr, &char, int)
+
+__global sqlite3_dispatch = fn (ctx usize, id int, argv usize, argc int) {}
+
+pub fn set_dispatcher(f fn (usize, int, usize, int)) {
+	sqlite3_dispatch = f
+}
+
+fn xfunc(ctx voidptr, argc int, argv voidptr) {
+	sqlite3_dispatch(usize(ctx), int(usize(C.sqlite3_user_data(ctx))), usize(argv), argc)
+}
+
+// create_function registers function id under name (deterministic when det).
+pub fn create_function(db usize, name string, nargs int, det bool, id int) int {
+	// SQLITE_UTF8 | SQLITE_DETERMINISTIC
+	flags := 1 | if det { 0x800 } else { 0 }
+	return C.sqlite3_create_function_v2(dbp(db), &char(name.str), nargs, flags, voidptr(usize(id)),
+		voidptr(xfunc), unsafe { nil }, unsafe { nil }, unsafe { nil })
+}
+
+fn argp(argv usize, i int) voidptr {
+	return unsafe { (&voidptr(voidptr(argv)))[i] }
+}
+
+pub fn value_type(argv usize, i int) int {
+	return C.sqlite3_value_type(argp(argv, i))
+}
+
+pub fn value_int64(argv usize, i int) i64 {
+	return C.sqlite3_value_int64(argp(argv, i))
+}
+
+pub fn value_double(argv usize, i int) f64 {
+	return C.sqlite3_value_double(argp(argv, i))
+}
+
+pub fn value_text(argv usize, i int) string {
+	v := argp(argv, i)
+	p := C.sqlite3_value_text(v)
+	n := C.sqlite3_value_bytes(v)
+	if isnil(p) || n == 0 {
+		return ''
+	}
+	return unsafe { tos(p, n) }.clone()
+}
+
+pub fn value_blob(argv usize, i int) []u8 {
+	v := argp(argv, i)
+	p := C.sqlite3_value_blob(v)
+	n := C.sqlite3_value_bytes(v)
+	if isnil(p) || n == 0 {
+		return []u8{}
+	}
+	return unsafe { (&u8(p)).vbytes(n) }.clone()
+}
+
+pub fn result_null(ctx usize) {
+	C.sqlite3_result_null(voidptr(ctx))
+}
+
+pub fn result_int64(ctx usize, v i64) {
+	C.sqlite3_result_int64(voidptr(ctx), v)
+}
+
+pub fn result_double(ctx usize, v f64) {
+	C.sqlite3_result_double(voidptr(ctx), v)
+}
+
+pub fn result_text(ctx usize, v string) {
+	C.sqlite3_result_text(voidptr(ctx), &char(v.str), v.len, transient)
+}
+
+pub fn result_blob(ctx usize, v []u8) {
+	C.sqlite3_result_blob(voidptr(ctx), v.data, v.len, transient)
+}
+
+pub fn result_error(ctx usize, msg string) {
+	C.sqlite3_result_error(voidptr(ctx), &char(msg.str), msg.len)
+}

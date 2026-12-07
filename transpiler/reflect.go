@@ -268,7 +268,7 @@ func (t *pkgT) reflectInits() []string {
 			return // V cannot name function types in typeof/sizeof
 		}
 		k := t.vType(tt)
-		if strings.Contains(k, "strings.Builder") || strings.Contains(k, "Go2vEmbedFS") {
+		if strings.Contains(k, "strings.Builder") || strings.Contains(k, "EmbedFS") {
 			// V aliases of arrays: boxing them into go2v.Any breaks V's
 			// interface codegen (duplicate union members, array ==)
 			return
@@ -483,7 +483,9 @@ func (t *pkgT) rtypeDesc(tt types.Type) string {
 			f("map_del: fn (m voidptr, k voidptr) { mut mm := go_reflect.load[%s](m)\n\t\t\tmm.delete(go_reflect.load[%s](k))\n\t\t\tgo_reflect.store[%s](m, mm) }", vt, kt, vt)
 			f("map_keys: fn (m voidptr) []voidptr { mm := go_reflect.load[%s](m)\n\t\t\tmut out := []voidptr{}\n\t\t\tfor k, _ in mm { kp := unsafe { malloc(int(sizeof(%s))) }\n\t\t\t\tgo_reflect.store[%s](kp, k)\n\t\t\t\tout << kp }\n\t\t\treturn out }", vt, kt, kt)
 			f("map_new: fn (m voidptr) { go_reflect.store[%s](m, %s(%s{})) }", vt, vt, t.vType(u))
-		} else if pm, ok := t.isPMap(tt); ok && strings.HasPrefix(vt, "&go2v.PMap[") {
+		} else if pm, ok := t.isPMap(tt); ok && strings.HasPrefix(vt, "&go2v.PMap[") && !isFuncType(pm.Elem()) {
+			// (fn-valued PMaps are skipped: V 0.5.2 names their generic
+			// method instances inconsistently, so the C does not compile)
 			// reference maps: the slot holds the &PMap pointer
 			kt, et := t.vType(pm.Key()), t.vType(pm.Elem())
 			zero := t.zeroValue(pm.Elem())
@@ -870,4 +872,10 @@ func anyWrap(s string) string {
 		return "go2v.Any(unsafe { " + s + " })"
 	}
 	return "go2v.Any(" + s + ")"
+}
+
+// isFuncType reports whether t's underlying type is a func type.
+func isFuncType(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Signature)
+	return ok
 }

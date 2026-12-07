@@ -6,6 +6,7 @@ import time
 import runtime
 import strings
 import os
+import go_syscall
 import rand
 import crypto.rand as crand
 import encoding.base64 as vbase64
@@ -161,6 +162,13 @@ pub struct PMap[K, V] {
 pub mut:
 	keys map[string]K
 	vals map[string]V
+}
+
+// == stands in for V's generated struct eq, which compares the key maps
+// and breaks in C for fixed-array keys (map_eq of [N]T values). Go maps
+// are not comparable; an Any holding one only compares here, by key set.
+pub fn (a PMap[K, V]) == (b PMap[K, V]) bool {
+	return a.keys.len == b.keys.len && a.keys.keys() == b.keys.keys()
 }
 
 // clone is maps.Clone on a PMap (a nil map stays nil).
@@ -1896,6 +1904,20 @@ pub fn search(n int, f fn (int) bool) int {
 	return i
 }
 
+// search_sorted mirrors sort.SearchStrings/SearchInts/SearchFloat64s.
+pub fn search_sorted[T](a []T, x T) int {
+	mut i, mut j := 0, a.len
+	for i < j {
+		h := int(u32(i + j) >> 1)
+		if a[h] < x {
+			i = h + 1
+		} else {
+			j = h
+		}
+	}
+	return i
+}
+
 // is_graphic approximates unicode.IsGraphic.
 pub fn is_graphic(r rune) bool {
 	if r < 0x20 || (r >= 0x7f && r < 0xa0) {
@@ -1936,6 +1958,14 @@ pub fn cp[T](x T) T {
 	return x
 }
 
+// cpi is cp for interface values: V 0.5.2 checks every struct instance of
+// a generic fn against an interface instance's T (`X doesn't implement
+// context.Context` at 1:1), so interfaces get their own fn.
+@[inline]
+pub fn cpi[T](x T) T {
+	return x
+}
+
 // unbox_str is unbox2 for named string types (V mis-casts &Alias(voidptr)).
 pub fn unbox_str[I, T](x I) T {
 	s := unbox2[I, string](x)
@@ -1944,15 +1974,21 @@ pub fn unbox_str[I, T](x I) T {
 
 // same is Go == on a comparable type parameter: identity for pointers and
 // interfaces (V would compare pointees), value equality otherwise.
+fn same_iface[T](a T, b T) bool {
+	return a.type_idx() == b.type_idx() && iface_id[T](a) == iface_id[T](b)
+}
+
 pub fn same[T](pa voidptr, pb voidptr) bool {
 	// through Cell: V's &T(p) is a value cast when T aliases a string
-	a := unsafe { (&Cell[T](pa)).v }
-	b := unsafe { (&Cell[T](pb)).v }
 	$if T is $interface {
-		return a.type_idx() == b.type_idx() && iface_id(a) == iface_id(b)
+		// no locals: an argument typed by V from the first interface
+		// instance got cast to the current one (WordPart -> ArithmExpr)
+		return same_iface[T](unsafe { (&Cell[T](pa)).v }, unsafe { (&Cell[T](pb)).v })
 	} $else $if T is $pointer {
-		return voidptr(a) == voidptr(b)
+		return unsafe { *(&voidptr(pa)) == *(&voidptr(pb)) }
 	} $else {
+		a := unsafe { (&Cell[T](pa)).v }
+		b := unsafe { (&Cell[T](pb)).v }
 		return a == b
 	}
 }
@@ -2025,6 +2061,27 @@ pub fn view_from[T](a []T, lo int) []T {
 
 // empty returns a non-nil empty slice (Go's make([]T, 0) or []T{}): V's
 // empty arrays have no backing store, which go2v reads as a nil slice.
+// json_nil / json_non_nil: encoding/json sets a slice to nil for `null`
+// and to a non-nil (possibly empty) slice for `[...]`, in place (the target
+// may be a mut parameter, which V miscompiles on reassignment).
+pub fn json_nil[T](mut a []T) {
+	a.clear()
+	unsafe {
+		mut arr := &array(&a)
+		arr.data = nil
+		arr.cap = 0
+	}
+}
+
+pub fn json_non_nil[T](mut a []T) {
+	if isnil(a.data) {
+		unsafe {
+			mut arr := &array(&a)
+			arr.data = malloc(1)
+		}
+	}
+}
+
 pub fn empty[T]() []T {
 	mut a := []T{}
 	unsafe {
@@ -2407,6 +2464,7 @@ fn C.fsync(int) int
 fn C.fchmod(int, u32) int
 fn C.lseek(int, i64, int) i64
 fn C.pread(int, voidptr, usize, i64) isize
+fn C.pwrite(int, voidptr, usize, i64) isize
 fn C.getpid() int
 fn C.rename(&char, &char) int
 
@@ -2525,8 +2583,8 @@ pub fn (f &File) name() string {
 	return f.name
 }
 
-pub fn (f &File) fd() u64 {
-	return u64(f.fd)
+pub fn (f &File) fd() usize {
+	return usize(f.fd)
 }
 
 pub fn (mut f File) read(mut p []u8) !int {
@@ -2576,6 +2634,26 @@ pub fn (mut f File) write(p []u8) !int {
 		off += int(n)
 	}
 	return off
+}
+
+pub fn (mut f File) write_at(p []u8, off i64) !int {
+	f.check('write')!
+	mut done := 0
+	for done < p.len {
+		n := C.pwrite(f.fd, unsafe { &u8(p.data) + done }, usize(p.len - done), off + done)
+		if n < 0 {
+			return path_err('write', f.name)
+		}
+		done += int(n)
+	}
+	return done
+}
+
+pub fn (mut f File) truncate(size i64) ! {
+	f.check('truncate')!
+	if C.ftruncate(f.fd, u64(size)) != 0 {
+		return path_err('truncate', f.name)
+	}
 }
 
 pub fn (mut f File) write_string(s string) !int {
@@ -2696,6 +2774,15 @@ pub:
 	mode       u32
 	mtime_sec  i64
 	mtime_nsec i64
+	st         &go_syscall.Statt = unsafe { nil } // Sys()
+}
+
+// sys is fs.FileInfo.Sys: a *syscall.Stat_t for stat results.
+pub fn (fi FileInfo) sys() Any {
+	if isnil(fi.st) {
+		return Any(Empty{})
+	}
+	return Any(fi.st)
 }
 
 pub fn (fi FileInfo) is_dir() bool {
@@ -2759,6 +2846,25 @@ fn info_of(path string, st os.Stat) FileInfo {
 		size:      i64(st.size)
 		mode:      go_mode(st)
 		mtime_sec: st.mtime
+		st:        &go_syscall.Statt{
+			dev:   st.dev
+			ino:   st.inode
+			nlink: st.nlink
+			mode:  st.mode
+			uid:   st.uid
+			gid:   st.gid
+			rdev:  st.rdev
+			size:  i64(st.size)
+			atim:  go_syscall.Timespec{
+				sec: st.atime
+			}
+			mtim:  go_syscall.Timespec{
+				sec: st.mtime
+			}
+			ctim:  go_syscall.Timespec{
+				sec: st.ctime
+			}
+		}
 	}
 }
 
@@ -2775,6 +2881,11 @@ pub fn os_lstat(path string) !FileInfo {
 pub fn (f &File) stat() !FileInfo {
 	f.check('stat')!
 	return os_stat(f.name)
+}
+
+// read_dir is File.ReadDir (n is ignored: the whole directory is read).
+pub fn (f &File) read_dir(n int) ![]DirEntry {
+	return os_read_dir(f.name)
 }
 
 pub fn os_read_dir(dir string) ![]DirEntry {
@@ -3071,6 +3182,16 @@ pub fn (mut b Go2vPtrBoxBuilder) write(p []u8) !int {
 }
 
 pub fn (mut b Go2vPtrBoxBuilder) write_string(s string) !int {
+	b.p.write_string(s)
+	return s.len
+}
+
+pub fn (mut b Go2vPtrBoxBuilder) write_byte(c u8) ! {
+	b.p.write_u8(c)
+}
+
+pub fn (mut b Go2vPtrBoxBuilder) write_rune(r rune) !int {
+	s := r.str()
 	b.p.write_string(s)
 	return s.len
 }
@@ -3459,15 +3580,48 @@ pub fn new_cell[T](v T) &Cell[T] {
 	return &Cell[T]{v: v}
 }
 
+// cell_ptr is &c.v (V's cgen spells `&c.v` as `&&c->v` for a pointer T in
+// some instances).
+pub fn cell_ptr[T](c &Cell[T]) &T {
+	return unsafe { &c.v }
+}
+
 // any_of is Any(x) for a type-parameter value (see transpiler anyFrom).
 pub fn any_of[T](x T) Any {
 	return Any(x)
 }
 
+// any_is is `x.(T)`'s ok for a type parameter T (an interface T matches
+// any non-nil value: go2v cannot check method sets at run time).
+pub fn any_is[T](x Any) bool {
+	$if T is $interface {
+		return x !is Nil
+	} $else {
+		return any_tix(x) == typeof[T]().idx
+	}
+}
+
+// any_as_or is `v, _ := x.(T)` for a type parameter T.
+pub fn any_as_or[T](x Any) T {
+	if any_is[T](x) {
+		return any_as[T](x)
+	}
+	return zero_b3[T]()
+}
+
+// any_as is `x.(T)` for a type parameter T (after any_is).
+pub fn any_as[T](x Any) T {
+	$if T is $interface {
+		return unsafe { *(&T(voidptr(&x))) } // exact for T == Any
+	} $else {
+		return unsafe { (&Cell[T](ikey(x))).v } // (&T(p) is a value cast for aliases)
+	}
+}
+
 // dup heap-copies x behind a voidptr (sized by T: V sizes a generic-typed
 // local by its last instance).
 pub fn dup[T](x T) voidptr {
-	mut c := x
+	mut c := unsafe { x }
 	return unsafe { memdup(voidptr(&c), int(sizeof(T))) }
 }
 
@@ -3551,7 +3705,7 @@ pub fn zero[T]() T {
 			n := Any(Nil{})
 			unsafe { vmemcpy(&z[0], &n, int(sizeof(T))) }
 		}
-		return z[0]
+		return unsafe { *(&T(voidptr(&z[0]))) } // (z[0] trips V across interface instances)
 	} $else $if T is $pointer {
 		return unsafe { nil }
 	} $else $if T is string {
@@ -3669,6 +3823,20 @@ pub fn (r &Root) remove(name string) ! {
 	os.rm(p) or { return error('unlinkat ${name}: no such file or directory') }
 }
 
+pub fn (r &Root) open_root(name string) !&Root {
+	return open_root(r.path('openat', name)!)
+}
+
+pub fn (r &Root) chmod(name string, mode u32) ! {
+	os.chmod(r.path('chmodat', name)!, int(mode & 0o7777)) or {
+		return error('chmodat ${name}: no such file or directory')
+	}
+}
+
+pub fn (r &Root) remove_all(name string) ! {
+	os.rmdir_all(r.path('unlinkat', name)!) or {}
+}
+
 pub fn (r &Root) rename(oldname string, newname string) ! {
 	os_rename(r.path('renameat', oldname)!, r.path('renameat', newname)!)!
 }
@@ -3743,7 +3911,9 @@ pub fn gosched() {
 
 // arr_view returns a heap slice header viewing n elements at p: Go's
 // (*[N]T)(unsafe.Pointer(p)) when [N]T is lowered to a V slice.
-pub fn arr_view[T](p voidptr, n int) voidptr {
+pub fn arr_view[T](p voidptr, n_ i64) voidptr {
+	// Go's (*[1<<48]byte)(p) views (bbolt's mmap) exceed V's 32-bit len
+	n := if n_ > i64(max_i32) { max_i32 } else { int(n_) }
 	mut h := &[]T{}
 	unsafe {
 		*h = array{
@@ -4016,4 +4186,351 @@ pub fn fmt_reg(idx int, f FmtFn) {
 pub fn fmt_any_tab(v Any) ?string {
 	f := fmt_tab[any_tix(v)] or { return none }
 	return f(v)
+}
+
+// FmtState is fmt.State. go2v's fmt never calls Format methods, so this
+// only lets fmt.Formatter implementations compile.
+pub interface FmtState {
+	write(p []u8) !int
+	width() (int, bool)
+	precision() (int, bool)
+	flag_(c int) bool
+}
+
+// Formatter is fmt.Formatter.
+pub interface Formatter {
+	format(f FmtState, verb rune)
+}
+
+// GoStringer is fmt.GoStringer.
+pub interface GoStringer {
+	go_string() string
+}
+
+// fmt_format_string is fmt.FormatString: the directive that produced state.
+pub fn fmt_format_string(state FmtState, verb rune) string {
+	mut s := '%'
+	for c in '+-# 0' {
+		if state.flag_(int(c)) {
+			s += c.ascii_str()
+		}
+	}
+	w, wok := state.width()
+	if wok {
+		s += w.str()
+	}
+	p, pok := state.precision()
+	if pok {
+		s += '.' + p.str()
+	}
+	return s + verb.str()
+}
+
+// PathError is fs.PathError / os.PathError. go2v's own file errors are
+// plain messages, so errors.As(err, &pe) finds one only when Go code
+// builds it.
+pub struct PathError {
+pub mut:
+	op   string
+	path string
+	err_ IError = none
+}
+
+pub fn (e &PathError) msg() string {
+	if isnil(e) {
+		return '<nil>'
+	}
+	return e.op + ' ' + e.path + ': ' + e.err_.msg()
+}
+
+pub fn (e &PathError) code() int {
+	return 0
+}
+
+pub fn (e &PathError) unwrap() IError {
+	return e.err_
+}
+
+pub fn (e &PathError) timeout() bool {
+	return false
+}
+
+// RuntimeError is runtime.Error (go2v panics are V panics, never values).
+pub interface RuntimeError {
+	msg() string
+	code() int
+	runtime_error()
+}
+
+// CrashOptions is runtime/debug.CrashOptions.
+pub struct CrashOptions {}
+
+// set_crash_output is debug.SetCrashOutput: V reports its own panics.
+pub fn set_crash_output(f &File, opts CrashOptions) ! {}
+
+// OsUser is os/user.User.
+pub struct OsUser {
+pub mut:
+	uid      string
+	gid      string
+	username string
+	name     string
+	home_dir string
+}
+
+// os_user_current is os/user.Current from the environment and passwd.
+pub fn os_user_current() !&OsUser {
+	mut u := &OsUser{
+		uid:      os.getuid().str()
+		gid:      os.getgid().str()
+		home_dir: os.home_dir()
+	}
+	lines := os.read_lines('/etc/passwd') or { []string{} }
+	for l in lines {
+		f := l.split(':')
+		if f.len >= 7 && f[2] == u.uid {
+			u.username = f[0]
+			u.name = f[4].all_before(',')
+			u.home_dir = f[5]
+			return u
+		}
+	}
+	u.username = os.getenv('USER')
+	if u.username == '' {
+		return error('user: Current requires cgo or \$USER set in environment')
+	}
+	return u
+}
+
+fn C.pipe2(&int, int) int
+
+// os_pipe is os.Pipe (close-on-exec pipe ends).
+pub fn os_pipe() !(&File, &File) {
+	mut fds := [2]int{}
+	if C.pipe2(&fds[0], C.O_CLOEXEC) != 0 {
+		return error('pipe2: ${errno_text()}')
+	}
+	return &File{
+		fd:   fds[0]
+		name: '|0'
+	}, &File{
+		fd:   fds[1]
+		name: '|1'
+	}
+}
+
+// os_new_file is os.NewFile.
+pub fn os_new_file(fd usize, name string) &File {
+	if i64(fd) < 0 {
+		return unsafe { nil }
+	}
+	return &File{
+		fd:   int(fd)
+		name: name
+	}
+}
+
+// os_same_file is os.SameFile: same device and inode.
+pub fn os_same_file(a FileInfo, b FileInfo) bool {
+	if isnil(a.st) || isnil(b.st) {
+		return false
+	}
+	return a.st.dev == b.st.dev && a.st.ino == b.st.ino
+}
+
+// split_after_n is strings.SplitAfterN: each piece keeps its separator.
+pub fn split_after_n(s string, sep string, n int) []string {
+	if n == 0 {
+		return []string{}
+	}
+	if sep == '' {
+		mut out := []string{}
+		for r in s.runes() {
+			if n > 0 && out.len == n - 1 {
+				break
+			}
+			out << r.str()
+		}
+		used := out.join('').len
+		if used < s.len {
+			out << s[used..]
+		}
+		return out
+	}
+	mut out := []string{}
+	mut start := 0
+	for n < 0 || out.len < n - 1 {
+		i := s.index_after_(sep, start)
+		if i < 0 {
+			break
+		}
+		out << s[start..i + sep.len]
+		start = i + sep.len
+	}
+	out << s[start..]
+	return out
+}
+
+// LinkError is os.LinkError.
+pub struct LinkError {
+pub mut:
+	op   string
+	old  string
+	new  string
+	err_ IError = none
+}
+
+pub fn (e &LinkError) msg() string {
+	if isnil(e) {
+		return '<nil>'
+	}
+	return e.op + ' ' + e.old + ' ' + e.new + ': ' + e.err_.msg()
+}
+
+pub fn (e &LinkError) code() int {
+	return 0
+}
+
+pub fn (e &LinkError) unwrap() IError {
+	return e.err_
+}
+
+// to_valid_utf8 is strings.ToValidUTF8: each run of invalid bytes becomes
+// one copy of rep.
+pub fn to_valid_utf8(s string, rep string) string {
+	mut b := strings.new_builder(s.len)
+	mut invalid := false
+	mut i := 0
+	for i < s.len {
+		c := s[i]
+		if c < 0x80 {
+			i++
+			invalid = false
+			b.write_u8(c)
+			continue
+		}
+		n := utf8_char_len(c)
+		if n > 1 && i + n <= s.len && utf8_valid_seq(s[i..i + n]) {
+			b.write_string(s[i..i + n])
+			i += n
+			invalid = false
+			continue
+		}
+		i++
+		if !invalid {
+			invalid = true
+			b.write_string(rep)
+		}
+	}
+	return b.str()
+}
+
+fn utf8_valid_seq(seq string) bool {
+	n := seq.len
+	mut r := u32(0)
+	match n {
+		2 { r = u32(seq[0] & 0x1f) }
+		3 { r = u32(seq[0] & 0x0f) }
+		4 { r = u32(seq[0] & 0x07) }
+		else { return false }
+	}
+	for j in 1 .. n {
+		if seq[j] & 0xc0 != 0x80 {
+			return false
+		}
+		r = (r << 6) | u32(seq[j] & 0x3f)
+	}
+	mins := [u32(0), 0, 0x80, 0x800, 0x10000]
+	return r >= mins[n] && r <= 0x10ffff && !(r >= 0xd800 && r <= 0xdfff)
+}
+
+// RuntimeFrame is runtime.Frame; go2v keeps no symbol table, so frames
+// carry no names.
+pub struct RuntimeFrame {
+pub mut:
+	pc       usize
+	function string
+	file     string
+	line     int
+	entry    usize
+}
+
+pub struct RuntimeFrames {
+mut:
+	pcs []usize
+	i   int
+}
+
+pub fn callers_frames(pcs []usize) &RuntimeFrames {
+	return &RuntimeFrames{
+		pcs: pcs
+	}
+}
+
+// next is Frames.Next: one nameless frame per pc.
+pub fn (mut f RuntimeFrames) next() (RuntimeFrame, bool) {
+	if f.i >= f.pcs.len {
+		return RuntimeFrame{}, false
+	}
+	pc := f.pcs[f.i]
+	f.i++
+	return RuntimeFrame{
+		pc: pc
+	}, f.i < f.pcs.len
+}
+
+// maps_equal is maps.Equal.
+// pmap_to_map copies m into a plain V map (a free fn: V instantiates
+// every method of each PMap instance, and map[Point]V has no cgen) (for hand-written shim parameters).
+pub fn pmap_to_map[K, V](m &PMap[K, V]) map[K]V {
+	mut out := map[K]V{}
+	if isnil(m) {
+		return out
+	}
+	for p, k in m.keys {
+		out[k] = m.vals[p] or { continue }
+	}
+	return out
+}
+
+// pmaps_equal is maps.Equal over PMaps (entries share mkey strings).
+pub fn pmaps_equal[K, V](a &PMap[K, V], b &PMap[K, V]) bool {
+	if a.len() != b.len() {
+		return false
+	}
+	if a.len() == 0 {
+		return true
+	}
+	for p, v in a.vals {
+		w := b.vals[p] or { return false }
+		if v != w {
+			return false
+		}
+	}
+	return true
+}
+
+pub fn maps_equal[K, V](a map[K]V, b map[K]V) bool {
+	if a.len != b.len {
+		return false
+	}
+	for k, v in a {
+		if k !in b || b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// sb_at / sb_slice index and slice a string-or-bytes type parameter value
+// (see transpiler tpFieldOperand). hi < 0 means len.
+pub fn sb_at[T](x T, i int) u8 {
+	return x[i]
+}
+
+pub fn sb_slice[T](x T, lo int, hi int) T {
+	if hi < 0 {
+		return x[lo..]
+	}
+	return x[lo..hi]
 }

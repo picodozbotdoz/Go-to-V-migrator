@@ -537,3 +537,23 @@ pub fn builder_next(mut b strings.Builder, n int) []u8 {
 	b.delete_many(0, m)
 	return out
 }
+
+// split_seq is bytes.SplitSeq (iter.Seq lowers to a slice).
+pub fn split_seq(s []u8, sep []u8) [][]u8 {
+	return split(s, sep)
+}
+
+pub fn trim_suffix(s []u8, suffix []u8) []u8 {
+	if s.len >= suffix.len && s[s.len - suffix.len..] == suffix {
+		return s[..s.len - suffix.len]
+	}
+	return s
+}
+
+pub fn runes(s []u8) []rune {
+	return s.bytestr().runes()
+}
+
+pub fn replace_all(s []u8, old []u8, new_ []u8) []u8 {
+	return replace(s, old, new_, -1)
+}

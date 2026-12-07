@@ -108,10 +108,13 @@ type pkgT struct {
 	localUsed      map[string]bool       // V names used in the current function
 	funcValues     map[*types.Func]bool  // package funcs referenced as values
 	callFun        ast.Expr              // the Fun of the call being rendered
+	recSelf        *types.Named          // recursive func type being declared (isRecFn)
 	redoVLabel     string                // V loop name standing in for a backward goto label
 	redoWrapped    bool                  // a backward-goto wrapper loop was emitted in this body
 	shimMutParm    map[types.Object]bool // params forced mut by a shim interface declaration
 	sigMut0        bool                  // sigString2: render the first param mut
+	promShimMut    map[*types.Func]bool  // promotedShimMut cache
+	sigNoNames     bool                  // sigString2: name params p<i>_ (unused; avoids import clashes)
 	derefdVal      map[types.Object]bool // receivers emitted as V mut values (not pointers)
 }
 
@@ -441,6 +444,21 @@ func (t *pkgT) analyze() {
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok {
 				t.assignLocals(fd)
+			} else if gd, ok := d.(*ast.GenDecl); ok && gd.Tok == token.VAR {
+				// func literals in package var initializers name their
+				// locals too (V rejects a nested redeclaration that Go's
+				// if-init scoping allows)
+				for _, sp := range gd.Specs {
+					for _, v := range sp.(*ast.ValueSpec).Values {
+						ast.Inspect(v, func(n ast.Node) bool {
+							if fl, ok := n.(*ast.FuncLit); ok {
+								t.assignLocals(fl)
+								return false
+							}
+							return true
+						})
+					}
+				}
 			}
 		}
 	}
@@ -612,8 +630,22 @@ func vFileName(name string) string {
 	if strings.HasSuffix(name, "_test") {
 		name += "_"
 	}
+	// Go has already applied its build constraints; V would drop files by
+	// these name parts again (backend_native.go, x_bsd.go, a_d_b.go)
+	name = strings.ReplaceAll(name, "_notd_", "_notdd_")
+	name = strings.ReplaceAll(name, "_d_", "_dd_")
+	for _, sfx := range vSpecialSuffixes {
+		if strings.HasSuffix(name, "_"+sfx) {
+			name += "_"
+			break
+		}
+	}
 	return name + ".v"
 }
+
+var vSpecialSuffixes = []string{"native", "nix", "bsd", "default", "darwin", "macos", "ios", "windows",
+	"freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "android", "termux", "serenity", "qnx",
+	"plan9", "vinix", "haiku", "emscripten", "js", "wasm"}
 
 func (t *pkgT) warn(n ast.Node, format string, args ...any) {
 	pos := ""
@@ -917,7 +949,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			seenM[u.ExplicitMethod(i).Name()] = true
 		}
 		for i := 0; i < u.NumEmbeddeds(); i++ {
-			if eu, ok := t.unmappedStdIface(u.EmbeddedType(i)); ok {
+			if eu, ok := t.unmappedStdIface(types.Unalias(u.EmbeddedType(i))); ok {
 				// no V declaration (io/fs.ReadFileFS): repeat its methods
 				for j := 0; j < eu.NumMethods(); j++ {
 					if m := eu.Method(j); !seenM[m.Name()] {
@@ -978,7 +1010,11 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.emitNilStruct(pub, name, u)
 		}
 	case *types.Signature:
+		if n, ok := obj.Type().(*types.Named); ok && isRecFn(n) {
+			t.recSelf = n
+		}
 		t.p("%stype %s%s = %s", pub, name, tparams, t.vType(u))
+		t.recSelf = nil
 	default:
 		vt := t.vType(u)
 		if _, isPtr := u.(*types.Pointer); isPtr && !obj.Exported() && !t.namedPtrDeref(obj.Type()) {
@@ -1015,13 +1051,21 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			}
 			msig := m.Type().(*types.Signature)
 			args := []string{"b.v"}
-			var ps []string
+			var ps, pre []string
 			for j := 0; j < msig.Params().Len(); j++ {
 				a := fmt.Sprintf("a%d", j)
-				args = append(args, a)
 				ps = append(ps, a+" "+t.vType(msig.Params().At(j).Type()))
+				if pv := msig.Params().At(j); t.mutParam[pv] && !t.copyParm[pv] {
+					// the free function mutates it (a map): pass a mut alias
+					pre = append(pre, "mut m"+a+" := unsafe { "+a+" }")
+					a = "mut m" + a
+				}
+				args = append(args, a)
 			}
 			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
+			for _, l := range pre {
+				t.p("	%s", l)
+			}
 			ret := "return "
 			if msig.Results().Len() == 0 {
 				ret = ""
@@ -1041,6 +1085,9 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("")
 		for i := 0; i < named.NumMethods(); i++ {
 			m := named.Method(i)
+			if t.prog.pruned[m] {
+				continue
+			}
 			msig := m.Type().(*types.Signature)
 			var args []string
 			for j := 0; j < msig.Params().Len(); j++ {
@@ -1052,7 +1099,7 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			}
 			var ps []string
 			for j := 0; j < msig.Params().Len(); j++ {
-				ps = append(ps, args[j]+" "+t.vType(msig.Params().At(j).Type()))
+				ps = append(ps, args[j]+" "+t.paramVType(msig.Params().At(j).Type()))
 			}
 			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
 			ret := "return "
@@ -1137,6 +1184,12 @@ func (t *pkgT) ifaceMethodMut(m *types.Func) bool {
 				}
 			}
 		}
+	}
+	if iface != nil && t.shimImplMut(m, iface) {
+		return true // time.Timer.stop is `mut t Timer` in the shim
+	}
+	if iface != nil && t.promotedShimMut(m, iface) {
+		return true // RealTicker embeds *time.Ticker: its stop forwarder is mut
 	}
 	for obj := range t.mutRecvMethods {
 		if obj.Name() != m.Name() {
@@ -1309,8 +1362,8 @@ func (t *pkgT) emitEmbedFS(vs *ast.ValueSpec, doc *ast.CommentGroup, obj types.O
 	if len(pats) == 0 && len(vs.Names) == 1 && len(vs.Values) == 1 {
 		// var x = otherpkg.EmbeddedFS: the same tree (each module has its
 		// own Go2vEmbedFS struct)
-		t.addHelper("go2v_embedfs", go2vEmbedFSHelper)
-		t.p("%sconst %s = Go2vEmbedFS{root: %s.root}", pubIf(vs.Names[0].Name), t.objName(obj), t.expr(vs.Values[0]))
+		t.imports["go2v"] = true
+		t.p("%sconst %s = go2v.EmbedFS{root: %s.root}", pubIf(vs.Names[0].Name), t.objName(obj), t.expr(vs.Values[0]))
 		t.p("")
 		return
 	}
@@ -1337,8 +1390,8 @@ func (t *pkgT) emitEmbedFS(vs *ast.ValueSpec, doc *ast.CommentGroup, obj types.O
 	for name, content := range files {
 		t.embedData[sub+"/"+name] = content
 	}
-	t.addHelper("go2v_embedfs", go2vEmbedFSHelper)
-	t.p("%sconst %s = Go2vEmbedFS{root: '%s/%s'}", pubIf(vs.Names[0].Name), t.objName(obj), t.embedRoot, sub)
+	t.imports["go2v"] = true
+	t.p("%sconst %s = go2v.EmbedFS{root: '%s/%s'}", pubIf(vs.Names[0].Name), t.objName(obj), t.embedRoot, sub)
 	t.p("")
 }
 
@@ -1503,96 +1556,6 @@ func sortedNames(m map[string]bool) []string {
 	return ns
 }
 
-// go2vEmbedFSHelper is the inline V type backing embed.FS variables. It
-// covers the io/fs surface go2v-mapped code uses: ReadFile (method form),
-// fs.Stat and fs.ReadDir (mapped to stat/read_file/read_dir, returning the
-// go2v.FileInfo and go2v.DirEntry structs that os.Stat/os.ReadDir use).
-const go2vEmbedFSHelper = `pub struct Go2vEmbedFS {
-pub:
-	root string
-}
-
-pub fn (efs Go2vEmbedFS) read_file(name string) ![]u8 {
-	return os.read_bytes(os.join_path(efs.root, name)) or {
-		return error('open ' + name + ': file does not exist')
-	}
-}
-
-pub fn (efs Go2vEmbedFS) open(name string) !go2v.FsFile {
-	f := go2v.os_open(os.join_path(efs.root, name)) or {
-		return error('open ' + name + ': file does not exist')
-	}
-	return go2v.FsFile(f)
-}
-
-pub fn (efs Go2vEmbedFS) stat(name string) !go2v.FileInfo {
-	return go2v.os_stat(os.join_path(efs.root, name)) or {
-		return error('stat ' + name + ': file does not exist')
-	}
-}
-
-pub fn (efs Go2vEmbedFS) read_dir(dir string) ![]go2v.DirEntry {
-	return go2v.os_read_dir(os.join_path(efs.root, dir)) or {
-		return error('open ' + dir + ': file does not exist')
-	}
-}
-
-// walk_dir is fs.WalkDir over the embedded tree (slash paths below root).
-pub fn (efs Go2vEmbedFS) walk_dir(root string, f fn (string, go2v.DirEntry, IError) !) ! {
-	info := efs.stat(root) or {
-		f(root, go2v.DirEntry{}, err) or {
-			if err.msg() == go2v.err_skip_dir.msg() || err.msg() == go2v.err_skip_all.msg() {
-				return
-			}
-			return err
-		}
-		return
-	}
-	d := go2v.DirEntry{
-		name: os.base(root)
-		mode: info.mode & go2v.mode_type
-		path: os.join_path(efs.root, root)
-	}
-	efs.walk_rec(root, d, f) or {
-		if err.msg() == go2v.err_skip_dir.msg() || err.msg() == go2v.err_skip_all.msg() {
-			return
-		}
-		return err
-	}
-}
-
-fn (efs Go2vEmbedFS) walk_rec(path string, d go2v.DirEntry, f fn (string, go2v.DirEntry, IError) !) ! {
-	f(path, d, IError(none)) or {
-		if err.msg() == go2v.err_skip_dir.msg() && d.is_dir() {
-			return
-		}
-		return err
-	}
-	if !d.is_dir() {
-		return
-	}
-	ents := efs.read_dir(path) or {
-		f(path, d, err) or {
-			if err.msg() == go2v.err_skip_dir.msg() {
-				return
-			}
-			return err
-		}
-		return
-	}
-	for e in ents {
-		p := if path == '.' { e.name } else { path + '/' + e.name }
-		efs.walk_rec(p, e, f) or {
-			if err.msg() == go2v.err_skip_dir.msg() {
-				break
-			}
-			return err
-		}
-	}
-}
-
-`
-
 func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 	for i, id := range vs.Names {
 		if id.Name == "_" {
@@ -1701,7 +1664,9 @@ func (t *pkgT) emitGlobalVar(vs *ast.ValueSpec, doc *ast.CommentGroup) {
 				t.p("}")
 				t.p("")
 			}
-		} else if len(t.pre) > 0 || fixedOfDyn(obj.Type()) {
+		} else if len(t.pre) > 0 || fixedOfDyn(obj.Type()) || strings.HasPrefix(val, "fn ") {
+			// (V rejects a fn literal as a const initializer:
+			// var splitFuncString = splitFunc[string])
 			// (V emits a fixed-array const of slices as a static C
 			// initializer with calls, which C rejects)
 			// the initializer needs statements first (e.g. a mut receiver
@@ -1798,9 +1763,22 @@ func (t *pkgT) defineLine(obj types.Object, val string) string {
 				return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{}"
 			}
 		}
+		if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr && strings.HasPrefix(val, "&") && strings.HasSuffix(val, "}") && !strings.Contains(val, "\n") {
+			// &Box[&T]{v: &T{f: x}}: V 0.5.2's checker recurses on the
+			// nested literal (too many expr levels); assign in a second step
+			nm := t.objName(obj)
+			return "mut " + nm + " := &" + t.boxType(obj.Type()) + "{}\n" + nm + ".v = " + val
+		}
 		return "mut " + t.objName(obj) + " := &" + t.boxType(obj.Type()) + "{v: " + val + "}"
 	}
-	return t.mutKw(obj) + t.objName(obj) + " := " + val
+	kw := t.mutKw(obj)
+	if _, isSl := obj.Type().Underlying().(*types.Slice); isSl && kw == "mut " && strings.HasSuffix(val, ")") &&
+		!strings.HasPrefix(val, "unsafe {") && !strings.Contains(val, "\n") && strings.Contains(val, "(") && !strings.HasPrefix(val, "[") {
+		// a call result may alias an immutable argument (V: "clone it
+		// first"); Go slices share their backing array anyway
+		val = "unsafe { " + val + " }"
+	}
+	return kw + t.objName(obj) + " := " + val
 }
 
 var fixedArrRe = regexp.MustCompile(`\[[0-9]+\]`)
@@ -1900,6 +1878,12 @@ var bodylessFuncs = map[string]string{
 	"internal/chacha8rand.block":                "fn block(seed &Go2vSlicearr_u64, blocks &Go2vSlicearr_u64, counter u32) {\n\tblock_generic(seed, blocks, counter)\n}",
 	"crypto/internal/boring/sig.FIPSOnly":       "pub fn fips_only() {}",
 	"crypto/internal/boring/sig.StandardCrypto": "pub fn standard_crypto() {}",
+	// Go 1.26 runtime hooks: no FIPS bypass, no DIT (data-independent timing)
+	"crypto/fips140.setBypass":     "fn set_bypass() {}",
+	"crypto/fips140.isBypassed":    "fn is_bypassed() bool {\n\treturn false\n}",
+	"crypto/fips140.unsetBypass":   "fn unset_bypass() {}",
+	"crypto/subtle.setDITEnabled":  "fn set_dit_enabled() bool {\n\treturn true\n}",
+	"crypto/subtle.setDITDisabled": "fn set_dit_disabled() {}",
 	// hash/crc32 amd64 assembly: unreachable, internal/cpu reports no SSE4.2/CLMUL
 	"hash/crc32.castagnoliSSE42":       "fn castagnoli_sse42(crc u32, p []u8) u32 {\n\tpanic('go2v: no SSE4.2')\n}",
 	"hash/crc32.castagnoliSSE42Triple": "fn castagnoli_sse42_triple(crc_a u32, crc_b u32, crc_c u32, a []u8, b []u8, c []u8, rounds u32) (u32, u32, u32) {\n\tpanic('go2v: no SSE4.2')\n}",
@@ -2094,7 +2078,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.redoWrapped = false
 	t.stmtList(d.Body.List)
 	t.redoVLabel = savedRedo
-	if t.redoWrapped {
+	if t.redoWrapped && (hasTopLabel(d.Body.List) || !endsInReturn(d.Body.List)) {
 		// the wrapper is a breakable-looking `for {}`: V demands a terminator
 		t.p("panic('go2v: unreachable')")
 		t.redoWrapped = false
@@ -2282,6 +2266,46 @@ func (t *pkgT) shimIfaceMutParam(m *types.Func, idx int) bool {
 	return false
 }
 
+// shimIfaceImpl reports whether method m implements a method of an
+// exported shim interface (its V signature must match the shim's).
+func (t *pkgT) shimIfaceImpl(m *types.Func) bool {
+	sig := m.Type().(*types.Signature)
+	if sig == nil || sig.Recv() == nil || !m.Exported() {
+		return false
+	}
+	t.prog.shimIfMu.Lock()
+	if t.prog.shimIfaces == nil {
+		t.prog.shimIfaces = map[string][]*types.Interface{}
+		for _, pk := range t.prog.Pkgs {
+			if pk.Mode != modeShim || pk.Types == nil {
+				continue
+			}
+			for _, tname := range pk.Types.Scope().Names() {
+				tn, isTN := pk.Types.Scope().Lookup(tname).(*types.TypeName)
+				if !isTN || !tn.Exported() {
+					continue
+				}
+				if iface, ok := tn.Type().Underlying().(*types.Interface); ok {
+					for i := 0; i < iface.NumMethods(); i++ {
+						n := iface.Method(i).Name()
+						t.prog.shimIfaces[n] = append(t.prog.shimIfaces[n], iface)
+					}
+				}
+			}
+		}
+	}
+	cands := t.prog.shimIfaces[m.Name()]
+	t.prog.shimIfMu.Unlock()
+	recvT := sig.Recv().Type()
+	ptrT := types.NewPointer(derefType(recvT))
+	for _, iface := range cands {
+		if types.Implements(recvT, iface) || types.Implements(ptrT, iface) {
+			return true
+		}
+	}
+	return false
+}
+
 // collectShimMutIfaces indexes, by method name, the exported shim
 // interfaces whose method of that name mutates its receiver
 // (stdMutCalls), so shimIfaceMutParam need not rescan every shim scope.
@@ -2331,15 +2355,67 @@ func (t *pkgT) skippedStdMethod(m *types.Func) bool {
 		return true
 	}
 	// a shim struct type without the method (go_time.Time_.append_binary)
-	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && pk.Mode == modeShim && !types.IsInterface(named) {
-		if _, mapped := stdTypes[named.Obj().Pkg().Path()+"."+named.Obj().Name()]; !mapped {
-			return !shimHasMethod(pk.VMod, stripMod(t.vType(named)), t.objName(m))
+	if pk := t.prog.pkgOf(named.Obj().Pkg()); pk != nil && (pk.Mode == modeShim || pk.Mode == modeMapped) && !types.IsInterface(named) {
+		key := named.Obj().Pkg().Path() + "." + named.Obj().Name()
+		if vt, mapped := stdTypes[key]; !mapped {
+			if pk.Mode == modeShim {
+				return !shimHasMethod(pk.VMod, stripMod(t.vType(named)), t.objName(m))
+			}
+		} else if _, tmpl := stdMethods[key+"."+m.Name()]; !tmpl {
+			// mapped onto a go2v type (os.File -> go2v.File) lacking it
+			vt = strings.TrimPrefix(vt, "&")
+			if i := strings.IndexByte(vt, '.'); i > 0 && vt[:i] == "go2v" && !strings.ContainsAny(vt, "[]") {
+				return !shimHasMethod("go2v", vt[i+1:], t.objName(m))
+			}
 		}
 	}
 	return false
 }
 
 var shimMethodCache = map[string]map[string]bool{}
+
+var shimMutMethodCache = map[string]map[string]bool{}
+
+// shimImplMut reports whether a non-interface type of a hand-written shim
+// package implements iface with a mut receiver for m.
+func (t *pkgT) shimImplMut(m *types.Func, iface *types.Interface) bool {
+	if t.prog.shimMutImpl == nil {
+		t.prog.shimMutImpl = map[*types.Func]bool{}
+	}
+	if r, ok := t.prog.shimMutImpl[m]; ok {
+		return r
+	}
+	res := false
+	for _, pk := range t.prog.Pkgs {
+		if pk.Mode != modeShim || pk.Types == nil || res {
+			continue
+		}
+		ms := shimMutMethods(pk.VMod)
+		if len(ms) == 0 {
+			continue
+		}
+		sc := pk.Types.Scope()
+		for _, n := range sc.Names() {
+			tn, ok := sc.Lookup(n).(*types.TypeName)
+			if !ok || types.IsInterface(tn.Type()) {
+				continue
+			}
+			if !types.Implements(types.NewPointer(tn.Type()), iface) {
+				continue
+			}
+			saved := t.imports
+			t.imports = map[string]bool{} // (mut analysis runs before imports exist)
+			vn := stripMod(t.vType(tn.Type()))
+			t.imports = saved
+			if ms[vn+"."+t.objName(m)] {
+				res = true
+				break
+			}
+		}
+	}
+	t.prog.shimMutImpl[m] = res
+	return res
+}
 
 // shimHasMethod reports whether hand-written shim module vmod declares
 // method name on type tn.
@@ -2404,6 +2480,9 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 			continue
 		}
 		rt := t.vType(r.At(i).Type())
+		if n == 1 && headerRefSig(sig) {
+			rt = "&" + rt // like go_net_http.ResponseWriter.header
+		}
 		if n, ok := types.Unalias(r.At(i).Type()).(*types.Named); ok && !t.ifaceSig && sig.Recv() != nil {
 			if u, isFn := n.Underlying().(*types.Signature); isFn && !isIterSeq(n) {
 				// V never matches an interface method returning a fn alias
@@ -2493,7 +2572,7 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 		if i == 0 && mut0 {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param
 		}
-		if v.Name() != "" && v.Name() != "_" {
+		if v.Name() != "" && v.Name() != "_" && !t.sigNoNames {
 			pn := safeIdent(snake(v.Name()))
 			if modPrefixed(ty, pn) {
 				pn += "_" // `ast ast.Node`: the name would hide the module
@@ -2556,6 +2635,11 @@ func (t *pkgT) toError(v string, from types.Type) string {
 			// *T of a non-struct error type: box the value it points to
 			return "IError(" + box + "{v: unsafe { *(" + v + ") }})"
 		}
+	}
+	if _, isStruct := from.Underlying().(*types.Struct); isStruct && isIdentLike(v) && v != "err" {
+		// a for-in value: V's escape check wants an rvalue copy
+		t.imports["go2v"] = true
+		return "IError(go2v.cp(" + v + "))"
 	}
 	return "IError(" + v + ")"
 }
@@ -3040,10 +3124,10 @@ func (t *pkgT) genericMethodKeepAlive() []string {
 				// cannot name the instance, so keep it alive here
 				continue
 			}
+			if t.prog.mentionsPruned(nt) {
+				continue // pruned with its uses
+			}
 			if nt.Obj().Pkg() != t.pkg {
-				if t.prog.mentionsPruned(nt) {
-					continue
-				}
 				t.modRef(nt.Obj().Pkg())
 			}
 			if _, st := nt.Underlying().(*types.Struct); !st || !nameable(nt) {
@@ -3116,6 +3200,13 @@ func (t *pkgT) unmappedStdIface(tt types.Type) (*types.Interface, bool) {
 		return nil, false
 	}
 	if _, mapped := stdTypes[n.Obj().Pkg().Path()+"."+n.Obj().Name()]; mapped {
+		switch n.Obj().Pkg().Path() + "." + n.Obj().Name() {
+		case "io/fs.FileInfo", "io/fs.DirEntry":
+			// mapped onto go2v structs: an embedding interface
+			// (sftp.FileInfoUidGid) repeats their methods
+			iu, ok := n.Underlying().(*types.Interface)
+			return iu, ok
+		}
 		return nil, false
 	}
 	pk := t.prog.byPath[n.Obj().Pkg().Path()]
@@ -3182,6 +3273,14 @@ func fixedOfDyn(ty types.Type) bool {
 		case *types.Array:
 			e = u.Elem()
 			continue
+		case *types.Struct:
+			// a struct element with a slice field (language.parentRel)
+			for i := 0; i < u.NumFields(); i++ {
+				switch u.Field(i).Type().Underlying().(type) {
+				case *types.Slice, *types.Map:
+					return true
+				}
+			}
 		}
 		return false
 	}
@@ -3218,4 +3317,116 @@ func (t *pkgT) mentionsOwnType(nt *types.Named) bool {
 		walk(nt.TypeArgs().At(i), 0)
 	}
 	return found
+}
+
+// endsInReturn reports a body whose last statement is a return or panic
+// (V rejects code after it as unreachable).
+func endsInReturn(list []ast.Stmt) bool {
+	if len(list) == 0 {
+		return false
+	}
+	switch x := list[len(list)-1].(type) {
+	case *ast.ReturnStmt:
+		return true
+	case *ast.ExprStmt:
+		if c, ok := x.X.(*ast.CallExpr); ok {
+			if id, ok := c.Fun.(*ast.Ident); ok && id.Name == "panic" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasTopLabel reports a labeled statement directly in list: a redo
+// wrapper started there runs to the end of the body.
+func hasTopLabel(list []ast.Stmt) bool {
+	for _, s := range list {
+		if _, ok := s.(*ast.LabeledStmt); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// headerRefSig reports whether sig is a translated `Header() http.Header`
+// method: it returns &Header, like the shim's ResponseWriter.header, so the
+// type implements http.ResponseWriter and callers alias the map.
+func headerRefSig(sig *types.Signature) bool {
+	if sig.Recv() == nil || sig.Params().Len() != 0 || sig.Results().Len() != 1 {
+		return false
+	}
+	n, ok := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "net/http" || n.Obj().Name() != "Header" {
+		return false
+	}
+	rt := sig.Recv().Type()
+	if p, ok := rt.(*types.Pointer); ok {
+		rt = p.Elem()
+	}
+	if rn, ok := types.Unalias(rt).(*types.Named); ok && rn.Obj().Pkg() != nil && rn.Obj().Pkg().Path() == "net/http" && !types.IsInterface(rn) {
+		return false // the shim's own types (its ResponseWriter does return &Header)
+	}
+	obj, _, _ := types.LookupFieldOrMethod(sig.Recv().Type(), true, nil, "Header")
+	f, ok := obj.(*types.Func)
+	return ok && f.Type() == sig
+}
+
+// shimMutMethods lists "Type.method" of hand-written shim module vmod
+// declared with a mut receiver.
+func shimMutMethods(vmod string) map[string]bool {
+	ms, ok := shimMutMethodCache[vmod]
+	if !ok {
+		ms = map[string]bool{}
+		re := regexp.MustCompile(`(?m)^pub fn \(mut \w+ &?(\w+)\) (\w+)\(`)
+		ents, _ := fs.ReadDir(vlib, "vlib/"+vmod)
+		for _, e := range ents {
+			if b, err := fs.ReadFile(vlib, "vlib/"+vmod+"/"+e.Name()); err == nil {
+				for _, x := range re.FindAllStringSubmatch(string(b), -1) {
+					ms[x[1]+"."+x[2]] = true
+				}
+			}
+		}
+		shimMutMethodCache[vmod] = ms
+	}
+	return ms
+}
+
+// promotedShimMut reports whether a type of this package implements iface
+// with method m promoted from an embedded shim type whose V method is mut
+// (the generated forwarder then takes a mut receiver).
+func (t *pkgT) promotedShimMut(m *types.Func, iface *types.Interface) bool {
+	if t.promShimMut == nil {
+		t.promShimMut = map[*types.Func]bool{}
+	}
+	if r, ok := t.promShimMut[m]; ok {
+		return r
+	}
+	t.promShimMut[m] = false // (recursion guard)
+	res := false
+	sc := t.pkg.Scope()
+	for _, n := range sc.Names() {
+		tn, ok := sc.Lookup(n).(*types.TypeName)
+		if !ok || types.IsInterface(tn.Type()) {
+			continue
+		}
+		if _, isStruct := tn.Type().Underlying().(*types.Struct); !isStruct {
+			continue
+		}
+		pt := types.NewPointer(tn.Type())
+		if !types.Implements(pt, iface) {
+			continue
+		}
+		obj, idx, _ := types.LookupFieldOrMethod(pt, true, t.pkg, m.Name())
+		f, ok := obj.(*types.Func)
+		if !ok || len(idx) < 2 || f.Pkg() == nil || t.isTranslated(f.Pkg().Path()) {
+			continue
+		}
+		if t.forwardMut(f) {
+			res = true
+			break
+		}
+	}
+	t.promShimMut[m] = res
+	return res
 }

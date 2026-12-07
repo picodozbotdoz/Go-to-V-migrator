@@ -3,6 +3,7 @@ package transpiler
 import (
 	"bytes"
 	"fmt"
+	"go/ast"
 	"go/constant"
 	"go/types"
 	"sort"
@@ -18,10 +19,10 @@ var stdTypes = map[string]string{
 	"bytes.Buffer":     "strings.Builder",
 	"strings.Reader":   "go2v.StrReader",
 	// go:embed: valid in packages that declare an embed.FS variable, whose
-	// helpers (go2vEmbedFSHelper) define these types (see transpiler.go).
+	// go2v.EmbedFS is in the go2v module (vlib/go2v/embedfs.v).
 	// FileInfo and DirEntry are plain structs in the go2v module.
-	"embed.FS":                   "Go2vEmbedFS",
-	"io/fs.FS":                   "Go2vEmbedFS",
+	"embed.FS":                   "go2v.EmbedFS",
+	"io/fs.FS":                   "go2v.EmbedFS",
 	"io/fs.DirEntry":             "go2v.DirEntry",
 	"io/fs.FileInfo":             "go2v.FileInfo",
 	"io/fs.File":                 "go2v.FsFile",
@@ -35,7 +36,17 @@ var stdTypes = map[string]string{
 	"sort.IntSlice":              "[]int",
 	"sort.Float64Slice":          "[]f64",
 	"fmt.Stringer":               "go2v.Stringer",
+	"fmt.State":                  "go2v.FmtState",
+	"io/fs.PathError":            "go2v.PathError",
+	"os.LinkError":               "go2v.LinkError",
+	"runtime.Error":              "go2v.RuntimeError",
+	"runtime/debug.CrashOptions": "go2v.CrashOptions",
+	"os/user.User":               "go2v.OsUser",
+	"fmt.Formatter":              "go2v.Formatter",
+	"fmt.GoStringer":             "go2v.GoStringer",
 	"runtime.Func":               "go2v.RuntimeFunc",
+	"runtime.Frames":             "go2v.RuntimeFrames",
+	"runtime.Frame":              "go2v.RuntimeFrame",
 	"runtime.Cleanup":            "go2v.RuntimeCleanup",
 	"sort.Interface":             "go2v.SortInterface",
 	"runtime/debug.BuildInfo":    "go2v.BuildInfo",
@@ -46,6 +57,9 @@ var stdTypes = map[string]string{
 }
 
 func (t *pkgT) vType(tt types.Type) string {
+	if t.recSelf != nil && tt == types.Type(t.recSelf) {
+		return "voidptr" // see recFnOf
+	}
 	switch x := tt.(type) {
 	case *types.Basic:
 		return basicV(x)
@@ -113,6 +127,10 @@ func (t *pkgT) vType(tt types.Type) string {
 		}
 		_, isSl := x.Elem().(*types.Slice)
 		_, isArr := x.Elem().(*types.Array)
+		if (isSl || isArr) && hasTypeParam(x.Elem()) {
+			// an alias cannot name a type parameter (`type A = []T`)
+			return "&" + t.vType(x.Elem())
+		}
 		if isSl || isArr {
 			// V rejects &[]T and &[N]T outside fn params; an alias is accepted
 			el := t.vType(x.Elem())
@@ -137,6 +155,9 @@ func (t *pkgT) vType(tt types.Type) string {
 	case *types.Chan:
 		return "chan " + t.elemType(x.Elem())
 	case *types.Signature:
+		if r := recFnOf(x); r != nil && t.recSelf == nil {
+			return t.vType(r) // the fn values are cast to the alias
+		}
 		t.inSigType++
 		defer func() { t.inSigType-- }()
 		return t.sigString(x, true)
@@ -232,6 +253,15 @@ func (t *pkgT) anonType(tt types.Type) string {
 			}
 		}
 	}
+	if it, ok := tt.(*types.Interface); ok && !it.Empty() && interfaceTParams(it) == "" {
+		if opk := t.prog.anonIfaceOwner(it); opk != nil && opk != t.pkg && t.reaches(opk) {
+			if ot := t.prog.pkgTOf(opk); ot != nil {
+				n := t.modRef(opk) + "." + ot.anonType(tt)
+				t.anon[key] = n
+				return n
+			}
+		}
+	}
 	name := fmt.Sprintf("Anon%d", len(t.anon)+1)
 	var tps string
 	if it, ok := tt.(*types.Interface); ok {
@@ -281,7 +311,7 @@ func (t *pkgT) anonType(tt types.Type) string {
 		}
 		t.p("}")
 		t.p("")
-		t.emitNilStruct("", name, u)
+		t.emitNilStruct("pub ", name, u) // pub: other modules may use the Anon
 		if tps != "" {
 			// register as a template: substituted copies become
 			// instantiations instead of fresh declarations
@@ -656,7 +686,7 @@ func (t *pkgT) typeArgs(x *types.Named) string {
 	}
 	var as []string
 	for i := 0; i < x.TypeArgs().Len(); i++ {
-		as = append(as, t.vType(x.TypeArgs().At(i)))
+		as = append(as, t.elemType(x.TypeArgs().At(i)))
 	}
 	return "[" + strings.Join(as, ", ") + "]"
 }
@@ -928,11 +958,70 @@ func (p *Program) anonStructOwner(st *types.Struct) *types.Package {
 	return nil
 }
 
+// anonIfaceOwner returns the translated package whose exported API
+// (function signatures, struct fields) spells the anonymous interface it
+// first: one V type (html.Anon1) instead of a copy per user package, so
+// values cross module boundaries (goldmark's interface{ renderer.Option;
+// html.Option } options).
+func (p *Program) anonIfaceOwner(it *types.Interface) *types.Package {
+	if p.ifaceOwners == nil {
+		p.ifaceOwners = map[*types.Interface]*types.Package{}
+		for _, pk := range p.Pkgs {
+			if pk.Mode != modeTranslate || pk.Types == nil {
+				continue
+			}
+			add := func(ft types.Type) {
+				if ai, ok := ft.(*types.Interface); ok && !ai.Empty() && interfaceTParams(ai) == "" {
+					if _, seen := p.ifaceOwners[ai]; !seen {
+						p.ifaceOwners[ai] = pk.Types
+						p.ifaceOwnerList = append(p.ifaceOwnerList, ai)
+					}
+				}
+			}
+			addSig := func(sig *types.Signature) {
+				for i := 0; i < sig.Params().Len(); i++ {
+					add(sig.Params().At(i).Type())
+				}
+				for i := 0; i < sig.Results().Len(); i++ {
+					add(sig.Results().At(i).Type())
+				}
+			}
+			sc := pk.Types.Scope()
+			for _, n := range sc.Names() {
+				switch o := sc.Lookup(n).(type) {
+				case *types.Func:
+					addSig(o.Type().(*types.Signature))
+				case *types.TypeName:
+					if u, ok := o.Type().Underlying().(*types.Struct); ok {
+						for i := 0; i < u.NumFields(); i++ {
+							add(u.Field(i).Type())
+						}
+					}
+					if nt, ok := o.Type().(*types.Named); ok {
+						for i := 0; i < nt.NumMethods(); i++ {
+							addSig(nt.Method(i).Type().(*types.Signature))
+						}
+					}
+				}
+			}
+		}
+	}
+	if o, ok := p.ifaceOwners[it]; ok {
+		return o
+	}
+	for _, ai := range p.ifaceOwnerList {
+		if types.Identical(ai, it) {
+			return p.ifaceOwners[ai]
+		}
+	}
+	return nil
+}
+
 // plainChanNamed: a named channel type without methods. V allows no
 // aliases of chan types, so such types are spelled out at every use.
 func plainChanNamed(n *types.Named) bool {
-	if n.Obj().Pkg() == nil || n.NumMethods() > 0 {
-		return false
+	if n.Obj().Pkg() == nil {
+		return false // (methods become free functions: pmapMethodFunc)
 	}
 	_, ok := n.Underlying().(*types.Chan)
 	return ok
@@ -984,4 +1073,90 @@ func (t *pkgT) reaches(opk *types.Package) bool {
 		return false
 	}
 	return walk(t.pkg)
+}
+
+// isRecFn reports a named func type whose single result is itself
+// (`type stateFn func(*lexer) stateFn`). V rejects an alias that names
+// itself, so the alias returns voidptr instead: function values of the
+// Go signature are cast to it (unsafe { T(f) }) and calls through it cast
+// their result back (T(f(x))).
+func isRecFn(n *types.Named) bool {
+	sig, ok := n.Underlying().(*types.Signature)
+	if !ok || sig.Results().Len() != 1 || n.TypeParams().Len() > 0 {
+		return false
+	}
+	r, _ := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+	return r == n
+}
+
+// recFnOf returns the recursive func type T whose underlying signature is
+// tt (an unnamed signature or T itself), or nil.
+func recFnOf(tt types.Type) *types.Named {
+	if n, ok := types.Unalias(tt).(*types.Named); ok {
+		if isRecFn(n) {
+			return n
+		}
+		return nil
+	}
+	sig, ok := tt.(*types.Signature)
+	if !ok || sig.Recv() != nil || sig.Results().Len() != 1 {
+		return nil
+	}
+	r, _ := types.Unalias(sig.Results().At(0).Type()).(*types.Named)
+	if r != nil && isRecFn(r) && types.Identical(r.Underlying(), sig) {
+		return r
+	}
+	return nil
+}
+
+// recFnValue casts a function value of a recursive func type's signature
+// (a declared func, method value or literal) to the V alias.
+func (t *pkgT) recFnValue(e ast.Expr, s string) string {
+	if e == t.callFun {
+		return s
+	}
+	tt := t.typeOf(e)
+	if _, named := types.Unalias(tt).(*types.Named); named {
+		return s
+	}
+	switch x := ast.Unparen(e).(type) {
+	case *ast.Ident:
+		if _, ok := t.info.Uses[x].(*types.Func); !ok {
+			return s
+		}
+	case *ast.SelectorExpr:
+		if _, ok := t.info.Uses[x.Sel].(*types.Func); !ok {
+			return s
+		}
+	default:
+		return s
+	}
+	if r := recFnOf(tt); r != nil {
+		return "unsafe { " + t.vType(r) + "(" + s + ") }"
+	}
+	return s
+}
+
+// recFnResult casts the voidptr result of a call through a recursive func
+// type value back to the alias (calls of declared funcs return it as is).
+func (t *pkgT) recFnResult(c *ast.CallExpr, s string) string {
+	fun := ast.Unparen(c.Fun)
+	tv := t.info.Types[fun]
+	if tv.IsType() || tv.Type == nil {
+		return s
+	}
+	switch x := fun.(type) {
+	case *ast.Ident:
+		if _, ok := t.info.Uses[x].(*types.Func); ok {
+			return s
+		}
+	case *ast.SelectorExpr:
+		if _, ok := t.info.Uses[x.Sel].(*types.Func); ok {
+			return s
+		}
+	}
+	if r := recFnOf(tv.Type); r != nil {
+		return t.vType(r) + "(" + s + ")"
+	}
+	return s
 }

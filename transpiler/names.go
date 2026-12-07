@@ -166,6 +166,11 @@ func (t *pkgT) assignPackage() {
 				// reserved for cross-module global accessor pairs
 				v += "_"
 			}
+			if _, isFn := obj.(*types.Func); !isFn && helperLocals[v] {
+				// generated helpers use these as locals; V rejects a local
+				// that shadows a module const (`const x = u8(2)`)
+				v += "_"
+			}
 			_, isVar := obj.(*types.Var)
 			if isVar && t.pkg.Name() != "main" {
 				// V forbids any param/receiver/local named like a __global
@@ -273,8 +278,26 @@ func (t *pkgT) nameMethods(named *types.Named) {
 		}
 		return ms[i].Exported() && !ms[j].Exported()
 	})
+	// promoted methods (sftp.Client gets Close from an embedded conn) keep
+	// their V name: an unexported method snaking to it (close) moves aside
+	promoted := map[string]bool{}
+	if _, isStruct := named.Underlying().(*types.Struct); isStruct {
+		declared := map[string]bool{}
+		for _, m := range ms {
+			declared[m.Name()] = true
+		}
+		mset := types.NewMethodSet(types.NewPointer(named))
+		for i := 0; i < mset.Len(); i++ {
+			if sel := mset.At(i); len(sel.Index()) > 1 && !declared[sel.Obj().Name()] {
+				promoted[safeIdent(snake(sel.Obj().Name()))] = true
+			}
+		}
+	}
 	for _, m := range ms {
 		nm := safeIdent(snake(m.Name()))
+		if !m.Exported() && promoted[nm] {
+			nm += "_"
+		}
 		if m.Name() == "Error" && implErr {
 			nm = "msg"
 		} else if m.Name() == "String" && isStringMethod(m) {
@@ -283,6 +306,8 @@ func (t *pkgT) nameMethods(named *types.Named) {
 			nm = "string_" // V's str() must be `() string`
 		} else if vSpecialMethod[nm] {
 			nm += "_" // Go Str(x)/Msg(x)/Code(): V reserves these signatures
+		} else if (nm == "keys" || nm == "values") && isMap(named) {
+			nm += "_" // V resolves h.values() to the builtin map method
 		} else if nm == "clone" && isMapOrSlice(named) {
 			nm += "_" // V's cgen calls the builtin map/array clone instead
 		}
@@ -713,10 +738,22 @@ func (t *pkgT) calledMethodNames() map[string]bool {
 	return t.callMNames
 }
 
+func isMap(n *types.Named) bool {
+	_, ok := n.Underlying().(*types.Map)
+	return ok
+}
+
 func isMapOrSlice(n *types.Named) bool {
 	switch n.Underlying().(type) {
 	case *types.Map, *types.Slice:
 		return true
 	}
 	return false
+}
+
+// helperLocals are local names in generated helper bodies (go2v_fmt_*,
+// mkey, forwarders); package-level consts and vars avoid them.
+var helperLocals = map[string]bool{
+	"x": true, "k": true, "v": true, "a": true, "b": true, "i": true, "s": true,
+	"m": true, "p": true, "e": true, "n": true, "parts": true, "pk": true, "xs": true,
 }

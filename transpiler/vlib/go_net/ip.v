@@ -608,3 +608,80 @@ pub fn (a &UnixAddr) str() string {
 	}
 	return a.name
 }
+
+// UnixConn is net.UnixConn. go2v has no unix-socket client yet: DialUnix
+// fails, so callers take their error path (godbus falls back).
+@[heap]
+pub struct UnixConn {
+mut:
+	fd int = -1
+}
+
+fn unix_unsupported(op string) IError {
+	return &OpError{
+		op:   op
+		net:  'unix'
+		err_: error('go2v: unix sockets are not supported')
+	}
+}
+
+pub fn dial_unix(network string, laddr &UnixAddr, raddr &UnixAddr) !&UnixConn {
+	return unix_unsupported('dial')
+}
+
+pub fn (mut c UnixConn) read(mut b []u8) !int {
+	return unix_unsupported('read')
+}
+
+pub fn (mut c UnixConn) write(b []u8) !int {
+	return unix_unsupported('write')
+}
+
+pub fn (mut c UnixConn) close() ! {}
+
+pub fn (mut c UnixConn) read_msg_unix(b []u8, oob []u8) !(int, int, int, &UnixAddr) {
+	return unix_unsupported('read')
+}
+
+pub fn (mut c UnixConn) write_msg_unix(b []u8, oob []u8, addr &UnixAddr) !(int, int) {
+	return unix_unsupported('write')
+}
+
+// DNSError is net.DNSError.
+pub struct DNSError {
+pub mut:
+	unwrap_err   IError = none
+	err_         string
+	name         string
+	server       string
+	is_timeout   bool
+	is_temporary bool
+	is_not_found bool
+}
+
+pub fn (e &DNSError) msg() string {
+	if isnil(e) {
+		return '<nil>'
+	}
+	mut s := 'lookup ' + e.name
+	if e.server != '' {
+		s += ' on ' + e.server
+	}
+	return s + ': ' + e.err_
+}
+
+pub fn (e &DNSError) code() int {
+	return 0
+}
+
+pub fn (e &DNSError) unwrap() IError {
+	return e.unwrap_err
+}
+
+pub fn (e &DNSError) timeout() bool {
+	return e.is_timeout
+}
+
+pub fn (e &DNSError) temporary() bool {
+	return e.is_timeout || e.is_temporary
+}

@@ -19,6 +19,7 @@ var stdMutCalls = map[string]bool{
 	"io.Reader.Read":             true, // shim interface: read(mut p []u8)
 	"io.ReaderAt.ReadAt":         true, // shim interface: read_at(mut p []u8, off i64)
 	"os.File.Read":               true,
+	"os.File.ReadAt":             true,
 	"io/fs.File.Read":            true,
 	"net.Conn.Read":              true,
 	"net/http.Handler.ServeHTTP": true, // shim interface: serve_http(mut w ResponseWriter, r &Request)
@@ -43,7 +44,9 @@ var stdMutMethods = map[string]bool{
 	"bytes.Buffer.Write": true, "bytes.Buffer.Reset": true, "bytes.Buffer.String": true,
 	"os.File.Close": true, "os.File.Sync": true, "os.File.Chmod": true, "os.File.Write": true,
 	"os.File.WriteString": true, "os.File.Read": true, "os.File.Seek": true,
-	"io/fs.File.Read": true, "io/fs.File.Close": true, "os.Root.Close": true,
+	"os.File.ReadAt": true, "os.File.WriteAt": true, "os.File.Truncate": true,
+	"runtime.Frames.Next": true,
+	"io/fs.File.Read":     true, "io/fs.File.Close": true, "os.Root.Close": true,
 }
 
 type paramInfo struct {
@@ -136,7 +139,7 @@ func (t *pkgT) analyzeMut() {
 				params[r] = paramInfo{fn: fobj, recv: true, isPtr: isPtr}
 			}
 			for i := 0; i < sig.Params().Len(); i++ {
-				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || (sig.Recv() != nil && t.prog.ifaceMethods[fobj.Name()])}
+				params[sig.Params().At(i)] = paramInfo{fn: fobj, vari: sig.Variadic() && i == sig.Params().Len()-1, value: t.funcValues[fobj] || t.prog.foreignFuncValues[fobj] || (sig.Recv() != nil && t.prog.ifaceMethods[fobj.Name()])}
 			}
 			bodies = append(bodies, fd)
 		}
@@ -285,6 +288,12 @@ func (t *pkgT) analyzeMut() {
 				return
 			}
 			if captured[obj] {
+				t.copyParm[obj] = true
+				return
+			}
+			if pi.fn != nil && t.shimIfaceImpl(pi.fn) && !(t.shimIfaceMutParam(pi.fn, 0) && firstParam(pi.fn, obj)) {
+				// implements a shim interface method (http.RoundTripper):
+				// its V parameter types are fixed by the shim
 				t.copyParm[obj] = true
 				return
 			}
@@ -932,4 +941,9 @@ func (t *pkgT) refsPkgVar(e ast.Expr) bool {
 		return true
 	})
 	return found
+}
+
+func firstParam(fn *types.Func, obj types.Object) bool {
+	sig := fn.Type().(*types.Signature)
+	return sig.Params().Len() > 0 && sig.Params().At(0) == obj
 }

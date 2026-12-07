@@ -73,6 +73,12 @@ func (d *Driver) Open(name string) (driver.Conn, error) {
 		return nil, &Error{msg: fmt.Sprintf("unable to open database file: %s (%d)", msg, rc), code: rc}
 	}
 	c := &conn{db: db}
+	for i, f := range scalarFuncs {
+		if rc := lib.CreateFunction(db, f.name, f.nargs, f.det, i); rc != 0 {
+			c.Close()
+			return nil, &Error{msg: fmt.Sprintf("create function %s: %d", f.name, rc), code: rc}
+		}
+	}
 	for _, p := range pragmas {
 		if _, err := c.exec("PRAGMA "+p, nil); err != nil {
 			c.Close()
@@ -395,4 +401,104 @@ func parseTime(s string) driver.Value {
 		}
 	}
 	return s
+}
+
+// FunctionContext is the context of an application-defined function call.
+type FunctionContext struct {
+	ctx uintptr
+}
+
+type scalarFunc struct {
+	name  string
+	nargs int
+	det   bool
+	fn    func(ctx *FunctionContext, args []driver.Value) (driver.Value, error)
+}
+
+// scalarFuncs are registered on every connection opened afterwards.
+var scalarFuncs []scalarFunc
+
+func init() { lib.SetDispatcher(dispatchScalar) }
+
+func dispatchScalar(ctx uintptr, id int, argv uintptr, argc int) {
+	args := make([]driver.Value, argc)
+	for i := 0; i < argc; i++ {
+		switch lib.ValueType(argv, i) {
+		case 1:
+			args[i] = lib.ValueInt64(argv, i)
+		case 2:
+			args[i] = lib.ValueDouble(argv, i)
+		case 3:
+			args[i] = lib.ValueText(argv, i)
+		case 4:
+			args[i] = lib.ValueBlob(argv, i)
+		default:
+			args[i] = nil
+		}
+	}
+	v, err := scalarFuncs[id].fn(&FunctionContext{ctx: ctx}, args)
+	if err != nil {
+		lib.ResultError(ctx, err.Error())
+		return
+	}
+	switch x := v.(type) {
+	case nil:
+		lib.ResultNull(ctx)
+	case int64:
+		lib.ResultInt64(ctx, x)
+	case int:
+		lib.ResultInt64(ctx, int64(x))
+	case int32:
+		lib.ResultInt64(ctx, int64(x))
+	case bool:
+		if x {
+			lib.ResultInt64(ctx, 1)
+		} else {
+			lib.ResultInt64(ctx, 0)
+		}
+	case float64:
+		lib.ResultDouble(ctx, x)
+	case string:
+		lib.ResultText(ctx, x)
+	case []byte:
+		lib.ResultBlob(ctx, x)
+	case time.Time:
+		lib.ResultText(ctx, x.String())
+	default:
+		lib.ResultError(ctx, fmt.Sprintf("sqlite: unsupported function result type %T", v))
+	}
+}
+
+func registerScalar(name string, nArg int32, det bool, xFunc func(ctx *FunctionContext, args []driver.Value) (driver.Value, error)) error {
+	for _, f := range scalarFuncs {
+		if f.name == name && f.nargs == int(nArg) {
+			return fmt.Errorf("a function named %q is already registered", name)
+		}
+	}
+	scalarFuncs = append(scalarFuncs, scalarFunc{name: name, nargs: int(nArg), det: det, fn: xFunc})
+	return nil
+}
+
+// RegisterScalarFunction registers a scalar function for new connections.
+func RegisterScalarFunction(zFuncName string, nArg int32, xFunc func(ctx *FunctionContext, args []driver.Value) (driver.Value, error)) error {
+	return registerScalar(zFuncName, nArg, false, xFunc)
+}
+
+// RegisterDeterministicScalarFunction registers a deterministic scalar function.
+func RegisterDeterministicScalarFunction(zFuncName string, nArg int32, xFunc func(ctx *FunctionContext, args []driver.Value) (driver.Value, error)) error {
+	return registerScalar(zFuncName, nArg, true, xFunc)
+}
+
+// MustRegisterScalarFunction is RegisterScalarFunction that panics on error.
+func MustRegisterScalarFunction(zFuncName string, nArg int32, xFunc func(ctx *FunctionContext, args []driver.Value) (driver.Value, error)) {
+	if err := RegisterScalarFunction(zFuncName, nArg, xFunc); err != nil {
+		panic(err)
+	}
+}
+
+// MustRegisterDeterministicScalarFunction panics on error.
+func MustRegisterDeterministicScalarFunction(zFuncName string, nArg int32, xFunc func(ctx *FunctionContext, args []driver.Value) (driver.Value, error)) {
+	if err := RegisterDeterministicScalarFunction(zFuncName, nArg, xFunc); err != nil {
+		panic(err)
+	}
 }

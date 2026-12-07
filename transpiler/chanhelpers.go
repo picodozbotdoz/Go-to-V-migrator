@@ -143,6 +143,33 @@ func (t *pkgT) emitGo(s *ast.GoStmt) {
 		t.p("go2v.go_spawn(%s)", t.expr(call.Fun))
 		return
 	}
+	// Go evaluates call arguments at the go statement: bind calls among
+	// them to temps first (`go p.Send(fn(err))` inside an or-block, where
+	// V's err cannot be captured)
+	if sig, ok := t.info.Types[ast.Unparen(call.Fun)].Type.(*types.Signature); ok && !call.Ellipsis.IsValid() {
+		var nc *ast.CallExpr
+		for i, a := range call.Args {
+			ac, isCall := ast.Unparen(a).(*ast.CallExpr)
+			if !isCall || t.info.Types[ac.Fun].IsType() || i >= sig.Params().Len() || (sig.Variadic() && i >= sig.Params().Len()-1) {
+				continue
+			}
+			if nc == nil {
+				c2 := *call
+				c2.Args = append([]ast.Expr(nil), call.Args...)
+				nc = &c2
+				t.info.Types[nc] = t.info.Types[call]
+			}
+			pt := sig.Params().At(i).Type()
+			tmp := t.tmp("garg")
+			t.p("%s := %s", tmp, t.valueExpr(a, pt, false))
+			id := t.synthIdent(tmp, pt)
+			id.NamePos = call.Pos()
+			nc.Args[i] = id
+		}
+		if nc != nil {
+			call = nc
+		}
+	}
 	caps := t.capturesOf(call)
 	// interface-typed `mut` params are pointers to the caller's value in
 	// C: the goroutine gets copies (Go evaluates arguments at go time)
@@ -290,7 +317,10 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 		case a.send:
 			t.p("if %s < 0 {", sel)
 			t.ind++
-			t.p("st := %s.try_push(%s)", a.ch, a.sv)
+			// explicit: V's own autoref of sv is wrong inside closures
+			// that sit in struct literals (`&(voidptr)sv`) and for array
+			// elements
+			t.p("st := %s.try_push(unsafe { voidptr(&%s) })", a.ch, a.sv)
 			t.p("if st == .success { %s = %d; go2v.sel_notify() } else if st == .closed { panic('send on closed channel') }", sel, i)
 			t.ind--
 			t.p("}")

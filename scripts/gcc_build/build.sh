@@ -44,6 +44,8 @@ for f in out.h out_*.c; do echo "$f $(stat -c %Y $f)"; done > $T/mtimes.before
 # bytes and panic); use the one-byte pad that the tcc build has
 sed -i -E 's/^#define E_STRUCT_DECL$/#define E_STRUCT_DECL unsigned char _dummy_pad/; s/^#define E_STRUCT$/#define E_STRUCT 0/' out.h
 python3 $S/gccfix.py out_*.c
+python3 $S/dedupunion.py out.h
+python3 $S/fnalias.py out.h out_*.c
 # TYPEIDX=1 turns V's remaining type_idx() if-chains into tables. Off by
 # default: go2v's own code reads the type index of an any through
 # go2v.any_tix, so only calls in V's runtime are left
@@ -65,7 +67,7 @@ for d in library include 3rdparty/everest/include 3rdparty/everest/include/evere
 F="-w -Os -fno-asynchronous-unwind-tables -fno-unwind-tables -fwrapv -fno-strict-aliasing -ffunction-sections -fdata-sections -DGC_THREADS=1 -DTHREAD_LOCAL_ALLOC=1 -DGC_BUILTIN_ATOMIC=1 ${GC_DIVISOR:+-DGO2V_GC_DIVISOR=$GC_DIVISOR} $INC"
 # HANDLE_FORK: os/exec forks from a multithreaded program and the child
 # allocates before execve; without the GC's atfork handlers it can deadlock
-[ -f gc.o ] || gcc $F -O2 -DHANDLE_FORK=1 -c $VROOT/thirdparty/libgc/gc.c -o gc.o
+[ -f gc.o ] || gcc $F -O2 -DHANDLE_FORK=1 -DALL_INTERIOR_POINTERS=1 -c $VROOT/thirdparty/libgc/gc.c -o gc.o
 # biggest chunk first so it never shares memory with many others
 [ -z "$TODO" ] || ls -S $TODO | xargs -P${JOBS:-3} -I{} sh -c "gcc $F -c {} -o \$(basename {} .c).o 2> \$(basename {} .c).err || { echo FAIL {}; head -5 \$(basename {} .c).err; }"
 # thirdparty objects and -l libraries from V's #flag lines
@@ -74,5 +76,7 @@ LIBS=$(tr -d '"' < $T/cflags | grep -E '^-l' | sort -u | tr '\n' ' ')
 # tcc-built thirdparty objects can carry overlapping FDEs: skip eh_frame_hdr.
 # -no-pie: a PIE needs ~250k start-up relocations (6 MB .rela.dyn) that touch
 # the data pages of every V const/vtable: non-PIE starts faster with 7 MB less RSS.
-gcc -no-pie -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr out_*.o drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
+# defsym.txt (fnalias.py): link-time aliases for generic instances V
+# prototyped but never emitted
+gcc -no-pie -o $OUT $([ "${STRIP:-1}" = 1 ] && echo -s) -Wl,--gc-sections -Wl,--no-eh-frame-hdr $(cat defsym.txt 2>/dev/null) out_*.o drop_init.o $OBJS gc.o $LIBS -ldl -lpthread -lm
 ls -la $OUT

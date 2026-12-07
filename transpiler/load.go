@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // How a Go package reaches the V output.
@@ -36,71 +37,81 @@ var vlib embed.FS
 // translateStd lists standard-library packages translated from source.
 // Everything outside the standard library is always translated.
 var translateStd = map[string]bool{
-	"go/token":              true,
-	"go/scanner":            true,
-	"unicode/utf8":          true,
-	"go/ast":                true,
-	"go/parser":             true,
-	"go/build/constraint":   true,
-	"go/constant":           true,
-	"math/bits":             true,
-	"internal/byteorder":    true,
-	"math/big":              true,
-	"go/types":              true,
-	"go/version":            true,
-	"html":                  true,
-	"internal/gover":        true,
-	"internal/types/errors": true,
-	"internal/goversion":    true,
-	"container/list":        true,
-	"text/tabwriter":        true,
-	"text/scanner":          true,
-	"path":                  true,
-	"container/ring":        true,
-	"encoding/hex":          true,
-	"bufio":                 true,
-	"encoding/base64":       true,
-	"encoding/base32":       true,
-	"hash/fnv":              true,
-	"net/url":               true,
-	"internal/saferio":      true,
-	"archive/zip":           true,
-	"go/doc":                true,
-	"internal/lazyregexp":   true,
-	"go/doc/comment":        true,
-	"mime":                  true,
-	"mime/multipart":        true,
-	"mime/quotedprintable":  true,
-	"net/textproto":         true,
-	"hash/maphash":          true,
-	"compress/flate":        true,
-	"hash/crc32":            true,
-	"regexp":                true,
-	"regexp/syntax":         true,
-	"unicode":               true,
-	"strconv":               true,
-	"encoding":              true,
-	"encoding/asn1":         true,
-	"unicode/utf16":         true,
-	"math/rand/v2":          true,
-	"math/rand":             true,
-	"encoding/pem":          true,
-	"encoding/binary":       true,
-	"internal/chacha8rand":  true,
-	"database/sql":          true,
-	"database/sql/driver":   true,
-	"flag":                  true,
-	"compress/gzip":         true,
-	"compress/zlib":         true,
-	"hash/adler32":          true,
-	"encoding/xml":          true,
-	"net/mail":              true,
-	"archive/tar":           true,
-	"encoding/csv":          true,
-	"image/color":           true,
-	"net/http/httptrace":    true,
-	"internal/nettrace":     true,
-	"net/http/cookiejar":    true,
+	"go/token":                 true,
+	"go/scanner":               true,
+	"unicode/utf8":             true,
+	"go/ast":                   true,
+	"go/parser":                true,
+	"go/build/constraint":      true,
+	"go/constant":              true,
+	"math/bits":                true,
+	"internal/byteorder":       true,
+	"math/big":                 true,
+	"go/types":                 true,
+	"go/version":               true,
+	"html":                     true,
+	"internal/gover":           true,
+	"internal/types/errors":    true,
+	"internal/goversion":       true,
+	"container/list":           true,
+	"text/tabwriter":           true,
+	"text/scanner":             true,
+	"path":                     true,
+	"container/ring":           true,
+	"encoding/hex":             true,
+	"bufio":                    true,
+	"encoding/base64":          true,
+	"encoding/base32":          true,
+	"hash/fnv":                 true,
+	"net/url":                  true,
+	"internal/saferio":         true,
+	"archive/zip":              true,
+	"go/doc":                   true,
+	"internal/lazyregexp":      true,
+	"go/doc/comment":           true,
+	"mime":                     true,
+	"mime/multipart":           true,
+	"mime/quotedprintable":     true,
+	"net/textproto":            true,
+	"hash/maphash":             true,
+	"compress/flate":           true,
+	"hash/crc32":               true,
+	"regexp":                   true,
+	"regexp/syntax":            true,
+	"unicode":                  true,
+	"strconv":                  true,
+	"encoding":                 true,
+	"encoding/asn1":            true,
+	"unicode/utf16":            true,
+	"math/rand/v2":             true,
+	"math/rand":                true,
+	"encoding/pem":             true,
+	"encoding/binary":          true,
+	"internal/chacha8rand":     true,
+	"database/sql":             true,
+	"database/sql/driver":      true,
+	"flag":                     true,
+	"internal/strconv":         true, // Go 1.26 strconv delegates to it
+	"go/internal/scannerhooks": true,
+	"compress/lzw":             true,
+	"compress/gzip":            true,
+	"compress/zlib":            true,
+	"hash/adler32":             true,
+	"encoding/xml":             true,
+	"net/mail":                 true,
+	"archive/tar":              true,
+	"encoding/csv":             true,
+	"image/color":              true,
+	"image":                    true,
+	"image/draw":               true,
+	"image/png":                true,
+	"image/jpeg":               true,
+	"image/gif":                true,
+	"image/color/palette":      true,
+	"image/internal/imageutil": true,
+	"net/http/httptrace":       true,
+	"internal/nettrace":        true,
+	"net/http/cookiejar":       true,
 }
 
 // translateStdTree reports std packages translated from Go source as a
@@ -197,6 +208,11 @@ type Program struct {
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface
+	shimMutImpl   map[*types.Func]bool // ifaceMethodMut: a shim implementer has a mut receiver
+	shimIfaces    map[string][]*types.Interface
+	// foreignFuncValues: funcs used as values outside their package
+	foreignFuncValues map[*types.Func]bool
+	shimIfMu          sync.Mutex
 	// fieldClash: unexported struct fields renamed because an exported
 	// sibling snake-cases to the same V name (cobra's Args and args)
 	fieldClash map[*types.Var]string
@@ -204,6 +220,7 @@ type Program struct {
 	// jsonDyn: pointee types of pointers passed (through interface-typed
 	// params) to json.Unmarshal / Decoder.Decode with an interface target
 	jsonDyn     []types.Type
+	jsonDynAnon map[string][]types.Type // &struct{...} json targets per calling package
 	jsonDynDone bool
 	// partialFuncs: translated (T, error) funcs with a partial return.
 	partialFuncs map[*types.Func]bool
@@ -226,6 +243,8 @@ type Program struct {
 	pruned         map[types.Object]bool // third-party declarations dropped by prune
 	anonOwners     map[*types.Struct]*types.Package
 	anonOwnerList  []*types.Struct
+	ifaceOwners    map[*types.Interface]*types.Package
+	ifaceOwnerList []*types.Interface
 	erasedTP       map[string]bool
 	boxed          map[*types.TypeName]uint8 // boxedTypes: 1 value, 2 pointer converted to an interface
 	mbnNames       map[string]bool           // methodByNameNames
@@ -233,6 +252,7 @@ type Program struct {
 	prunedSpecs    map[ast.Node]bool
 	rootMod        string                  // module path of the root package (prune)
 	globalFns      map[types.Object]bool   // exported __global vars: cross-module reads go through a pub fn accessor
+	selSendElems   map[string]bool         // channel element types sent in select arms (pmap.go)
 	refMaps        map[string]bool         // map types stored as elements of other maps (pmap.go)
 	ifaceMethods   map[string]bool         // interface method names in the program (pmap.go)
 	anyKeyStructs  map[string]*types.Named // struct types used as map[any]V key expressions (pmap.go)
@@ -258,7 +278,7 @@ func Load(dir string) (*Program, error) {
 	p.ctxt = build.Default
 	p.ctxt.CgoEnabled = false
 	// Pure-Go variants of std packages that otherwise use assembly.
-	p.ctxt.BuildTags = append(p.ctxt.BuildTags, "purego", "math_big_pure_go")
+	p.ctxt.BuildTags = append(p.ctxt.BuildTags, "purego", "math_big_pure_go", "noasm")
 	p.ctxt.BuildTags = append(p.ctxt.BuildTags, BuildTags...)
 	bp, err := p.ctxt.ImportDir(abs, 0)
 	if err != nil {
@@ -465,7 +485,15 @@ func (p *Program) load(bp *build.Package, dir string) (*Package, error) {
 		pk.Files = append(pk.Files, f)
 	}
 	for _, n := range names {
-		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), nil, mode)
+		var fsrc any
+		if fo := fileOverlays[bp.ImportPath+"/"+n]; fo != "" && pk.Mode == modeTranslate {
+			b, err := fs.ReadFile(vlib, "vlib/go2v_overlays/"+fo)
+			if err != nil {
+				return nil, err
+			}
+			fsrc = b
+		}
+		f, err := parser.ParseFile(p.Fset, filepath.Join(dir, n), fsrc, mode)
 		if err != nil {
 			return nil, err
 		}
@@ -575,6 +603,18 @@ func init() {
 // the standard library: drop-in reimplementations whose real code is
 // beyond V (unsafe/reflect-driven codecs).
 // overlayFiles are srcOverlays kept as files under vlib/go2v_overlays.
+// fileOverlays replace one source file of a translated package (import
+// path + "/" + file name) by a file under vlib/go2v_overlays.
+var fileOverlays = map[string]string{
+	// generic *[]T pool handles: V cannot return &[]T for a type parameter
+	"github.com/dlclark/regexp2/v2/bufferpool.go": "regexp2_bufferpool.go.txt",
+	// generic constraint sets/interfaces V cannot instantiate (Go 1.26);
+	// passes Go's own crypto/x509 Constraint/Verify tests
+	"crypto/x509/constraints.go": "x509_constraints.go.txt",
+	// boolToUint8 is a Go compiler intrinsic (its body panics)
+	"crypto/internal/constanttime/constant_time.go": "constanttime_constant_time.go.txt",
+}
+
 var overlayFiles = map[string]string{
 	// a database/sql driver over the system SQLite instead of the
 	// C-to-Go translated SQLite + libc (too large for V)

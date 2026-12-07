@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"go/types"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strings"
@@ -42,11 +43,11 @@ func (t *pkgT) isPMap(tt types.Type) (*types.Map, bool) {
 		return nil, false
 	}
 	switch m.Key().Underlying().(type) {
-	case *types.Pointer, *types.Interface, *types.Struct, *types.Array:
+	case *types.Pointer, *types.Interface, *types.Struct, *types.Array, *types.Chan:
 		return m, true
 	case *types.Basic:
-		if m.Key().Underlying().(*types.Basic).Kind() == types.Uintptr {
-			return m, true // V maps reject usize keys
+		if k := m.Key().Underlying().(*types.Basic).Kind(); k == types.Uintptr || k == types.Bool {
+			return m, true // V maps reject usize and bool keys
 		}
 	}
 	if t.prog.refMaps[refMapKey(m)] {
@@ -117,10 +118,25 @@ func (p *Program) markRefMaps() {
 				}
 			}
 		}
+		for e, tv := range pk.Info.Types {
+			// anonymous interfaces (x.(interface{ M(ctx) })): their
+			// implementers' params must stay plain too
+			if _, ok := e.(*ast.InterfaceType); ok {
+				if it, ok := tv.Type.(*types.Interface); ok && it.IsMethodSet() {
+					for i := 0; i < it.NumMethods(); i++ {
+						p.ifaceMethods[it.Method(i).Name()] = true
+					}
+				}
+			}
+		}
 		if pk.Mode != modeTranslate {
 			continue
 		}
+		p.markForeignFuncValues(pk)
 		p.markLazyMaps(pk)
+		p.markIfaceMaps(pk)
+		p.markNilMaps(pk)
+		p.markSelectSends(pk)
 		for _, tv := range pk.Info.Types {
 			walk(tv.Type)
 		}
@@ -222,7 +238,18 @@ func (p *Program) recordAnyKey(info *types.Info, key ast.Expr, m *types.Map) {
 }
 
 func (t *pkgT) pmapArgs(m *types.Map) string {
-	return "[" + t.vType(m.Key()) + ", " + t.elemType(m.Elem()) + "]"
+	return "[" + t.fixedArgAlias(t.vType(m.Key())) + ", " + t.fixedArgAlias(t.elemType(m.Elem())) + "]"
+}
+
+// fixedArgAlias names a fixed-array type argument: V does not parse
+// `f[K, [9]T](...)` as a generic call.
+func (t *pkgT) fixedArgAlias(et string) string {
+	if !strings.HasPrefix(et, "[") || !fixedArrRe.MatchString(et) {
+		return et
+	}
+	alias := "Go2vFixT_" + mangle(et)
+	t.addHelper(alias, "type "+alias+" = "+et+"\n")
+	return alias
 }
 
 func (t *pkgT) pmapType(m *types.Map) string {
@@ -484,7 +511,7 @@ func (t *pkgT) pmapMethodFunc(m *types.Func) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if _, ok := t.isPMap(named); !ok && !genericNonStructRecv(named) {
+	if _, ok := t.isPMap(named); !ok && !genericNonStructRecv(named) && !plainChanNamed(named) {
 		return "", false
 	}
 	return snake(named.Obj().Name()) + "_" + t.objName(m), true
@@ -511,8 +538,26 @@ func (t *pkgT) pmapMethodCall(c *ast.CallExpr, sel *ast.SelectorExpr, s *types.S
 		fname += "[" + strings.Join(ta, ", ") + "]"
 	}
 	recv := t.expr(sel.X)
+	recvT := t.typeOf(sel.X)
+	if idx := s.Index(); len(idx) > 1 {
+		// promoted from an embedded named map: call it on that field
+		cur := derefType(recvT)
+		for _, d := range idx[:len(idx)-1] {
+			st, ok := cur.Underlying().(*types.Struct)
+			if !ok || d >= st.NumFields() {
+				return "", false
+			}
+			f := st.Field(d)
+			if isIdentLike(recv) && !strings.Contains(recv, ".") {
+				recv = "(" + recv + ")"
+			}
+			recv += "." + t.objName(f)
+			recvT = f.Type()
+			cur = derefType(recvT)
+		}
+	}
 	if _, isPtr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); isPtr {
-		if _, xPtr := t.typeOf(sel.X).(*types.Pointer); !xPtr {
+		if _, xPtr := recvT.(*types.Pointer); !xPtr {
 			recv = "&" + recv
 		}
 	}
@@ -743,6 +788,294 @@ func (p *Program) markLazyMaps(pk *Package) {
 	}
 }
 
+// markIfaceMaps makes PMaps of map types that are taken back out of an
+// interface (type assertion or type switch, directly or through local
+// copies) and then written: `switch t := h[k].(type) { case map[string]any:
+// h = t }; h[k2] = v` (BurntSushi/toml's parser). Boxing a V map into an
+// interface copies it, so the write would miss the map the interface holds.
+func (p *Program) markIfaceMaps(pk *Package) {
+	isMap := func(o types.Object) (*types.Map, bool) {
+		if o == nil {
+			return nil, false
+		}
+		m, ok := o.Type().Underlying().(*types.Map)
+		return m, ok && !fixedVMap(o.Type())
+	}
+	from := map[types.Object]bool{}
+	for _, o := range pk.Info.Implicits {
+		if _, ok := isMap(o); ok {
+			from[o] = true // type-switch case variable
+		}
+	}
+	objOf := func(e ast.Expr) types.Object {
+		if id, ok := ast.Unparen(e).(*ast.Ident); ok {
+			if o := pk.Info.Uses[id]; o != nil {
+				return o
+			}
+			return pk.Info.Defs[id]
+		}
+		return nil
+	}
+	for changed := true; changed; {
+		changed = false
+		for _, f := range pk.Files {
+			ast.Inspect(f, func(n ast.Node) bool {
+				var lhs, rhs []ast.Expr
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					lhs, rhs = x.Lhs, x.Rhs
+				case *ast.ValueSpec:
+					for _, nm := range x.Names {
+						lhs = append(lhs, nm)
+					}
+					rhs = x.Values
+				default:
+					return true
+				}
+				for i, l := range lhs {
+					o := objOf(l)
+					if _, ok := isMap(o); !ok || from[o] {
+						continue
+					}
+					var r ast.Expr
+					if len(rhs) == len(lhs) {
+						r = rhs[i]
+					} else if len(rhs) == 1 && i == 0 {
+						r = rhs[0]
+					}
+					if r == nil {
+						continue
+					}
+					_, ta := ast.Unparen(r).(*ast.TypeAssertExpr)
+					if ro := objOf(r); ta || (ro != nil && from[ro]) {
+						from[o] = true
+						changed = true
+					}
+				}
+				return true
+			})
+		}
+	}
+	if len(from) == 0 {
+		return
+	}
+	mark := func(e ast.Expr) {
+		if o := objOf(e); o != nil && from[o] {
+			if m, ok := isMap(o); ok {
+				p.refMaps[refMapKey(m)] = true
+			}
+		}
+	}
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, l := range x.Lhs {
+					if ix, ok := ast.Unparen(l).(*ast.IndexExpr); ok {
+						mark(ix.X)
+					}
+				}
+			case *ast.CallExpr:
+				if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "delete" && len(x.Args) == 2 {
+					if _, b := pk.Info.Uses[id].(*types.Builtin); b {
+						mark(x.Args[0])
+					}
+				}
+			}
+			return true
+		})
+	}
+}
+
+// markNilMaps makes PMaps of map-typed struct fields whose nil-ness carries
+// meaning: compared with nil somewhere, and made only under a condition that
+// is not that nil test (bbolt: `if tx.writable { b.nodes = make(...) }`,
+// later `Assert(b.nodes != nil)`). V maps cannot be nil, and go2v reads
+// `m != nil` as `m.len != 0`, which fails for a made but empty map. Lazy
+// init (`if x.m == nil { x.m = make(...) }`) keeps the V map.
+func (p *Program) markNilMaps(pk *Package) {
+	fieldOf := func(e ast.Expr) *types.Var {
+		sel, ok := ast.Unparen(e).(*ast.SelectorExpr)
+		if !ok {
+			return nil
+		}
+		v, _ := pk.Info.Uses[sel.Sel].(*types.Var)
+		if v == nil || !v.IsField() {
+			return nil
+		}
+		if _, ok := v.Type().Underlying().(*types.Map); !ok || fixedVMap(v.Type()) {
+			return nil
+		}
+		return v
+	}
+	isNil := func(e ast.Expr) bool {
+		id, ok := ast.Unparen(e).(*ast.Ident)
+		if !ok {
+			return false
+		}
+		_, n := pk.Info.Uses[id].(*types.Nil)
+		return n
+	}
+	nilCmp := map[*types.Var]bool{}
+	nilCmpOf := func(cond ast.Node) map[*types.Var]bool {
+		out := map[*types.Var]bool{}
+		if cond == nil || reflect.ValueOf(cond).IsNil() {
+			return out
+		}
+		ast.Inspect(cond, func(n ast.Node) bool {
+			if be, ok := n.(*ast.BinaryExpr); ok && (be.Op == token.EQL || be.Op == token.NEQ) {
+				for _, pr := range [][2]ast.Expr{{be.X, be.Y}, {be.Y, be.X}} {
+					if v := fieldOf(pr[0]); v != nil && isNil(pr[1]) {
+						out[v] = true
+					}
+				}
+			}
+			return true
+		})
+		return out
+	}
+	condMade := map[*types.Var]bool{}
+	for _, f := range pk.Files {
+		for v := range nilCmpOf(f) {
+			nilCmp[v] = true
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			is, ok := n.(*ast.IfStmt)
+			if !ok {
+				return true
+			}
+			guard := nilCmpOf(is.Cond)
+			for _, st := range is.Body.List {
+				as, ok := st.(*ast.AssignStmt)
+				if !ok || len(as.Lhs) != len(as.Rhs) {
+					continue
+				}
+				for i, l := range as.Lhs {
+					v := fieldOf(l)
+					if v == nil || guard[v] {
+						continue
+					}
+					switch r := ast.Unparen(as.Rhs[i]).(type) {
+					case *ast.CallExpr:
+						if id, ok := r.Fun.(*ast.Ident); ok && id.Name == "make" {
+							condMade[v] = true
+						}
+					case *ast.CompositeLit:
+						condMade[v] = true
+					}
+				}
+			}
+			return true
+		})
+	}
+	// refMaps is per map type, program-wide: only types naming one of this
+	// package's own types qualify, so map[string]string stays a V map
+	own := func(tt types.Type) bool {
+		if pt, ok := tt.(*types.Pointer); ok {
+			tt = pt.Elem()
+		}
+		n, ok := types.Unalias(tt).(*types.Named)
+		return ok && n.Obj().Pkg() == pk.Types
+	}
+	for v := range condMade {
+		m := v.Type().Underlying().(*types.Map)
+		if nilCmp[v] && (own(m.Key()) || own(m.Elem())) {
+			p.refMaps[refMapKey(v.Type().Underlying())] = true
+		}
+	}
+	// a local map decoded by encoding/json and then compared with nil: JSON
+	// null leaves it nil, {} makes it empty but non-nil (Reasonix's
+	// replayableToolBatch: `Unmarshal(args, &m) != nil || m == nil`). A V
+	// map cannot tell the two apart, so the map type becomes a PMap.
+	localMap := func(e ast.Expr) *types.Var {
+		id, ok := ast.Unparen(e).(*ast.Ident)
+		if !ok {
+			return nil
+		}
+		v, _ := pk.Info.Uses[id].(*types.Var)
+		if v == nil || v.IsField() {
+			return nil
+		}
+		if _, ok := v.Type().Underlying().(*types.Map); !ok || fixedVMap(v.Type()) {
+			return nil
+		}
+		return v
+	}
+	jsonDec, localNil := map[*types.Var]bool{}, map[*types.Var]bool{}
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BinaryExpr:
+				if x.Op == token.EQL || x.Op == token.NEQ {
+					for _, pr := range [][2]ast.Expr{{x.X, x.Y}, {x.Y, x.X}} {
+						if v := localMap(pr[0]); v != nil && isNil(pr[1]) {
+							localNil[v] = true
+						}
+					}
+				}
+			case *ast.CallExpr:
+				sel, ok := ast.Unparen(x.Fun).(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				fn, _ := pk.Info.Uses[sel.Sel].(*types.Func)
+				if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != "encoding/json" || (fn.Name() != "Unmarshal" && fn.Name() != "Decode") {
+					return true
+				}
+				for _, a := range x.Args {
+					if u, ok := ast.Unparen(a).(*ast.UnaryExpr); ok && u.Op == token.AND {
+						if v := localMap(u.X); v != nil {
+							jsonDec[v] = true
+						}
+					}
+				}
+			}
+			return true
+		})
+	}
+	for v := range jsonDec {
+		if localNil[v] {
+			p.refMaps[refMapKey(v.Type().Underlying())] = true
+		}
+	}
+}
+
+// markSelectSends records the element types of channels sent on in select
+// arms. go2v's selects poll (try_push/try_pop), as does V's own select, and
+// on an unbuffered channel neither side ever waits for the other: a select
+// sender and a select receiver on the same channel never meet (Reasonix's
+// provider stream). make(chan T) of these element types gets a one-slot
+// buffer (expr.go).
+func (p *Program) markSelectSends(pk *Package) {
+	if p.selSendElems == nil {
+		p.selSendElems = map[string]bool{}
+	}
+	for _, f := range pk.Files {
+		ast.Inspect(f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectStmt)
+			if !ok {
+				return true
+			}
+			var sends []*ast.SendStmt
+			for _, c := range sel.Body.List {
+				cc := c.(*ast.CommClause)
+				if cc.Comm == nil {
+					return true // a default: the send must not succeed unmet
+				}
+				if ss, ok := cc.Comm.(*ast.SendStmt); ok {
+					sends = append(sends, ss)
+				}
+			}
+			for _, ss := range sends {
+				if ct, ok := pk.Info.TypeOf(ss.Chan).Underlying().(*types.Chan); ok {
+					p.selSendElems[types.TypeString(ct.Elem(), nil)] = true
+				}
+			}
+			return true
+		})
+	}
+}
+
 var anyWord = regexp.MustCompile(`(^|[^.\w])any\b`)
 
 // refMapKey keys a map type for refMaps; `any` and interface{} are one
@@ -775,4 +1108,45 @@ func fixedVMap(tt types.Type) bool {
 		return true
 	}
 	return false
+}
+
+// markForeignFuncValues records package functions of other packages that
+// pk uses as values (run = proc.RunCommand): their V signature must keep
+// plain parameters, like funcs used as values in their own package.
+func (p *Program) markForeignFuncValues(pk *Package) {
+	if p.foreignFuncValues == nil {
+		p.foreignFuncValues = map[*types.Func]bool{}
+	}
+	for _, f := range pk.Files {
+		called := map[*ast.Ident]bool{}
+		ast.Inspect(f, func(n ast.Node) bool {
+			if c, ok := n.(*ast.CallExpr); ok {
+				switch fn := ast.Unparen(c.Fun).(type) {
+				case *ast.Ident:
+					called[fn] = true
+				case *ast.SelectorExpr:
+					called[fn.Sel] = true
+				case *ast.IndexExpr:
+					if se, ok := fn.X.(*ast.SelectorExpr); ok {
+						called[se.Sel] = true
+					} else if id, ok := fn.X.(*ast.Ident); ok {
+						called[id] = true
+					}
+				}
+			}
+			return true
+		})
+		ast.Inspect(f, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok || called[id] {
+				return true
+			}
+			if fo, ok := pk.Info.Uses[id].(*types.Func); ok && fo.Pkg() != nil && fo.Pkg() != pk.Types {
+				if sig, ok := fo.Type().(*types.Signature); ok && sig.Recv() == nil {
+					p.foreignFuncValues[fo] = true
+				}
+			}
+			return true
+		})
+	}
 }
