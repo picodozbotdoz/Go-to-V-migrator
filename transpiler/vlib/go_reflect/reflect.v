@@ -1306,17 +1306,18 @@ pub fn (v Value) addr() Value {
 }
 
 pub fn (v Value) unsafe_pointer() voidptr {
-	return v.pointer()
+	return voidptr(v.pointer())
 }
 
-pub fn (v Value) pointer() voidptr {
+// pointer is Go's Value.Pointer (a uintptr: V 0.5.3 no longer assigns voidptr to usize).
+pub fn (v Value) pointer() usize {
 	match v.typ.kind {
 		k_ptr, k_func, k_chan, k_unsafe_pointer, k_map {
-			return unsafe { *(&voidptr(v.ptr)) }
+			return usize(unsafe { *(&voidptr(v.ptr)) })
 		}
 		k_slice {
 			arr := unsafe { &array(v.ptr) }
-			return arr.data
+			return usize(arr.data)
 		}
 		else {
 			panic('reflect: call of reflect.Value.Pointer on ${v.typ.kind} Value')

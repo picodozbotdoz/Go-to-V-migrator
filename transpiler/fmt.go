@@ -246,6 +246,10 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 	if tt == nil {
 		return x + ".str()"
 	}
+	if b, ok := tt.(*types.Basic); ok && b.Info()&types.IsString == 0 && genericCallRe.MatchString(x) {
+		// V 0.5.3: `'a' + f[int](x).str()` loses the .str() in C
+		x = t.vType(tt) + "(" + x + ")"
+	}
 	if _, isTP := tt.(*types.TypeParam); isTP {
 		// a type parameter's value formats by its instantiated dynamic type
 		t.imports["go2v"] = true
@@ -2023,3 +2027,5 @@ func (t *pkgT) fmtTabInits() []string {
 	}
 	return lines
 }
+
+var genericCallRe = regexp.MustCompile(`^[A-Za-z_][\w.]*\[[^\]]+\]\(.*\)$`)

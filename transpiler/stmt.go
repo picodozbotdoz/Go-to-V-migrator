@@ -1922,6 +1922,11 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		rl := t.tmp("rl")
 		t.p("mut %s := %s", rl, x)
 		x = rl
+	} else if ix, ok := ast.Unparen(s.X).(*ast.IndexExpr); ok && isMapType(t.typeOf(ix.X)) {
+		// V 0.5.3: `for v in named_map[k]` emits C indexing on the map
+		ri := t.tmp("ri")
+		t.p("%s := %s", ri, x)
+		x = ri
 	} else if !isCompositeLitExpr(s.X) && hasCompositeLit(s.X) {
 		// `for v in f(T{..})`: V's parser reads `T{` as the loop body
 		// (parentheses do not help); evaluate it first
