@@ -49,7 +49,7 @@ type pkgT struct {
 	imports         map[string]bool // V imports of the current file
 	helpers         map[string]string
 	helperNm        []string
-	keepCasts       []string // see keepCast
+	keepCasts       []string                // see keepCast
 	hoisted         []string                // hoisted local type declarations
 	rtFnN           int                     // lifted descriptor fns (liftRTFn)
 	rtFields        []string                // descriptor field of each lifted fn
@@ -208,6 +208,22 @@ func TranspileDir(dir string) (*Result, error) {
 	}
 	prog.markRefMaps()
 	ts := map[*Package]*pkgT{}
+	// V 0.5.3 qualifies the concrete type of an interface boxing against the
+	// wrong module when another module has a type of the same name, adding
+	// that type to the interface's dispatch: a str() dispatch then expands its
+	// implicit printer (go/ast.Package beside go/types.Package blew cgen past
+	// 10 GB). Types with a String method get a program-unique V name.
+	typeNameCount := map[string]int{}
+	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeTranslate {
+			for _, nm := range pk.Types.Scope().Names() {
+				if _, ok := pk.Types.Scope().Lookup(nm).(*types.TypeName); ok {
+					typeNameCount[pascal(nm)]++
+				}
+			}
+		}
+	}
+	prog.dupTypeNames = typeNameCount
 	for _, pk := range prog.Pkgs {
 		if pk.Mode == modeTranslate {
 			ts[pk] = newPkgT(prog, pk)

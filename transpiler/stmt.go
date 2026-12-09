@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -517,6 +518,9 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					if !skipWrap {
 						val = "unsafe { " + stripUnsafe(val) + " }" // mutable copy of a pointee
 					}
+				}
+				if boxReadRe.MatchString(val) {
+					val = "(" + val + ")" // V 0.5.3: `x := box.v` captured by a closure is typed int
 				}
 				t.p("%s", t.defineLine(obj, val))
 				return
@@ -3554,3 +3558,5 @@ func storesThrough(info *types.Info, body ast.Node, obj types.Object) bool {
 	})
 	return found
 }
+
+var boxReadRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*\.v$`)

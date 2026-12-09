@@ -6,6 +6,7 @@ import (
 	"go/types"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -131,6 +132,13 @@ func (t *pkgT) assignPackage() {
 		switch o := obj.(type) {
 		case *types.TypeName:
 			v := pascal(nm)
+			if t.prog.dupTypeNames[v] > 1 && hasStringMethod(o) {
+				v += "_S"
+				for scope.Lookup(v) != nil {
+					v += "_"
+				}
+				typeRenames.Store(o, v)
+			}
 			for typeUsed[v] {
 				v += "_"
 			}
@@ -251,6 +259,9 @@ func fieldName(f *types.Var) string {
 		// V embeds by type name.
 		t := types.Unalias(f.Type())
 		if nt, ok := t.(*types.Named); ok {
+			if v, ok := typeRenames.Load(nt.Obj()); ok {
+				return v.(string)
+			}
 			return pascal(nt.Obj().Name())
 		}
 	}
@@ -758,4 +769,22 @@ func isMapOrSlice(n *types.Named) bool {
 var helperLocals = map[string]bool{
 	"x": true, "k": true, "v": true, "a": true, "b": true, "i": true, "s": true,
 	"m": true, "p": true, "e": true, "n": true, "parts": true, "pk": true, "xs": true,
+}
+
+// typeRenames holds package types given a program-unique V name (see
+// dupTypeNames); embedded fields take the V type name.
+var typeRenames sync.Map
+
+func hasStringMethod(o *types.TypeName) bool {
+	if _, isIface := o.Type().Underlying().(*types.Interface); isIface {
+		return false
+	}
+	ms := types.NewMethodSet(types.NewPointer(o.Type()))
+	for i := 0; i < ms.Len(); i++ {
+		f := ms.At(i).Obj().(*types.Func)
+		if f.Name() == "String" && f.Type().(*types.Signature).Params().Len() == 0 {
+			return true
+		}
+	}
+	return false
 }

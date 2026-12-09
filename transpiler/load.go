@@ -201,10 +201,11 @@ type Package struct {
 
 // Program is a type-checked Go package together with its dependencies.
 type Program struct {
-	Fset   *token.FileSet
-	Root   *Package
-	Pkgs   []*Package // translated + shim packages, dependencies first
-	byPath map[string]*Package
+	Fset         *token.FileSet
+	Root         *Package
+	Pkgs         []*Package // translated + shim packages, dependencies first
+	byPath       map[string]*Package
+	dupTypeNames map[string]int // V type name -> translated packages declaring it
 	// shimMutIfaces: method name -> shim interfaces whose method of that
 	// name mutates the receiver (built lazily by shimIfaceMutParam).
 	shimMutIfaces map[string][]*types.Interface

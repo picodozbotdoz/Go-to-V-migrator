@@ -87,7 +87,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			t.imports["go2v"] = true
 			t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
 			t.regPtrBox(name)
-		t.regPtrBox(name)
+			t.regPtrBox(name)
 			return name
 		}
 	}

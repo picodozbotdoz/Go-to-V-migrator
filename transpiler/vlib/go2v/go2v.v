@@ -165,6 +165,9 @@ pub fn mkey[T](x T) string {
 	$if T is IError {
 		// (V 0.5.3 takes IError for a $struct)
 		return u64(iface_id(x)).str()
+	} $else $if T is $pointer {
+		// pointer keys compare by identity (V 0.5.3 takes &S for a $struct)
+		return u64(voidptr(x)).str()
 	} $else $if T is $struct {
 		mut s := ''
 		$for f in T.fields {
