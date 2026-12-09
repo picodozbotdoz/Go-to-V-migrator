@@ -464,15 +464,15 @@ func (t *pkgT) expr(e ast.Expr) string {
 					// generic map read: a missing key yields the type
 					// parameter's zero, which in V is the composite form U{}
 					// (a go2v.Nil cast only works for interface type params)
-					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.zeroValue(tp) + " })"
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + orVal(t.zeroValue(tp)) + " })"
 				}
 				if z := t.nilIfaceValue(mt.Elem()); z != "" && !lv {
 					// a missing key yields Go's nil, not V's zero interface
-					return "(" + t.expr(x.X) + "[" + idx + "] or { " + z + " })"
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + orVal(z) + " })"
 				}
 				if _, isCh := mt.Elem().Underlying().(*types.Chan); isCh && !lv {
 					// a missing key yields the nil channel, not a fresh one
-					return "(" + t.expr(x.X) + "[" + idx + "] or { " + t.nilChan(mt.Elem()) + " })"
+					return "(" + t.expr(x.X) + "[" + idx + "] or { " + orVal(t.nilChan(mt.Elem())) + " })"
 				}
 			}
 		}
@@ -1629,7 +1629,7 @@ func (t *pkgT) args(c *ast.CallExpr, sig *types.Signature) string {
 					t.pre = append(t.pre, "mut "+nm+" := IError(none)")
 					var zs []string
 					for j := 0; j < tu.Len()-1; j++ {
-						zs = append(zs, t.zeroValue(tu.At(j).Type()))
+						zs = append(zs, orVal(t.zeroValue(tu.At(j).Type())))
 					}
 					call += " or { " + nm + " = err; " + strings.Join(zs, ", ") + " }"
 					out = append(out, nm)
@@ -2599,6 +2599,14 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 			kv := el.(*ast.KeyValueExpr)
 			k := t.elemValue(kv.Key, u.Key())
 			v := t.elemValue(kv.Value, u.Elem())
+			if ue, ok := ast.Unparen(kv.Value).(*ast.UnaryExpr); ok && ue.Op == token.AND && t.fn != nil {
+				if _, isId := ast.Unparen(ue.X).(*ast.Ident); isId {
+					// V 0.5.3 stores a heap copy for `{'a': &local}`
+					tmp := t.tmp("mp")
+					t.pre = append(t.pre, tmp+" := "+v)
+					v = tmp
+				}
+			}
 			if i == 0 {
 				k = t.typedFirst(k, kv.Key, u.Key())
 				v = t.typedFirst(v, kv.Value, u.Elem())
@@ -3854,4 +3862,13 @@ func (t *pkgT) tpFieldOperand(x ast.Expr) (*types.TypeParam, bool) {
 		}
 	}
 	return tp, str && bs
+}
+
+// orVal parenthesizes an `unsafe { ... }` or-block value: V 0.5.3 drops
+// the value of a bare unsafe block that ends a map read's or block.
+func orVal(s string) string {
+	if strings.HasPrefix(s, "unsafe {") {
+		return "(" + s + ")"
+	}
+	return s
 }

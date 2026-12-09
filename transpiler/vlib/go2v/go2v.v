@@ -727,7 +727,7 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 		return fmt_int_arg(i64(unbox2[Any, i16](a)), 'int16', verb, plus, width, minus, zero)
 	}
 	if any_tix(a) == typeof[rune]().idx {
-		return fmt_int_arg(i64(unbox2[Any, rune](a)), 'int32', verb, plus, width, minus, zero)
+		return fmt_int_arg(i64(i32(unbox2[Any, rune](a))), 'int32', verb, plus, width, minus, zero)
 	}
 	if any_tix(a) == typeof[i32]().idx {
 		return fmt_int_arg(i64(unbox2[Any, i32](a)), 'int32', verb, plus, width, minus, zero)

@@ -1873,6 +1873,11 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		n := t.objName(obj)
 		if t.mut[obj] && !t.assigned[obj] && !t.boxed[obj] {
 			if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
+				if storesThrough(t.info, s.Body, obj) {
+					// V 0.5.3: `*p = v` on a `mut p` loop var writes the
+					// container slot, not the pointee
+					return n, ""
+				}
 				return "mut " + n, "" // mutate the pointee through a mutable reference
 			}
 		}
@@ -2716,6 +2721,9 @@ func (t *pkgT) capturesOfObjs(n ast.Node) ([]string, []types.Object) {
 			// immutable V parameter (e.g. *T written through unsafe deref)
 		} else if _, isSl := obj.Type().Underlying().(*types.Slice); isSl && isParam && t.copyParm[obj] && !t.writesIn(n, obj) {
 			// read-only capture (V mis-derefs mut slice captures in nested closures)
+		} else if _, isB := obj.Type().Underlying().(*types.Basic); isB && !t.boxed[obj] && !t.writesIn(n, obj) {
+			// read-only scalar: V 0.5.3 prints the address for x.str() of a
+			// `mut x` capture
 		} else if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] || (isParam && isDuckParam(v)) {
 			// (duck params are `mut` copies: their methods may need it)
 			name = "mut " + name
@@ -3511,6 +3519,24 @@ func (t *pkgT) assignedIn(body ast.Node, obj types.Object) bool {
 			}
 		}
 		return true
+	})
+	return found
+}
+
+// storesThrough reports whether body assigns through *obj (`*p = v`).
+func storesThrough(info *types.Info, body ast.Node, obj types.Object) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range as.Lhs {
+				if st, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+					if id, ok := ast.Unparen(st.X).(*ast.Ident); ok && info.Uses[id] == obj {
+						found = true
+					}
+				}
+			}
+		}
+		return !found
 	})
 	return found
 }

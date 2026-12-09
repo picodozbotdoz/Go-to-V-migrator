@@ -43,6 +43,7 @@ var vReservedTypes = map[string]bool{
 	"Error": true, "IError": true, "Option": true, "Result": true, "Array": true,
 	"Map": true, "String": true, "None": true, "MessageError": true, "Any": true,
 	"Builder": true, "Duration": true, "Time": true,
+	"Channel": true, // V 0.5.3 names its chan C struct Channel
 }
 
 func snake(s string) string {

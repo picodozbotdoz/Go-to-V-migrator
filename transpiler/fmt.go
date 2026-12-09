@@ -481,7 +481,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				dig = "go2v_digpad(" + "$STR" + ", " + strings.TrimPrefix(f.prec, ".") + ")"
 			}
 			if vt == "rune" || vt == "u8" {
-				s := "int(" + x + ").str()"
+				s := "int(i32(" + x + ")).str()"
 				if dig != "" {
 					s = strings.Replace(dig, "$STR", s, 1)
 				}
@@ -954,7 +954,7 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 		if u.Info()&types.IsInteger != 0 {
 			vt := t.vType(tt)
 			if vt == "rune" || vt == "u8" {
-				return t.fmtFinish("int("+x+").str()", false, f)
+				return t.fmtFinish("int(i32("+x+")).str()", false, f)
 			}
 			if _, named := tt.(*types.Named); named {
 				return t.fmtFinish(t.vType(u)+"("+x+").str()", false, f)
@@ -1464,6 +1464,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			vx := x
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+				if t.vType(tt) == "rune" {
+					vx = "i64(i32(" + x + "))" // V rune is u32
+				}
 			}
 			r := "'${" + vx + ":" + f.intSpec() + string(p.verb) + "}'"
 			if f.hash {
@@ -1484,6 +1487,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			vx := x
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+				if t.vType(tt) == "rune" {
+					vx = "i64(i32(" + x + "))" // V rune is u32
+				}
 			}
 			if f.plain() {
 				r := "'${" + x + ":o}'"
@@ -1504,6 +1510,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			vx := x
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+				if t.vType(tt) == "rune" {
+					vx = "i64(i32(" + x + "))" // V rune is u32
+				}
 			}
 			if f.plain() {
 				return "'${" + x + ":b}'"
