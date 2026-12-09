@@ -36,7 +36,18 @@ func (t *pkgT) errCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
 	if st == nil || types.IsInterface(st) {
 		return "", false
 	}
-	return t.valueExpr(x.X, it, false) + " " + x.Op.String() + " " + t.valueExpr(x.Y, it, false), true
+	return t.ierrEq(t.valueExpr(x.X, it, false), t.valueExpr(x.Y, it, false), x.Op == token.NEQ), true
+}
+
+// ierrEq compares two IError values through go2v.ierr_eq: V 0.5.3 emits
+// invalid C for `e == IError(Lit{..})` (it casts the literal to IError*).
+func (t *pkgT) ierrEq(a, b string, neq bool) string {
+	t.imports["go2v"] = true
+	s := "go2v.ierr_eq(" + a + ", " + b + ")"
+	if neq {
+		s = "!" + s
+	}
+	return s
 }
 
 // isResultCall reports whether e is a call whose Go signature ends in error.

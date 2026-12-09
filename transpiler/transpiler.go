@@ -2036,6 +2036,40 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			name = fname
 		}
 	}
+	if recv != "" && name == "str" && params == "" && ret == " string" {
+		// V 0.5.3's recursive-str() checker is exponential in the control
+		// flow of a str() body (go_regexp_syntax Regexp.String: >13 GB):
+		// keep str() a one-line forwarder to a plain function
+		r := strings.TrimSuffix(strings.TrimPrefix(recv, "("), ") ")
+		f := strings.SplitN(r, " ", 3)
+		mutKw := ""
+		if f[0] == "mut" {
+			mutKw = "mut "
+			f = f[1:]
+		} else {
+			f = strings.SplitN(r, " ", 2)
+		}
+		rn, rty := f[0], f[len(f)-1]
+		if rn == "_" {
+			rn = "go2v_r"
+		}
+		bare := strings.TrimPrefix(recvBase, "&")
+		tps := ""
+		if i := strings.Index(bare, "["); i >= 0 {
+			tps = bare[i:]
+			bare = bare[:i]
+		}
+		fname := "go2v_strb_" + strings.ToLower(mangle(bare))
+		t.p("%sfn %sstr() string {", pub, strings.Replace(recv, "(_ ", "("+rn+" ", 1))
+		t.p("\treturn %s%s(%s%s)", fname, tps, mutKw, rn)
+		t.p("}")
+		t.p("")
+		recv = ""
+		name = fname
+		tparams = tps
+		params = mutKw + rn + " " + rty
+		pub = ""
+	}
 	t.p("%sfn %s%s%s(%s)%s {", pub, recv, name, tparams, params, ret)
 	if body, ok := funcBodyOverrides[t.pkg.Path()+"."+d.Name.Name+"@"+filepath.Base(t.fset.File(d.Pos()).Name())]; ok {
 		for _, l := range strings.Split(body, "\n") {
@@ -2092,7 +2126,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.ind--
 	t.p("}")
 	t.p("")
-	if sig.Recv() != nil && name == "str" && isStringMethod(obj) {
+	if sig.Recv() != nil && (name == "str" || strings.HasPrefix(name, "go2v_strb_")) && isStringMethod(obj) {
 		// marks implementers of String-only interfaces (see stringerOnly)
 		mrecv := "_ " + recvBase
 		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {

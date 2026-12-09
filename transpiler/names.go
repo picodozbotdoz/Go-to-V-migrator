@@ -172,10 +172,11 @@ func (t *pkgT) assignPackage() {
 				v += "_"
 			}
 			_, isVar := obj.(*types.Var)
-			if isVar && t.pkg.Name() != "main" {
+			if isVar {
 				// V forbids any param/receiver/local named like a __global
 				// anywhere in the program (`d` in edwards25519 vs a `d`
-				// receiver in sha3): give package vars their own namespace
+				// receiver in sha3; V 0.5.3 also checks main globals against go2v
+				// module locals): give package vars their own namespace
 				v = "g_" + v
 			}
 			// package vars may become V __globals, whose C names are not

@@ -914,7 +914,15 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 			t.p("}")
 			return true
 		}
-		t.p(format, target, t.expr(arg))
+		src := t.expr(arg)
+		if strings.Contains(src, "(") {
+			// V 0.5.3 pushes a generic []T call result (`a << view(b, i, j)`)
+			// as one element; through a temp it appends the elements
+			tmp := t.tmp("as")
+			t.p("%s := %s", tmp, src)
+			src = tmp
+		}
+		t.p(format, target, src)
 		return true
 	}
 	for _, a := range c.Args[1:] {

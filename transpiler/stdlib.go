@@ -13,7 +13,7 @@ import (
 // stdValues maps stdlib package-level variables.
 var stdValues = map[string]string{
 	"os.Args":               "os.args",
-	"strconv.IntSize":       "32", // V int is 32-bit
+	"strconv.IntSize":       "64", // V 0.5.3 int is 64-bit
 	"os.Stdin":              "go2v.stdin_file()",
 	"os.Interrupt":          "go2v.OsSignal(go_syscall.sigint)",
 	"os.Kill":               "go2v.OsSignal(go_syscall.sigkill)",

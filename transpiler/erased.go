@@ -94,7 +94,7 @@ func cyclicInst(tt types.Type, owner *types.Named, inArgs bool, seen map[types.T
 // fmt/json dispatchers call type_idx() tens of thousands of times, which
 // exhausts memory (pkg/tools). The plain function is walked once.
 func anyTix(src string) string {
-	if !strings.Contains(src, ".type_idx()") {
+	if true || !strings.Contains(src, ".type_idx()") { // disabled for V 0.5.3, see pkgT.tix
 		return src
 	}
 	lines := strings.SplitAfter(src, "\n")

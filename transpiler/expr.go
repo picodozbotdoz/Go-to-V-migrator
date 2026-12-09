@@ -132,14 +132,6 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 		}
 	}
 	tv := t.info.Types[e]
-	if tv.Value != nil && t.vType(target) == "int" && tv.Value.Kind() == constant.Int {
-		// V int is 32-bit: Go's MaxInt-style sentinels clamp to V's range
-		if i, ok := constant.Int64Val(tv.Value); ok && i > 1<<31-1 {
-			return "max_int"
-		} else if ok && i < -1<<31 {
-			return "min_int"
-		}
-	}
 	if tv.Value != nil {
 		var cid *ast.Ident
 		switch x := e.(type) {
@@ -1184,6 +1176,9 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 		if s, ok := t.errCompare(x, lt, rt); ok {
 			return s
 		}
+		if isErrorType(lt) && isErrorType(rt) && t.vType(lt) == "IError" && t.vType(rt) == "IError" {
+			return t.ierrEq(t.expr(x.X), t.expr(x.Y), x.Op == token.NEQ)
+		}
 		if s, ok := t.ifaceCompare(x, lt, rt); ok {
 			return s
 		}
@@ -1272,7 +1267,7 @@ func (t *pkgT) binary(x *ast.BinaryExpr) string {
 			wrap := func(e ast.Expr) string {
 				s := t.expr(e)
 				if t.vType(t.typeOf(e)) == "rune" {
-					return "int(" + s + ")"
+					return "i32(" + s + ")"
 				}
 				return s
 			}
@@ -2013,6 +2008,15 @@ func (t *pkgT) conversion(c *ast.CallExpr, to types.Type) string {
 		t.pre = append(t.pre, tmp+" := unsafe { "+stripUnsafe(a)+" }")
 		return "unsafe { (*(&" + t.vType(to) + "(voidptr(&" + tmp + ")))) }"
 	}
+	if fb, ok := from.Underlying().(*types.Basic); ok && t.vType(from) == "rune" && fb.Kind() == types.Int32 {
+		if tb, ok := tu.(*types.Basic); ok && (tb.Info()&types.IsFloat != 0 || tb.Kind() == types.Int || tb.Kind() == types.Int64) {
+			if tv := t.info.Types[c.Args[0]]; tv.Value == nil {
+				// V rune is u32 (Go: int32) and V 0.5.3 int is 64-bit:
+				// sign-extend through i32 (int(rune(-1)) == -1)
+				return t.vType(to) + "(i32(" + a + "))"
+			}
+		}
+	}
 	return t.vType(to) + "(" + a + ")"
 }
 
@@ -2460,13 +2464,7 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 			parts = append(parts, t.objName(f)+": "+t.errBoxWrap(f, t.fieldValue(el, f.Type())))
 		}
 		shadow := t.embedShadowed(u)
-		hasFn := false
-		for _, p := range parts {
-			if strings.Contains(p, ": fn (") {
-				hasFn = true
-			}
-		}
-		if hasFn || (t.litDepth > 1 && (t.fn != nil || t.globalCtx)) {
+		if false { // V 0.5.3 fixed upstream bug 13; late field writes of fixed arrays now miscompile
 			// V emits `_t->f = {...}` (invalid C) for a fixed-array field
 			// in a literal that also holds a closure, and an array
 			// compound literal C rejects inside an enclosing literal:

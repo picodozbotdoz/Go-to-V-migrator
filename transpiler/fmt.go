@@ -444,7 +444,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				vx = "i64(" + x + ")"
 			}
 			if vt == "rune" {
-				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
+				vx = "i32(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			switch verb {
 			case 'c':
@@ -1361,7 +1361,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 				vx = "i64(" + x + ")"
 			}
 			if t.vType(tt) == "rune" {
-				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
+				vx = "i32(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			if strings.Contains(p.flags, "+") {
 				t.addHelper("plus", "fn go2v_plus(n i64) string {\n\treturn if n >= 0 { '+' + n.str() } else { n.str() }\n}\n")

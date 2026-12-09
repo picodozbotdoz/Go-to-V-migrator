@@ -126,7 +126,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			}
 			// direct cast: an interface needs no copy, and two interface
 			// instances of the generic pany inside one generic fn confuse V
-			return "go2v.Any(" + v + ")"
+			return "(" + v + " as go2v.Any)" // V 0.5.3: no Iface(iface) casts
 		}
 		return v
 	}
@@ -136,6 +136,9 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && types.IsInterface(from) && !isEmptyIface(from) && !isErrorType(to) {
 			// V cannot convert between unrelated interfaces
 			return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+		}
+		if types.IsInterface(from) {
+			return "(" + v + " as " + toV + ")" // V 0.5.3: no Iface(iface) casts
 		}
 		return toV + "(" + v + ")"
 	}
@@ -162,7 +165,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		}
 		tps = "[" + strings.Join(names, ", ") + "]"
 	}
-	t.addHelper(key, "fn "+fn+tps+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
+	t.addHelper(key, "fn "+fn+tps+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn x as "+toV+"\n}\n")
 	if tps != "" {
 		return fn + tps + "(" + v + ")" // (a result-only T is not inferable)
 	}

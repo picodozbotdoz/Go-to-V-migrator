@@ -1514,11 +1514,11 @@ fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) st
 		for mant != 0 {
 			n := int((mant >> 60) & 15)
 			if n < 10 {
-				s += byte(48 + n).ascii_str()
+				s += u8(48 + n).ascii_str()
 			} else if upper {
-				s += byte(55 + n).ascii_str()
+				s += u8(55 + n).ascii_str()
 			} else {
-				s += byte(87 + n).ascii_str()
+				s += u8(87 + n).ascii_str()
 			}
 			mant <<= 4
 		}
@@ -1527,11 +1527,11 @@ fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) st
 		for _ in 0 .. prec {
 			n := int((mant >> 60) & 15)
 			if n < 10 {
-				s += byte(48 + n).ascii_str()
+				s += u8(48 + n).ascii_str()
 			} else if upper {
-				s += byte(55 + n).ascii_str()
+				s += u8(55 + n).ascii_str()
 			} else {
-				s += byte(87 + n).ascii_str()
+				s += u8(87 + n).ascii_str()
 			}
 			mant <<= 4
 		}
@@ -1540,11 +1540,11 @@ fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) st
 	se := if exp < 0 { "-" } else { "+" }
 	ae := if exp < 0 { -exp } else { exp }
 	if ae < 100 {
-		s += pe + se + byte(48 + ae / 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+		s += pe + se + u8(48 + ae / 10).ascii_str() + u8(48 + ae % 10).ascii_str()
 	} else if ae < 1000 {
-		s += pe + se + byte(48 + ae / 100).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+		s += pe + se + u8(48 + ae / 100).ascii_str() + u8(48 + ae / 10 % 10).ascii_str() + u8(48 + ae % 10).ascii_str()
 	} else {
-		s += pe + se + byte(48 + ae / 1000).ascii_str() + byte(48 + ae / 100 % 10).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+		s += pe + se + u8(48 + ae / 1000).ascii_str() + u8(48 + ae / 100 % 10).ascii_str() + u8(48 + ae / 10 % 10).ascii_str() + u8(48 + ae % 10).ascii_str()
 	}
 	return s
 }
@@ -3220,11 +3220,8 @@ pub fn (b Go2vPtrBoxBuilder) go2v_stringer() {}
 
 // crypto_rand_read is crypto/rand.Read: fills b from the OS CSPRNG.
 pub fn crypto_rand_read(b []u8) !int {
-	r := crand.read(b.len)!
 	mut bb := unsafe { b }
-	for i in 0 .. r.len {
-		bb[i] = r[i]
-	}
+	crand.read(mut bb)!
 	return b.len
 }
 
@@ -3643,49 +3640,10 @@ pub fn any_ptr[T](p &T) Any {
 	return Any(p)
 }
 
-// any_tix is x.type_idx(): the V type index of the value in x. V lowers
-// x.type_idx() on an interface to a chain that compares x's interface-local
-// type number against every implementer (thousands for Any). The local
-// number sits right after the object pointer in V's interface struct
-// (`union { void* _object; ... }; u32 _typ;`), so any_tix reads it and
-// caches the global index per local number: O(1) after the first value of
-// each type. tix_layout_ok guards the layout assumption (checked once at
-// init against the slow path); without it every call takes the slow path.
-// Benign races: concurrent first lookups store the same int.
-const any_tix_cap = 1 << 16
-
-__global any_tix_tab = [any_tix_cap]int{}
-__global tix_layout_ok = tix_layout_check()
-
-fn any_local_typ(x &Any) int {
-	return int(unsafe { *(&u32(voidptr(usize(voidptr(x)) + sizeof(voidptr)))) })
-}
-
-fn tix_layout_check() bool {
-	if sizeof(Any) != 3 * sizeof(voidptr) {
-		return false
-	}
-	a, b, c := Any(Nil{}), Any(42), Any('s')
-	la, lb, lc := any_local_typ(&a), any_local_typ(&b), any_local_typ(&c)
-	return la != lb && lb != lc && la != lc && la > 0 && la < any_tix_cap && lb > 0
-		&& lb < any_tix_cap && lc > 0 && lc < any_tix_cap
-}
-
+// any_tix is x.type_idx(): the V type index of the value in x. (V 0.5.3
+// stores a global type hash in the interface and lowers type_idx() to a
+// binary search, so the old per-local-number cache is gone.)
 pub fn any_tix(x Any) int {
-	if tix_layout_ok {
-		l := any_local_typ(&x)
-		if l > 0 && l < any_tix_cap {
-			g := unsafe { any_tix_tab[l] }
-			if g != 0 {
-				return g
-			}
-			g2 := x.type_idx()
-			unsafe {
-				any_tix_tab[l] = g2
-			}
-			return g2
-		}
-	}
 	return x.type_idx()
 }
 
@@ -4052,12 +4010,17 @@ pub fn str_cast[T](x T) string {
 	return unsafe { (&Cell[string](voidptr(&x))).v }
 }
 
+// ierr_eq is error == error (V 0.5.3 miscompiles == on IError literals).
+pub fn ierr_eq(a IError, b IError) bool {
+	return a == b
+}
+
 // err_any converts an error to any: a nil error becomes a nil any.
 pub fn err_any(e IError) Any {
 	if e is none {
 		return Any(Nil{})
 	}
-	return Any(e)
+	return e as Any
 }
 
 // os_read_file is os.ReadFile, with Go's error text (os.IsNotExist works).
@@ -4302,11 +4265,10 @@ pub fn os_user_current() !&OsUser {
 	return u
 }
 
-fn C.pipe2(&int, int) int
 
 // os_pipe is os.Pipe (close-on-exec pipe ends).
 pub fn os_pipe() !(&File, &File) {
-	mut fds := [2]int{}
+	mut fds := [2]i32{}
 	if C.pipe2(&fds[0], C.O_CLOEXEC) != 0 {
 		return error('pipe2: ${errno_text()}')
 	}
