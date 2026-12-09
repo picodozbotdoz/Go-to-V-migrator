@@ -5,8 +5,8 @@ on:
   pull_request:
 env:
   # Pin V so golden output can't drift when a new V release lands.
-  # Override by changing this value; local dev baseline is V 0.5.2.
-  V_VERSION: "0.5.2"
+  # Override by changing this value; local dev baseline is V 0.5.3.
+  V_VERSION: "0.5.3"
 jobs:
   test:
     runs-on: ubuntu-latest
