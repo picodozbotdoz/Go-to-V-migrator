@@ -85,7 +85,6 @@ type pkgT struct {
 	fileImps       map[*ast.File][]string
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
-	genLitRanges   []posRange
 	ifaceSig       bool // rendering an interface method signature
 	hoistingTP     bool // valueExpr: rendering a type-param call to hoist // generic funcs holding closures (V checker bugs)
 	swBreak        string
@@ -221,6 +220,13 @@ func TranspileDir(dir string) (*Result, error) {
 					typeNameCount[pascal(nm)]++
 				}
 			}
+		}
+	}
+	// go2v's own exported types collide the same way (a main `File`
+	// interface was taken for go2v.File): count them as a second package
+	for n := range go2vTypeNames() {
+		if typeNameCount[n] > 0 {
+			typeNameCount[n] += 2
 		}
 	}
 	prog.dupTypeNames = typeNameCount

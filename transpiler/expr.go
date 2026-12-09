@@ -2506,20 +2506,6 @@ func (t *pkgT) compositeOf2(cl *ast.CompositeLit, ty types.Type) string {
 			parts = append(parts, t.objName(f)+": "+t.errBoxWrap(f, t.fieldValue(el, f.Type())))
 		}
 		shadow := t.embedShadowed(u)
-		if false { // V 0.5.3 fixed upstream bug 13; late field writes of fixed arrays now miscompile
-			// V emits `_t->f = {...}` (invalid C) for a fixed-array field
-			// in a literal that also holds a closure, and an array
-			// compound literal C rejects inside an enclosing literal:
-			// assign it afterwards
-			for _, p := range parts {
-				if strings.HasSuffix(p, "]!") {
-					if shadow == nil {
-						shadow = map[string]bool{}
-					}
-					shadow[p[:strings.Index(p, ":")]] = true
-				}
-			}
-		}
 		if len(shadow) > 0 {
 			// V rejects a literal naming an outer field that shadows a
 			// field promoted from an embed: assign those afterwards

@@ -1324,23 +1324,6 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 		t.emitTupleAssignErrV(vals, rhs, define, pos)
 		return
 	}
-	if false && define && t.inGenLitFunc(as) { // upstream bug 20 is fixed in V 0.5.3
-		// V bug: a closure capturing a variable whose declaration
-		// propagates (`q := f()!`) re-checks that expression inside the
-		// closure when the generic function is instantiated. Declare first.
-		any := false
-		for _, v := range vals {
-			if id, ok := v.(*ast.Ident); ok && t.isNewDef(v) {
-				if obj := t.info.Defs[id]; obj != nil && !t.boxed[obj] {
-					t.p("mut %s := %s", t.objName(obj), t.zeroValue(obj.Type()))
-					any = true
-				}
-			}
-		}
-		if any {
-			define = false
-		}
-	}
 	if t.ifaceResultStore(vals, call, rhs, define) {
 		return
 	}

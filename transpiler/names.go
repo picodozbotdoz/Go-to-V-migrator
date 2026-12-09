@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"io/fs"
 	"sort"
 	"strings"
 	"sync"
@@ -132,7 +133,7 @@ func (t *pkgT) assignPackage() {
 		switch o := obj.(type) {
 		case *types.TypeName:
 			v := pascal(nm)
-			if t.prog.dupTypeNames[v] > 1 && hasStringMethod(o) {
+			if d := t.prog.dupTypeNames[v]; d > 1 && hasStringMethod(o) || d > 2 && go2vTypeNames()[v] {
 				v += "_S"
 				for scope.Lookup(v) != nil {
 					v += "_"
@@ -788,3 +789,25 @@ func hasStringMethod(o *types.TypeName) bool {
 	}
 	return false
 }
+
+var go2vTypeNamesOnce = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	b, err := fs.ReadFile(vlib, "vlib/go2v/go2v.v")
+	if err != nil {
+		return m
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		f := strings.Fields(ln)
+		if len(f) >= 3 && f[0] == "pub" && (f[1] == "struct" || f[1] == "interface" || f[1] == "type") {
+			n := f[2]
+			if i := strings.IndexAny(n, "[ "); i >= 0 {
+				n = n[:i]
+			}
+			m[n] = true
+		}
+	}
+	return m
+})
+
+// go2vTypeNames are the exported type names of the go2v shim module.
+func go2vTypeNames() map[string]bool { return go2vTypeNamesOnce() }
