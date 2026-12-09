@@ -82,11 +82,54 @@ pub fn ikey[T](x T) voidptr {
 	return unsafe { *p }
 }
 
+// iface_typ is the dynamic type tag of interface value x (V 0.5.3 header:
+// { _object, u32 _typ:31 | _object_is_boxed:1 }); comptime field loops
+// cannot call type_idx().
+pub fn iface_typ[T](x T) u32 {
+	return unsafe { *(&u32(voidptr(u64(voidptr(&x)) + u64(sizeof(voidptr))))) } & 0x7fffffff
+}
+
+// ptrbox_typs holds the interface type tags of all go2v pointer boxes
+// (Go2vPtrBox*), registered by their modules' consts (reg_ptrbox).
+// (an open-addressing set in a plain C array: module consts run before
+// __global initializers; tags are nonzero 31-bit hashes)
+__global ptrbox_tab [8192]u32
+
+pub fn reg_ptrbox(t u32) bool {
+	mut i := int(t & 8191)
+	for _ in 0 .. 8192 {
+		if ptrbox_tab[i] == 0 || ptrbox_tab[i] == t {
+			ptrbox_tab[i] = t
+			return true
+		}
+		i = (i + 1) & 8191
+	}
+	return false
+}
+
+@[inline]
+pub fn is_ptrbox_typ(t u32) bool {
+	mut i := int(t & 8191)
+	for {
+		v := ptrbox_tab[i]
+		if v == t {
+			return true
+		}
+		if v == 0 {
+			return false
+		}
+		i = (i + 1) & 8191
+	}
+	return false
+}
+
+const go2v_pbreg_builder = reg_ptrbox(iface_typ(Any(Go2vPtrBoxBuilder{})))
+
 // iface_id is the Go identity of an interface value: the pointer a
 // go2v pointer box (Go2vPtrBox*) wraps, else the held object pointer.
 pub fn iface_id[T](x T) voidptr {
 	p := ikey(x)
-	if !isnil(p) && x.type_name().contains('Go2vPtrBox') {
+	if !isnil(p) && is_ptrbox_typ(iface_typ(x)) {
 		return unsafe { *(&voidptr(p)) }
 	}
 	return p
@@ -119,7 +162,10 @@ pub fn reint[D](p voidptr) D {
 
 // mkey is the PMap key of x: field values for structs, identity otherwise.
 pub fn mkey[T](x T) string {
-	$if T is $struct {
+	$if T is IError {
+		// (V 0.5.3 takes IError for a $struct)
+		return u64(iface_id(x)).str()
+	} $else $if T is $struct {
 		mut s := ''
 		$for f in T.fields {
 			fv := x.$(f.name)
@@ -130,7 +176,14 @@ pub fn mkey[T](x T) string {
 			} $else $if f.typ is $interface {
 				// interface fields: dynamic type + identity (V's '${fv}'
 				// emits invalid C for interface fields here)
-				s += '${fv.type_idx()}:' + u64(iface_id(fv)).hex() + '\x1f'
+				// inline: V 0.5.3 miscompiles generic calls taking fv here
+				w := unsafe { &u64(voidptr(&fv)) }
+				tg := u32(unsafe { w[1] }) & 0x7fffffff
+				mut id := unsafe { w[0] }
+				if id != 0 && is_ptrbox_typ(tg) {
+					id = unsafe { *(&u64(voidptr(id))) }
+				}
+				s += '${tg}:' + id.hex() + '\x1f'
 			} $else {
 				s += mkey(fv) + '\x1f' // not '${fv}': V's str() walks every nested type
 			}

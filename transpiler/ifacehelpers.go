@@ -51,6 +51,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 		t.addHelper(key, "")
 		t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
+		t.regPtrBox(name)
 		return name
 	}
 	if st, ok := el.(*types.Struct); ok && st.NumFields() > 0 && !hasEmbedded(st) {
@@ -68,6 +69,7 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 		}
 		t.addHelper(key, "")
 		t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
+		t.regPtrBox(name)
 		return name
 	}
 	if _, pm := t.isPMap(el); pm {
@@ -84,6 +86,8 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 			t.addHelper(key, "")
 			t.imports["go2v"] = true
 			t.hoisted = append(t.hoisted, "pub struct "+name+" {\npub mut:\n\tp &"+vn+" = unsafe { nil }\n}\n")
+			t.regPtrBox(name)
+		t.regPtrBox(name)
 			return name
 		}
 	}
@@ -196,6 +200,9 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	owner.addHelper(key, "")
 	var b strings.Builder
 	b.WriteString("pub struct " + stripMod(name) + gen + " {\npub mut:\n\tp &" + local + " = unsafe { nil }\n}\n")
+	if gen == "" {
+		owner.regPtrBox(stripMod(name))
+	}
 	// forward the full method set of *W, including methods promoted
 	// through embedded fields, so the wrapper satisfies every interface
 	// *W satisfies
@@ -1276,4 +1283,12 @@ func hasEmbedded(st *types.Struct) bool {
 		}
 	}
 	return false
+}
+
+// regPtrBox registers pointer box `name` (declared in t's module) with
+// go2v at startup: go2v.iface_id recognizes boxes by their interface type
+// tag (V 0.5.3 cannot call type_name() on a comptime-loop field).
+func (t *pkgT) regPtrBox(name string) {
+	t.imports["go2v"] = true
+	t.addHelper("pbreg_"+name, "const go2v_pbreg_"+strings.ToLower(name)+" = go2v.reg_ptrbox(go2v.iface_typ(go2v.Any("+name+"{})))\n")
 }
