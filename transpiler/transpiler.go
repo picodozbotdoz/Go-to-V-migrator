@@ -213,11 +213,15 @@ func TranspileDir(dir string) (*Result, error) {
 	// implicit printer (go/ast.Package beside go/types.Package blew cgen past
 	// 10 GB). Types with a String method get a program-unique V name.
 	typeNameCount := map[string]int{}
+	genericTypeNames := map[string]bool{}
 	for _, pk := range prog.Pkgs {
 		if pk.Mode == modeTranslate {
 			for _, nm := range pk.Types.Scope().Names() {
-				if _, ok := pk.Types.Scope().Lookup(nm).(*types.TypeName); ok {
+				if tn, ok := pk.Types.Scope().Lookup(nm).(*types.TypeName); ok {
 					typeNameCount[pascal(nm)]++
+					if n, ok := tn.Type().(*types.Named); ok && n.TypeParams().Len() > 0 {
+						genericTypeNames[pascal(nm)] = true
+					}
 				}
 			}
 		}
@@ -230,6 +234,7 @@ func TranspileDir(dir string) (*Result, error) {
 		}
 	}
 	prog.dupTypeNames = typeNameCount
+	prog.genericTypeNames = genericTypeNames
 	for _, pk := range prog.Pkgs {
 		if pk.Mode == modeTranslate {
 			ts[pk] = newPkgT(prog, pk)
@@ -1103,7 +1108,13 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 				}
 				args = append(args, a)
 			}
-			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
+			mn := t.objName(m)
+			if mn == "keys_" || mn == "values_" || mn == "clone_" {
+				// the map-only rename (V's builtin map methods) does not
+				// apply to the box struct: interfaces name it keys()
+				mn = strings.TrimSuffix(mn, "_")
+			}
+			t.p("%sfn (b %s) %s(%s)%s {", pub, box, mn, strings.Join(ps, ", "), t.resultString(msig))
 			for _, l := range pre {
 				t.p("	%s", l)
 			}

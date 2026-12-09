@@ -520,12 +520,17 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 					}
 				}
 				if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") && !strings.Contains(val, " or {") && !strings.HasSuffix(val, "!") {
-					if ce, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
-						if _, isSel := ast.Unparen(ce.Fun).(*ast.SelectorExpr); isSel {
-							// V 0.5.3: writing through a pointer a method of an
-							// immutable receiver returned "aliases mutable data"
-							val = "unsafe { " + val + " }"
-						}
+					wrap := false
+					switch r := ast.Unparen(s.Rhs[0]).(type) {
+					case *ast.CallExpr:
+						_, wrap = ast.Unparen(r.Fun).(*ast.SelectorExpr)
+					case *ast.IndexExpr:
+						wrap = isMapType(t.typeOf(r.X))
+					}
+					if wrap {
+						// V 0.5.3: writing through a pointer read from an
+						// immutable map or receiver "aliases mutable data"
+						val = "unsafe { " + val + " }"
 					}
 				}
 				if boxReadRe.MatchString(val) {

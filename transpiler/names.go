@@ -134,7 +134,13 @@ func (t *pkgT) assignPackage() {
 		switch o := obj.(type) {
 		case *types.TypeName:
 			v := pascal(nm)
-			if d := t.prog.dupTypeNames[v]; (d > 1 && hasStringMethod(o) || d > 2 && go2vTypeNames()[v]) && !shimTypeRefs()[t.vpkg.VMod+"."+v] {
+			isGen := false
+			if n, ok := o.Type().(*types.Named); ok {
+				isGen = n.TypeParams().Len() > 0
+			}
+			// (a non-generic type named like a generic one elsewhere: V
+			// 0.5.3 took constant.List for a generic List[T])
+			if d := t.prog.dupTypeNames[v]; (d > 1 && (hasStringMethod(o) || !isGen && t.prog.genericTypeNames[v]) || d > 2 && go2vTypeNames()[v]) && !shimTypeRefs()[t.vpkg.VMod+"."+v] {
 				v += "_S"
 				for scope.Lookup(v) != nil {
 					v += "_"

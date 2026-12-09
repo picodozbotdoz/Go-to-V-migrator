@@ -757,7 +757,7 @@ func (t *pkgT) jEncUnder(w *jw, x string, tt types.Type) {
 			w.p("%s.enc_any(mut b, %s, mut st)!", jmod, x)
 			return
 		}
-		w.p("%s.enc_any(mut b, go2v.Any(%s), mut st)!", jmod, x)
+		w.p("%s.enc_any(mut b, (%s as go2v.Any), mut st)!", jmod, x) // V 0.5.3 rejects Iface(otherIface)
 	default:
 		w.p("return IError(&%s.UnsupportedTypeError{ type_: %s })", jmod, vStrLit(jsonTypeName(tt)))
 	}
