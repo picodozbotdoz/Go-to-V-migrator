@@ -47,7 +47,7 @@ exec gcc "\$@"
 EOS
 chmod +x $T/fakecc
 (ulimit -s unlimited; cd $SRC && VJOBS=${VJOBS:-4} GC_INITIAL_HEAP_SIZE=${GC_INITIAL_HEAP_SIZE:-10000000000} \
-  $V -enable-globals -w $([ "$GSCHED" = 1 ] || echo -d go2v_no_gsched) -parallel-cc -cc $T/fakecc -o $T/unused . ) || true
+  $V -enable-globals -w -no-memory-limit $([ "$GSCHED" = 1 ] || echo -d go2v_no_gsched) -parallel-cc -cc $T/fakecc -o $T/unused . ) || true
 ls $T/link.args >/dev/null
 fi
 cd $T/c
