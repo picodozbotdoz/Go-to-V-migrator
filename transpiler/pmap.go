@@ -244,6 +244,11 @@ func (t *pkgT) pmapArgs(m *types.Map) string {
 // fixedArgAlias names a fixed-array type argument: V does not parse
 // `f[K, [9]T](...)` as a generic call.
 func (t *pkgT) fixedArgAlias(et string) string {
+	if strings.HasPrefix(et, "chan ") && strings.Contains(et, "[") {
+		name := "Go2vChan" + mangleFn(et[5:])
+		t.addHelper("chanalias_"+name, "pub type "+name+" = "+et+"\n")
+		return name
+	}
 	if !strings.HasPrefix(et, "[") || !fixedArrRe.MatchString(et) {
 		return et
 	}

@@ -197,6 +197,12 @@ func (t *pkgT) elemType(tt types.Type) string {
 		t.addHelper("fnalias_"+name, "pub type "+name+" = "+v+"\n")
 		return name
 	}
+	if strings.HasPrefix(v, "chan ") && strings.Contains(v, "[") {
+		// V 0.5.3: a `chan []T` type argument instantiates `PMap_K__V`
+		name := "Go2vChan" + mangleFn(v[5:])
+		t.addHelper("chanalias_"+name, "pub type "+name+" = "+v+"\n")
+		return name
+	}
 	return v
 }
 

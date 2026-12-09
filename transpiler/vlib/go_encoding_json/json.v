@@ -955,7 +955,7 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 				if i > 0 {
 					b.write_u8(`,`)
 				}
-				enc_any(mut b, go2v.Any(x), mut st)!
+				enc_any(mut b, go2v.pany(x), mut st)!
 			}
 			b.write_u8(`]`)
 		}
@@ -1052,7 +1052,7 @@ pub fn to_any(j JVal) go2v.Any {
 			for x in j.arr {
 				out << to_any(x)
 			}
-			return go2v.Any(out)
+			return go2v.pany(out)
 		}
 		.object {
 			if any_pmap {
@@ -1061,13 +1061,13 @@ pub fn to_any(j JVal) go2v.Any {
 				for i, k in j.keys {
 					pm.set(k, to_any(j.vals[i]))
 				}
-				return go2v.Any(pm)
+				return go2v.pany(pm) // V 0.5.3: Any == breaks on a directly boxed generic instance or map
 			}
 			mut out := map[string]go2v.Any{}
 			for i, k in j.keys {
 				out[k] = to_any(j.vals[i])
 			}
-			return go2v.Any(out)
+			return go2v.pany(out)
 		}
 	}
 }
@@ -1112,7 +1112,7 @@ fn to_any_num(j JVal) go2v.Any {
 			for x in j.arr {
 				out << to_any_num(x)
 			}
-			return go2v.Any(out)
+			return go2v.pany(out)
 		}
 		.object {
 			if any_pmap {
@@ -1120,13 +1120,13 @@ fn to_any_num(j JVal) go2v.Any {
 				for i, k in j.keys {
 					pm.set(k, to_any_num(j.vals[i]))
 				}
-				return go2v.Any(pm)
+				return go2v.pany(pm) // V 0.5.3: Any == breaks on a directly boxed generic instance or map
 			}
 			mut out := map[string]go2v.Any{}
 			for i, k in j.keys {
 				out[k] = to_any_num(j.vals[i])
 			}
-			return go2v.Any(out)
+			return go2v.pany(out)
 		}
 		else {
 			return to_any(j)

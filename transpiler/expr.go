@@ -413,10 +413,6 @@ func (t *pkgT) expr(e ast.Expr) string {
 				}
 				return tmp
 			}
-			if !t.lvalue && types.Identical(pt.Elem(), types.Typ[types.String]) {
-				// V's string concat chains emit **p for a bare *p
-				return "string(*" + t.expr(x.X) + ")"
-			}
 		}
 		return "*" + t.expr(x.X)
 	case *ast.UnaryExpr:

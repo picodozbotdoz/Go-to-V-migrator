@@ -416,6 +416,11 @@ func (t *pkgT) anyFrom(s string, st types.Type) string {
 	if _, isTP := st.(*types.TypeParam); !isTP && types.IsInterface(st) && isIdentLike(s) {
 		return "go2v.Any(" + s + ")" // see nilface: no generic pany for interfaces
 	}
+	if vt := strings.TrimPrefix(t.vType(st), "&"); strings.HasPrefix(vt, "map[") || (strings.Contains(vt, "[") && !strings.HasPrefix(vt, "[")) {
+		// V 0.5.3 emits broken C for `==` on an interface that a map or a
+		// generic instance was boxed into directly; a generic box is fine
+		return "go2v.pany(" + s + ")"
+	}
 	return anyWrap(s)
 }
 
