@@ -575,6 +575,10 @@ func (t *pkgT) expr(e ast.Expr) string {
 			}
 			v := t.sliceView(base, lo, hi)
 			if nt, named := t.typeOf(x.X).(*types.Named); named && v != base {
+				// V 0.5.3 infers T of view(a []T) from a named slice wrongly
+				sl := nt.Underlying().(*types.Slice)
+				v = strings.Replace(v, "go2v.view_from(", "go2v.view_from["+t.elemType(sl.Elem())+"](", 1)
+				v = strings.Replace(v, "go2v.view(", "go2v.view["+t.elemType(sl.Elem())+"](", 1)
 				v = t.vType(nt) + "(" + v + ")" // keep methods of named slices (big.nat)
 			}
 			return v
@@ -811,6 +815,17 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 	}
 	sel := t.info.Selections[x]
 	if sel != nil && sel.Kind() == types.FieldVal {
+		if inner, ok := ast.Unparen(x.X).(*ast.SelectorExpr); ok {
+			if is := t.info.Selections[inner]; is != nil && is.Kind() == types.FieldVal {
+				if ev, ok := is.Obj().(*types.Var); ok && ev.Embedded() {
+					if nt, ok := ev.Type().(*types.Named); ok && nt.TypeArgs().Len() > 0 {
+						// V 0.5.3 mangles a generic embed's C member name
+						// (`x.Embed[T].f` fails): reach f by promotion
+						return t.expr(inner.X) + "." + t.objName(sel.Obj())
+					}
+				}
+			}
+		}
 		// promoted fields become explicit embedding paths (embedded
 		// pointer fields are emitted as plain reference fields without
 		// promotion; see ifacehelpers.go); selections crossing shim or
@@ -986,6 +1001,9 @@ func (t *pkgT) promotedPath(sel *types.Selection, idx []int) string {
 		named, ok := et.(*types.Named)
 		if !ok || named.Obj().Pkg() == nil {
 			return ""
+		}
+		if named.TypeArgs().Len() > 0 {
+			return "" // V 0.5.3 C names a generic embed differently: use promotion
 		}
 		if pk := t.prog.pkgOf(named.Obj().Pkg()); pk == nil || pk.Mode != modeTranslate {
 			// flattened or renamed inside a shim / mapped package; the
@@ -2333,7 +2351,7 @@ func (t *pkgT) sliceToArray(a string, to types.Type) (string, bool) {
 	case ptr:
 		return "unsafe { " + t.vType(to) + "(" + chk + ".data) }", true
 	case lowered:
-		return vt + "(" + chk + "[.." + n + "].clone())", true
+		return vt + "((" + chk + "[.." + n + "]).clone())", true // V 0.5.3: f()[..n].clone() emits a `range` type
 	}
 	tmp := t.tmp("arr")
 	t.pre = append(t.pre, "mut "+tmp+" := "+vt+"{}")

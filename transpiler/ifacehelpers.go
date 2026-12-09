@@ -703,6 +703,9 @@ func (t *pkgT) embeddedPath(sel *types.Selection) []string {
 		if !t.translatedPkg(f.Pkg()) {
 			return nil
 		}
+		if nt, ok := f.Type().(*types.Named); ok && f.Embedded() && nt.TypeArgs().Len() > 0 {
+			return nil // V 0.5.3 mangles a generic embed's C member name: use promotion
+		}
 		segs = append(segs, t.objName(f))
 		cur = f.Type()
 		lastPtr = false
