@@ -2825,22 +2825,6 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			}
 			if lhs == nil {
 				head = "_ := <-" + cs + " {"
-			} else if lt := t.typeOf(lhs[0]); tok == token.DEFINE && lt != nil && !isBlank(lhs[0]) && isStructUnder(lt) {
-				// V miscompiles a select-declared @[heap] struct: receive
-				// into a predeclared temp and copy it in the arm
-				tmp := t.tmp("sv")
-				zv := t.zeroValue(lt)
-				if tps := (map[*types.TypeParam]bool{}); true {
-					if tparamsIn(lt, tps); len(tps) > 0 {
-						// V cannot render a generic struct's `= none` field
-						// default in a literal inside a generic fn
-						t.imports["go2v"] = true
-						zv = "go2v.raw_zero[" + t.vType(lt) + "]()"
-					}
-				}
-				prologue = append(prologue, "mut "+tmp+" := "+zv)
-				head = tmp + " = <-" + cs + " {"
-				armPre = t.lhsName(lhs[0], true) + " := " + tmp
 			} else {
 				head = t.lhsName(lhs[0], tok == token.DEFINE) + " " + tok.String() + " <-" + cs + " {"
 			}
