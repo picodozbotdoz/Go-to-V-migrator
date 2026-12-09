@@ -1993,7 +1993,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			// Go ends the process when main returns; V would wait in exit
 			// handlers while goroutine threads still run on freed state
 			t.imports["go2v"] = true
-			copies = append(copies, "defer { go2v.main_exit() }")
+			copies = append(copies, "go2v.set_tix_hook(fn (x go2v.Any) int {\n\t\treturn x.type_idx()\n\t})", "defer { go2v.main_exit() }")
 		}
 	}
 	if sig.Recv() != nil {

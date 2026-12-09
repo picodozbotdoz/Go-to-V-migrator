@@ -124,9 +124,12 @@ var shimNamedBasics = []string{
 // go2v.any_tix (a cached O(1) lookup); V's own x.type_idx() walks every
 // implementer of the interface in turn (thousands for Any).
 func (t *pkgT) tix(subj string, st types.Type) string {
-	// V 0.5.3: type_idx() inside module go2v maps other modules' types to
-	// different numbers than typeof[T]().idx in the caller, so the lookup
-	// must happen in the module that compares it.
+	if t.vType(st) == "go2v.Any" && t.pkg.Name() != "main" {
+		// V 0.5.3 resolves main's implementer names in the module that
+		// calls type_idx(), so outside main the numbers of main's types are
+		// wrong; go2v.any_tix asks main (go2v.set_tix_hook)
+		return "go2v.any_tix(" + subj + ")"
+	}
 	return subj + ".type_idx()"
 }
 

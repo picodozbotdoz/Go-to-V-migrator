@@ -191,8 +191,8 @@ pub mut:
 // picoclaw), almost all empty. As a scanned array it was marked on every
 // collection and counted twice in Boehm's collection trigger, which let
 // the heap grow by 4 MB more; type_keep keeps the descriptors alive.
-__global type_reg = unsafe { &voidptr(nil) }
-__global type_reg_len = 0
+// V 0.5.3 type indexes are 31-bit hashes, not dense: type_reg is a map.
+__global type_reg = map[int]voidptr{}
 __global type_keep = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
@@ -361,38 +361,16 @@ pub fn register(d &RType) {
 
 @[inline]
 fn reg_has(idx int) bool {
-	return idx > 0 && idx < type_reg_len && unsafe { type_reg[idx] } != unsafe { nil }
+	return idx in type_reg
 }
 
 fn reg_get(idx int) ?&RType {
-	if reg_has(idx) {
-		return unsafe { &RType(type_reg[idx]) }
-	}
-	return none
+	p := type_reg[idx] or { return none }
+	return unsafe { &RType(p) }
 }
 
 fn reg_set(idx int, d &RType) {
-	if idx >= type_reg_len {
-		// the first table has 1<<18 slots (2 MB): type indexes reach ~200k, so
-		// big programs never regrow and copy
-		mut n := if type_reg_len == 0 { 1 << 18 } else { type_reg_len }
-		for n <= idx {
-			n *= 2
-		}
-		size := n * int(sizeof(voidptr))
-		unsafe {
-			nb := &voidptr(malloc_noscan(size))
-			vmemset(nb, 0, size)
-			if type_reg_len > 0 {
-				vmemcpy(nb, type_reg, type_reg_len * int(sizeof(voidptr)))
-			}
-			type_reg = nb
-		}
-		type_reg_len = n
-	}
-	unsafe {
-		type_reg[idx] = voidptr(d)
-	}
+	type_reg[idx] = voidptr(d)
 	if type_keep.len == 0 || voidptr(type_keep.last()) != voidptr(d) {
 		type_keep << d
 	}

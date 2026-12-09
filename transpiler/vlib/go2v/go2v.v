@@ -3644,7 +3644,18 @@ pub fn any_ptr[T](p &T) Any {
 // stores a global type hash in the interface and lowers type_idx() to a
 // binary search, so the old per-local-number cache is gone.)
 pub fn any_tix(x Any) int {
+	return tix_hook(x)
+}
+
+// tix_hook: V 0.5.3 qualifies implementer names of an interface's
+// type_idx() table with the calling module, so in module go2v the indexes
+// of main's types are wrong; main installs its own lookup at startup.
+__global tix_hook = fn (x Any) int {
 	return x.type_idx()
+}
+
+pub fn set_tix_hook(f fn (Any) int) {
+	tix_hook = f
 }
 
 // ptr_from casts a type-erased (voidptr) field back to its pointer type.
