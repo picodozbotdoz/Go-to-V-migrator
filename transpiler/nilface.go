@@ -84,6 +84,16 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 		t.p("}")
 		t.p("")
 	}
+	for i := 0; i < u.NumMethods(); i++ {
+		if m := u.Method(i); m.Name() == "Error" && t.objName(m) == "msg" {
+			// V 0.5.3 wants IError's code() on implementers of interfaces
+			// embedding it
+			t.p("%sfn (_ %s) code() int {", pub, nm)
+			t.p("\treturn 0")
+			t.p("}")
+			t.p("")
+		}
+	}
 	hasStr := false
 	for i := 0; i < u.NumMethods(); i++ {
 		hasStr = hasStr || isStringMethod(u.Method(i))

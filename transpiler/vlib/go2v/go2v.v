@@ -4030,6 +4030,20 @@ pub fn ierror_idx() int {
 
 // ierr_eq is error == error (V 0.5.3 miscompiles == on IError literals).
 pub fn ierr_eq(a IError, b IError) bool {
+	if a is none || b is none {
+		return a is none && b is none
+	}
+	if a.type_idx() != b.type_idx() {
+		return false
+	}
+	// pointer-held errors (errors.New's *errorString) compare by identity,
+	// as in Go; boxed values by V's msg/code equality. V 0.5.3's interface
+	// header is { _object, u32 _typ:31 | _object_is_boxed:1 }
+	ba := unsafe { *(&u32(voidptr(u64(voidptr(&a)) + u64(sizeof(voidptr))))) } >> 31
+	bb := unsafe { *(&u32(voidptr(u64(voidptr(&b)) + u64(sizeof(voidptr))))) } >> 31
+	if ba == 0 && bb == 0 {
+		return ikey(a) == ikey(b)
+	}
 	return a == b
 }
 
