@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/types"
 	"io/fs"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -133,7 +134,7 @@ func (t *pkgT) assignPackage() {
 		switch o := obj.(type) {
 		case *types.TypeName:
 			v := pascal(nm)
-			if d := t.prog.dupTypeNames[v]; d > 1 && hasStringMethod(o) || d > 2 && go2vTypeNames()[v] {
+			if d := t.prog.dupTypeNames[v]; (d > 1 && hasStringMethod(o) || d > 2 && go2vTypeNames()[v]) && !shimTypeRefs()[t.vpkg.VMod+"."+v] {
 				v += "_S"
 				for scope.Lookup(v) != nil {
 					v += "_"
@@ -811,3 +812,23 @@ var go2vTypeNamesOnce = sync.OnceValue(func() map[string]bool {
 
 // go2vTypeNames are the exported type names of the go2v shim module.
 func go2vTypeNames() map[string]bool { return go2vTypeNamesOnce() }
+
+var shimTypeRefsOnce = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	re := regexp.MustCompile(`\b(go_[a-z0-9_]+)\.([A-Z][A-Za-z0-9_]*)`)
+	_ = fs.WalkDir(vlib, "vlib", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".v") {
+			return nil
+		}
+		b, _ := fs.ReadFile(vlib, p)
+		for _, sm := range re.FindAllStringSubmatch(string(b), -1) {
+			m[sm[1]+"."+sm[2]] = true
+		}
+		return nil
+	})
+	return m
+})
+
+// shimTypeRefs are the translated-module types (`go_net_url.URL`) that the
+// hand-written shims name: they keep their V name.
+func shimTypeRefs() map[string]bool { return shimTypeRefsOnce() }

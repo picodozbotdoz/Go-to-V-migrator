@@ -724,13 +724,13 @@ func (t *pkgT) regAnyEqs() {
 			continue
 		}
 		named, ok := tn.Type().(*types.Named)
-		if !ok || named.TypeParams().Len() > 0 || t.prog.boxedTypes()[tn]&1 == 0 {
+		if !ok || named.TypeParams().Len() > 0 || t.prog.boxedTypes()[tn]&1 == 0 || t.prog.mentionsPruned(named) {
 			continue
 		}
 		switch u := named.Underlying().(type) {
 		case *types.Basic:
 		case *types.Struct:
-			if !goComparableStruct(u, 0) {
+			if !goComparableStruct(u, 0) || t.prog.mentionsPruned(u) {
 				continue
 			}
 		default:

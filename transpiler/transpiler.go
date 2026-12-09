@@ -702,10 +702,10 @@ func stmtStartFix(s string) string {
 }
 
 func (t *pkgT) p(format string, args ...any) {
-	line := stmtStartFix(fmt.Sprintf(format, args...))
+	line := flattenUnsafe(stmtStartFix(fmt.Sprintf(format, args...)))
 	for _, pre := range t.pre {
 		t.out.WriteString(strings.Repeat("\t", t.ind))
-		t.out.WriteString(stmtStartFix(pre))
+		t.out.WriteString(flattenUnsafe(stmtStartFix(pre)))
 		t.out.WriteString("\n")
 	}
 	t.pre = nil
@@ -1998,7 +1998,15 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		if t.copyParm[rv] && isPtr {
 			cp := t.copyName(rname)
 			recv = strings.Replace(recv, rname+" ", cp+" ", 1)
-			copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", rname, cp))
+			if t.derefd[rv] {
+				// a `mut r T` receiver: V 0.5.3 copies the value on
+				// `mut r2 := r`, so the local takes its address instead
+				delete(t.derefd, rv)
+				delete(t.derefdVal, rv)
+				copies = append(copies, fmt.Sprintf("mut %s := unsafe { &%s }", rname, cp))
+			} else {
+				copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", rname, cp))
+			}
 		}
 	}
 	tparams := ""
@@ -3538,4 +3546,40 @@ func (t *pkgT) mapAlias(mt string) string {
 		t.hoisted = append(t.hoisted, "pub type "+name+" = "+mt+"\n")
 	}
 	return name
+}
+
+// flattenUnsafe drops `unsafe { }` blocks nested in another one on the same
+// line: V 0.5.3 rejects them ("already inside `unsafe` block").
+func flattenUnsafe(line string) string {
+	const open = "unsafe { "
+	i := strings.Index(line, open)
+	if i < 0 || !strings.Contains(line[i+len(open):], open) {
+		return line
+	}
+	var b strings.Builder
+	for {
+		i := strings.Index(line, open)
+		if i < 0 {
+			b.WriteString(line)
+			return b.String()
+		}
+		depth := 1
+		j := i + len(open)
+		for ; j < len(line) && depth > 0; j++ {
+			switch line[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+		}
+		if depth != 0 {
+			b.WriteString(line)
+			return b.String()
+		}
+		b.WriteString(line[:i+len(open)])
+		b.WriteString(stripUnsafe(line[i+len(open) : j-1]))
+		b.WriteString("}")
+		line = line[j:]
+	}
 }

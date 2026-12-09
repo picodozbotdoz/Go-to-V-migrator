@@ -327,7 +327,8 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 		default:
 			t.p("if %s < 0 {", sel)
 			t.ind++
-			t.p("st := %s.try_pop(mut %s)", a.ch, a.rv)
+			// via voidptr: V 0.5.3 derefs `mut rv` of a pointer element type
+			t.p("st := go2v.chan_try_pop(voidptr(%s), voidptr(&%s))", a.ch, a.rv)
 			if a.ok != "" {
 				t.p("if st != .not_ready { %s = %d; %s = st == .success }", sel, i, a.ok)
 			} else {

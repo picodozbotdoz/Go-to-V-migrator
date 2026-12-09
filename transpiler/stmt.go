@@ -519,6 +519,15 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 						val = "unsafe { " + stripUnsafe(val) + " }" // mutable copy of a pointee
 					}
 				}
+				if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") && !strings.Contains(val, " or {") && !strings.HasSuffix(val, "!") {
+					if ce, ok := ast.Unparen(s.Rhs[0]).(*ast.CallExpr); ok {
+						if _, isSel := ast.Unparen(ce.Fun).(*ast.SelectorExpr); isSel {
+							// V 0.5.3: writing through a pointer a method of an
+							// immutable receiver returned "aliases mutable data"
+							val = "unsafe { " + val + " }"
+						}
+					}
+				}
 				if boxReadRe.MatchString(val) {
 					val = "(" + val + ")" // V 0.5.3: `x := box.v` captured by a closure is typed int
 				}
@@ -2118,6 +2127,9 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 			t.p("%s := %s", tmp, tag)
 			tag = tmp
 		}
+		if strings.HasPrefix(tag, "(") && !isParenWrapped(tag) {
+			tag = "(" + tag + ")" // V 0.5.3 misparses `match (a << 4) | b {`
+		}
 		t.p("match %s {", tag)
 		t.ind++
 		var def *ast.CaseClause
@@ -3532,3 +3544,23 @@ func storesThrough(info *types.Info, body ast.Node, obj types.Object) bool {
 }
 
 var boxReadRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*\.v$`)
+
+// isParenWrapped reports whether s is one parenthesized expression.
+func isParenWrapped(s string) bool {
+	if !strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
+		return false
+	}
+	d := 0
+	for i, c := range s {
+		switch c {
+		case '(':
+			d++
+		case ')':
+			d--
+			if d == 0 && i != len(s)-1 {
+				return false
+			}
+		}
+	}
+	return true
+}

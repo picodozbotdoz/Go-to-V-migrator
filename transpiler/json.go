@@ -1285,13 +1285,22 @@ func (t *pkgT) jDecStruct(w *jw, lv string, tt types.Type, st *types.Struct, j, 
 		w.p("st.unknown_field(%s)", kk)
 		w.p("_ = %s", ki)
 	} else {
+		// a match, not an if-else chain: V 0.5.3 caps nesting at 100 levels
 		var exact, fold []string
+		seenE, seenF := map[string]bool{}, map[string]bool{}
 		for n, f := range fields {
-			exact = append(exact, fmt.Sprintf("%s == %s { %d }", kk, vStrLit(f.name), n))
-			fold = append(fold, fmt.Sprintf("%s.to_lower() == %s { %d }", kk, vStrLit(strings.ToLower(f.name)), n))
+			if !seenE[f.name] {
+				seenE[f.name] = true
+				exact = append(exact, fmt.Sprintf("%s { %d }", vStrLit(f.name), n))
+			}
+			if l := strings.ToLower(f.name); !seenF[l] {
+				seenF[l] = true
+				fold = append(fold, fmt.Sprintf("%s { %d }", vStrLit(l), n))
+			}
 		}
 		idx := w.tmp("f")
-		w.p("%s := if %s else { -1 }", idx, strings.Join(append(exact, fold...), " else if "))
+		w.p("mut %s := match %s { %s else { -1 } }", idx, kk, strings.Join(exact, " "))
+		w.p("if %s < 0 { %s = match %s.to_lower() { %s else { -1 } } }", idx, idx, kk, strings.Join(fold, " "))
 		jv := w.tmp("jv")
 		w.p("%s := %s.vals[%s]", jv, j, ki)
 		w.p("match %s {", idx)
