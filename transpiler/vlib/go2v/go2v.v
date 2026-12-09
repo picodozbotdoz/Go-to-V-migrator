@@ -3654,8 +3654,9 @@ __global tix_hook = fn (x Any) int {
 	return x.type_idx()
 }
 
-pub fn set_tix_hook(f fn (Any) int) {
+pub fn set_tix_hook(f fn (Any) int) bool {
 	tix_hook = f
+	return true
 }
 
 // ptr_from casts a type-erased (voidptr) field back to its pointer type.
@@ -4019,6 +4020,12 @@ pub fn to_runes[T](s T) []rune {
 // result (V casts by address and may call a pointer-receiver str()).
 pub fn str_cast[T](x T) string {
 	return unsafe { (&Cell[string](voidptr(&x))).v }
+}
+
+// ierror_idx is the one V type index go2v uses for IError: V 0.5.3's
+// typeof[IError]().idx differs from module to module.
+pub fn ierror_idx() int {
+	return typeof[IError]().idx
 }
 
 // ierr_eq is error == error (V 0.5.3 miscompiles == on IError literals).
@@ -4507,3 +4514,13 @@ pub fn sb_slice[T](x T, lo int, hi int) T {
 	}
 	return x[lo..hi]
 }
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = Stringer(Go2vPtrBoxBuilder{})
+	_ = Stringer(go_syscall.Errno(0))
+	_ = Stringer(go_syscall.Signal(0))
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)

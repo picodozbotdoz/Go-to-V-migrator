@@ -2055,7 +2055,7 @@ fn init() {
 	// error: reflect.TypeOf((*error)(nil)).Elem()
 	register(&RType{
 		kind:  k_interface
-		idx:   typeof[IError]().idx
+		idx:   go2v.ierror_idx()
 		name_: 'error'
 		str_:  'error'
 		size:  int(sizeof(IError))
@@ -2452,3 +2452,12 @@ pub fn type_assert[T](v Value) (T, bool) {
 		}
 	}
 }
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = go2v.Stringer(Kind(0))
+	_ = go2v.Stringer(unsafe { &RType(nil) })
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)

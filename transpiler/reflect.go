@@ -369,6 +369,10 @@ func (t *pkgT) idxOf(tt types.Type) string {
 	if vt != t.vType(tt) && vt != "i32" {
 		vt = "go2v.PMap[" + vt
 	}
+	if vt == "IError" {
+		t.imports["go2v"] = true
+		return "go2v.ierror_idx()" // V 0.5.3: typeof[IError] differs per module
+	}
 	return "typeof[" + vt + "]().idx"
 }
 
@@ -628,7 +632,8 @@ func (t *pkgT) reflectPtrBoxable(p *types.Pointer) bool {
 
 func (t *pkgT) fieldIdx(tt types.Type) string {
 	if isErrorType(tt) {
-		return "typeof[IError]().idx"
+		t.imports["go2v"] = true
+		return "go2v.ierror_idx()" // V 0.5.3: typeof[IError] differs per module
 	}
 	if _, sig := types.Unalias(tt).(*types.Signature); sig {
 		return "typeof[go2v.FnVal]().idx"

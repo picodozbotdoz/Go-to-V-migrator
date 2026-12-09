@@ -49,6 +49,7 @@ type pkgT struct {
 	imports         map[string]bool // V imports of the current file
 	helpers         map[string]string
 	helperNm        []string
+	keepCasts       []string // see keepCast
 	hoisted         []string                // hoisted local type declarations
 	rtFnN           int                     // lifted descriptor fns (liftRTFn)
 	rtFields        []string                // descriptor field of each lifted fn
@@ -695,6 +696,21 @@ func (t *pkgT) p(format string, args ...any) {
 	t.out.WriteString(strings.Repeat("\t", t.ind))
 	t.out.WriteString(line)
 	t.out.WriteString("\n")
+}
+
+// keepCast records an explicit cast of a value to interface iface in a
+// never-called function that a const references: V 0.5.3 dispatches an
+// interface's methods only to types that some reachable code casts to it,
+// so go2v's own dynamic checks (`a is go2v.Stringer`, then `as`) would
+// panic with "interface method not implemented" for other types.
+func (t *pkgT) keepCast(iface, v string) {
+	t.imports["go2v"] = true
+	t.keepCasts = append(t.keepCasts, "\t_ = "+iface+"("+v+")")
+	code := "fn go2v_keep_casts() {\n" + strings.Join(t.keepCasts, "\n") + "\n}\n\nconst go2v_keep_casts_ref = voidptr(go2v_keep_casts)\n"
+	if _, ok := t.helpers["keepcasts"]; !ok {
+		t.addHelper("keepcasts", code)
+	}
+	t.helpers["keepcasts"] = code
 }
 
 func (t *pkgT) addHelper(key, code string) {
@@ -1993,7 +2009,10 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			// Go ends the process when main returns; V would wait in exit
 			// handlers while goroutine threads still run on freed state
 			t.imports["go2v"] = true
-			copies = append(copies, "go2v.set_tix_hook(fn (x go2v.Any) int {\n\t\treturn x.type_idx()\n\t})", "defer { go2v.main_exit() }")
+			// a const: V initializes consts before globals, so package-var
+			// initializers already see main's type_idx table
+			t.addHelper("tixhook", "const go2v_tix_hook_set = go2v.set_tix_hook(fn (x go2v.Any) int {\n\treturn x.type_idx()\n})\n")
+			copies = append(copies, "defer { go2v.main_exit() }")
 		}
 	}
 	if sig.Recv() != nil {
@@ -2134,6 +2153,13 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 		t.p("pub fn (%s) go2v_stringer() {}", mrecv)
 		t.p("")
+		if !strings.Contains(recvBase, "[") {
+			if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+				t.keepCast("go2v.Stringer", "unsafe { &"+recvBase+"(nil) }")
+			} else {
+				t.keepCast("go2v.Stringer", t.zeroValue(sig.Recv().Type()))
+			}
+		}
 	}
 	t.fn = nil
 }

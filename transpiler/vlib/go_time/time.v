@@ -1002,3 +1002,14 @@ pub fn go2v_any_anchor() []go2v.Any {
 	return [go2v.Any(Duration_(0)), go2v.Any(Month(0)), go2v.Any(Weekday(0))]
 }
 pub fn (_ Time_) go2v_stringer() {}
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = go2v.Stringer(Duration_(0))
+	_ = go2v.Stringer(Month(1))
+	_ = go2v.Stringer(Weekday(0))
+	_ = go2v.Stringer(Time_{})
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)

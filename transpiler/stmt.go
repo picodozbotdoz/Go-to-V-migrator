@@ -927,6 +927,12 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 	}
 	for _, a := range c.Args[1:] {
 		v := t.valueExpr(a, st.Elem(), false)
+		if strings.HasPrefix(v, "fn ") {
+			// V 0.5.3 frees a closure literal pushed straight into an array
+			tmp := t.tmp("cl")
+			t.p("%s := %s", tmp, v)
+			v = tmp
+		}
 		if strings.HasPrefix(format, "unsafe") && strings.Contains(v, "unsafe {") {
 			// V rejects nested unsafe blocks
 			tmp := t.tmp("av")
@@ -2622,9 +2628,13 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	}
 	if t.fn.deferStack != "" {
 		caps := t.capturesOf(call)
-		t.p("%s << fn %s() {", t.fn.deferStack, capList(caps))
+		// through a variable: V 0.5.3 frees a closure literal pushed
+		// straight into an array at the end of its scope
+		dc := t.tmp("dc")
+		t.p("%s := fn %s() {", dc, capList(caps))
 		t.p("\t%s", callStr)
 		t.p("}")
+		t.p("%s << %s", t.fn.deferStack, dc)
 		return
 	}
 	t.p("defer {")
