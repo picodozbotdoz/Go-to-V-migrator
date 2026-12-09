@@ -7,7 +7,31 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 )
+
+type S struct{ n int }
+
+func (s *S) inc() int { s.n++; return s.n }
+
+func newS() *S {
+	var s S
+	f := s.inc
+	f()
+	return &s
+}
+
+func put(b *strings.Builder) {
+	if b != nil {
+		b.WriteString("put")
+	}
+}
+
+type CE struct{ Code int }
+
+func (c CE) Error() string { return c.String() }
+
+func (c CE) String() string { return fmt.Sprint("code:", c.Code) }
 
 type R struct {
 	n   int
@@ -94,4 +118,11 @@ func main() {
 	m := M{"a": &one}
 	d := cl(m)
 	fmt.Println(*m["a"], *d["a"])
+	fmt.Println(newS().n)
+	var sb strings.Builder
+	put(&sb)
+	put(nil)
+	fmt.Println(sb.String())
+	var e error = CE{3}
+	fmt.Println(e.Error(), e)
 }

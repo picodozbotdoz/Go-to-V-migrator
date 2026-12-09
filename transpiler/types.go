@@ -289,6 +289,14 @@ func (t *pkgT) anonType(tt types.Type) string {
 	t.ind = 0
 	switch u := tt.(type) {
 	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if t.prog.mentionsPruned(u.Field(i).Type()) {
+				// only pruned code uses it (V 0.5.3 checks every struct)
+				t.out = saved
+				t.ind = savedInd
+				return name
+			}
+		}
 		t.p("pub struct %s {", name) // pub: generic go2v helpers may be instantiated with it
 		t.emitStructFields(u)
 		t.p("}")

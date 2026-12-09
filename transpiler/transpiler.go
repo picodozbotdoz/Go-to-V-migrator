@@ -676,7 +676,12 @@ func vFileName(name string) string {
 
 var vSpecialSuffixes = []string{"native", "nix", "bsd", "default", "darwin", "macos", "ios", "windows",
 	"freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "android", "termux", "serenity", "qnx",
-	"plan9", "vinix", "haiku", "emscripten", "js", "wasm"}
+	"plan9", "vinix", "haiku", "emscripten", "js", "wasm",
+	// V 0.5.3 arch suffixes (cpu_x86.go is amd64 code in Go, 32-bit x86 in V)
+	"amd64", "x64", "x86_64", "arm64", "aarch64", "x86", "i386", "i486", "i586", "i686", "x32",
+	"x86_32", "ia32", "arm32", "aarch32", "arm", "armv7", "armv7l", "rv32", "riscv32", "rv64",
+	"riscv", "riscv64", "ppc", "ppc32", "powerpc", "ppc64", "ppc64le", "s390x", "loongarch64",
+	"sparc64", "wasm32"}
 
 func (t *pkgT) warn(n ast.Node, format string, args ...any) {
 	pos := ""
@@ -2142,6 +2147,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		t.p("")
 		return
 	}
+	bodyStart := t.out.Len()
 	t.ind++
 	ctx := &funcCtx{sig: sig, result: isResultSig(sig)}
 	t.fn = ctx
@@ -2189,6 +2195,26 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.ind--
 	t.p("}")
 	t.p("")
+	if name == "msg" && sig.Recv() != nil && len(d.Recv.List) > 0 && len(d.Recv.List[0].Names) > 0 && !strings.Contains(recvBase, "[") {
+		// V 0.5.3 reports `ce.str()` inside msg() as a recursive str()
+		// call: call str()'s body function directly
+		if rn, ok := derefType(sig.Recv().Type()).(*types.Named); ok {
+			for i := 0; i < rn.NumMethods(); i++ {
+				if m := rn.Method(i); isStringMethod(m) {
+					if _, ptr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); ptr {
+						break
+					}
+					rv := t.objName(t.info.Defs[d.Recv.List[0].Names[0]])
+					fname := "go2v_strb_" + strings.ToLower(mangle(strings.TrimPrefix(recvBase, "&")))
+					body := t.out.Bytes()[bodyStart:]
+					nb := strings.ReplaceAll(string(body), " "+rv+".str()", " "+fname+"("+rv+")")
+					t.out.Truncate(bodyStart)
+					t.out.WriteString(nb)
+					break
+				}
+			}
+		}
+	}
 	if sig.Recv() != nil && (name == "str" || strings.HasPrefix(name, "go2v_strb_")) && isStringMethod(obj) {
 		// marks implementers of String-only interfaces (see stringerOnly)
 		mrecv := "_ " + recvBase

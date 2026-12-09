@@ -964,7 +964,7 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				}
 			}
 		}
-		if sel.Kind() == types.MethodVal && !isCallee && t.derefdIdent(x.X) && isPlainIdent(recv) {
+		if sel.Kind() == types.MethodVal && !isCallee && isPlainIdent(recv) && (t.derefdIdent(x.X) || t.ptrMethodOnLocal(sel, x.X)) {
 			// V 0.5.3: a method value on a `mut r T` param "cannot escape
 			// its call site" (r may live on the stack); bind the pointer
 			return "(&" + recv + ")." + t.objName(sel.Obj())
@@ -1370,6 +1370,11 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	op := "!="
 	if eq {
 		op = "=="
+	}
+	if _, isPtr := tt.Underlying().(*types.Pointer); isPtr && t.derefdIdent(e) && isPlainIdent(s) {
+		// a `mut buf T` param (V 0.5.3: no nil compare of a non-pointer,
+		// strings.Builder is an array)
+		return "voidptr(&" + s + ") " + op + " unsafe { nil }"
 	}
 	if _, ok := t.isPMap(tt); ok {
 		if eq {
@@ -3632,6 +3637,31 @@ func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []str
 	}
 	ind := strings.Repeat("\t", t.ind)
 	return "fn " + capList(caps) + gen + " (" + params + ")" + res + " {\n" + ind + "\t" + call + "\n" + ind + "}"
+}
+
+// ptrMethodOnLocal: a pointer-receiver method value on a struct variable
+// (Go takes its address implicitly).
+func (t *pkgT) ptrMethodOnLocal(sel *types.Selection, x ast.Expr) bool {
+	id, ok := ast.Unparen(x).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	v, ok := t.info.Uses[id].(*types.Var)
+	if !ok || v.Parent() == nil || v.Parent() == v.Pkg().Scope() {
+		return false // (not package vars: V globals)
+	}
+	if _, isPtr := v.Type().Underlying().(*types.Pointer); isPtr {
+		return false
+	}
+	if _, isSt := v.Type().Underlying().(*types.Struct); !isSt {
+		return false
+	}
+	m, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return false
+	}
+	_, ptrRecv := m.Type().(*types.Signature).Recv().Type().(*types.Pointer)
+	return ptrRecv
 }
 
 // isModName reports whether nm is the import name of a module that a
