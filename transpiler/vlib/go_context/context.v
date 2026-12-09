@@ -127,7 +127,7 @@ pub fn (mut c Ctx) err_() ! {
 }
 
 fn key_eq(a go2v.Any, b go2v.Any) bool {
-	return go2v.any_tix(a) == go2v.any_tix(b) && a == b
+	return go2v.any_key_eq(a, b)
 }
 
 pub fn (mut c Ctx) value(key go2v.Any) go2v.Any {

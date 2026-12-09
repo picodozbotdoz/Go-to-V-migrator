@@ -1324,7 +1324,7 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 		t.emitTupleAssignErrV(vals, rhs, define, pos)
 		return
 	}
-	if define && t.inGenLitFunc(as) {
+	if false && define && t.inGenLitFunc(as) { // upstream bug 20 is fixed in V 0.5.3
 		// V bug: a closure capturing a variable whose declaration
 		// propagates (`q := f()!`) re-checks that expression inside the
 		// closure when the generic function is instantiated. Declare first.

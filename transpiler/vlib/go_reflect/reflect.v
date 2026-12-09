@@ -1015,7 +1015,7 @@ pub fn (v Value) is_zero() bool {
 			return v.int_() == 0
 		}
 		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr {
-			return v.uint() == 0
+			return v.uint_() == 0
 		}
 		k_float32, k_float64 {
 			return v.float() == 0
@@ -1075,7 +1075,7 @@ pub fn (v Value) int_() i64 {
 	}
 }
 
-pub fn (v Value) uint() u64 {
+pub fn (v Value) uint_() u64 {
 	v.must_valid('Uint')
 	match v.typ.kind {
 		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr {
@@ -1747,7 +1747,7 @@ pub fn (v Value) convert(t Type) Value {
 fn (v Value) as_i64() i64 {
 	match v.typ.kind {
 		k_float32, k_float64 { return i64(v.float()) }
-		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return i64(v.uint()) }
+		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return i64(v.uint_()) }
 		else { return v.int_() }
 	}
 }
@@ -1755,7 +1755,7 @@ fn (v Value) as_i64() i64 {
 fn (v Value) as_f64() f64 {
 	match v.typ.kind {
 		k_float32, k_float64 { return v.float() }
-		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return f64(v.uint()) }
+		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return f64(v.uint_()) }
 		else { return f64(v.int_()) }
 	}
 }

@@ -270,7 +270,7 @@ func (t *pkgT) analyzeErrors() {
 		return r
 	}
 	for _, c := range cands {
-		if inGenLit(c) {
+		if false && inGenLit(c) { // upstream bug 04 is fixed in V 0.5.3
 			continue
 		}
 		if namedRes[c.errObj] && hasReturn(c.ifs.Body) && !t.isPropagateOnly(c.ifs.Body, c.errObj) {

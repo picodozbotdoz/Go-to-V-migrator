@@ -624,6 +624,12 @@ func (t *pkgT) ifaceEqHelper(it types.Type) string {
 			if !types.Implements(nt, iface) {
 				cond = t.ifaceTest("a", it, types.NewPointer(nt))
 			}
+			if pp == "" {
+				// any: never V's == on the interface (V 0.5.3 emits broken C
+				// for it once a map or generic instance was boxed in any)
+				ptrCases.WriteString("\tif " + cond + " {\n\t\treturn go2v.iface_id(a) == go2v.iface_id(b)\n\t}\n")
+				continue
+			}
 			ptrCases.WriteString("\tif " + cond + " {\n\t\treturn " + pp + "(a) == " + pp + "(b)\n\t}\n")
 			continue
 		}
@@ -704,4 +710,34 @@ func implementsV(t types.Type, it *types.Interface) bool {
 		}
 	}
 	return true
+}
+
+// regAnyEqs registers Go == for this package's comparable types boxed as
+// any by value (go2v.any_key_eq, used for context keys): V's own == on an
+// interface breaks in C once a map or generic instance was boxed into it.
+func (t *pkgT) regAnyEqs() {
+	anyT := types.NewInterfaceType(nil, nil)
+	sc := t.pkg.Scope()
+	for _, n := range sc.Names() {
+		tn, ok := sc.Lookup(n).(*types.TypeName)
+		if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) {
+			continue
+		}
+		named, ok := tn.Type().(*types.Named)
+		if !ok || named.TypeParams().Len() > 0 || t.prog.boxedTypes()[tn]&1 == 0 {
+			continue
+		}
+		switch u := named.Underlying().(type) {
+		case *types.Basic:
+		case *types.Struct:
+			if !goComparableStruct(u, 0) {
+				continue
+			}
+		default:
+			continue
+		}
+		vt := t.vType(named)
+		t.imports["go2v"] = true
+		t.addHelper("aeq_"+vt, "const go2v_aeq_"+strings.ToLower(mangle(vt))+" = go2v.reg_any_eq(go2v.iface_typ(go2v.Any("+t.zeroValue(named)+")), fn (a go2v.Any, b go2v.Any) bool {\n\treturn "+t.ifaceExtract("a", anyT, named)+" == "+t.ifaceExtract("b", anyT, named)+"\n})\n")
+	}
 }

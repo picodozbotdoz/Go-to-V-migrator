@@ -54,6 +54,9 @@ func (t *pkgT) partialWrap(sig *types.Signature, vs []string, err string) string
 		}
 		boxed = append(boxed, "go2v.pany("+v+")")
 	}
+	if isIdentLike(err) && strings.Contains(err, ".") {
+		err = "IError(" + err + ")" // V 0.5.3 keeps a stale narrowing of an error field
+	}
 	return "go2v.partial([" + strings.Join(boxed, ", ") + "], " + err + ")"
 }
 

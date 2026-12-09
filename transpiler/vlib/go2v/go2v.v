@@ -4594,3 +4594,87 @@ fn go2v_keep_shim_casts() {
 }
 
 const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)
+
+// any_key_eq is Go's == on two any values used as keys (context.Value).
+// V's own == on an interface emits broken C (V 0.5.3) once a map or a
+// generic struct instance was boxed into it, so this never uses it: each
+// translated package registers == for its comparable types (reg_any_eq,
+// keyed by the raw dynamic type tag), builtins compare typed here, and
+// anything else (pointers, uncomparable values) by identity.
+pub fn any_key_eq(a Any, b Any) bool {
+	ty := iface_typ(a)
+	if ty != iface_typ(b) {
+		return false
+	}
+	if ikey(a) == ikey(b) {
+		return true
+	}
+	if is_ptrbox_typ(ty) {
+		return iface_id(a) == iface_id(b)
+	}
+	f := find_any_eq(ty) or { return false }
+	return f(a, b)
+}
+
+__global aeq_typ [4096]u32
+__global aeq_fn [4096]fn (Any, Any) bool
+
+// reg_any_eq registers Go == for values of dynamic type tag t (a plain C
+// table: consts, which register, run before V __global initializers).
+pub fn reg_any_eq(t u32, f fn (Any, Any) bool) bool {
+	mut i := int(t & 4095)
+	for _ in 0 .. 4096 {
+		if aeq_typ[i] == 0 || aeq_typ[i] == t {
+			aeq_typ[i] = t
+			aeq_fn[i] = f
+			return true
+		}
+		i = (i + 1) & 4095
+	}
+	return false
+}
+
+fn find_any_eq(t u32) ?fn (Any, Any) bool {
+	mut i := int(t & 4095)
+	for {
+		v := aeq_typ[i]
+		if v == t {
+			return aeq_fn[i]
+		}
+		if v == 0 {
+			return none
+		}
+		i = (i + 1) & 4095
+	}
+	return none
+}
+
+const go2v_aeq_builtins = reg_builtin_eqs()
+
+fn reg_builtin_eqs() bool {
+	reg_any_eq(iface_typ(Any('')), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[string](ikey(a))).v } == unsafe { (&Cell[string](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(0)), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[int](ikey(a))).v } == unsafe { (&Cell[int](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(i64(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[i64](ikey(a))).v } == unsafe { (&Cell[i64](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(u64(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[u64](ikey(a))).v } == unsafe { (&Cell[u64](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(i32(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[i32](ikey(a))).v } == unsafe { (&Cell[i32](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(u8(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[u8](ikey(a))).v } == unsafe { (&Cell[u8](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(false)), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[bool](ikey(a))).v } == unsafe { (&Cell[bool](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(f64(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[f64](ikey(a))).v } == unsafe { (&Cell[f64](ikey(b))).v }
+	})
+	return true
+}

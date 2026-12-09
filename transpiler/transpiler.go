@@ -574,6 +574,9 @@ func (t *pkgT) assemble() *Result {
 		hdr.WriteString("\n")
 		res.Files["0_go2v_generic_types.v"] = hdr.String() + body
 	}
+	if t.prog.byPath["context"] != nil {
+		t.regAnyEqs()
+	}
 	// helpers file
 	if t.rtFnN > 0 {
 		t.hoisted = append(t.hoisted, t.rtDispatcher())
@@ -2169,7 +2172,8 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 		t.p("pub fn (%s) go2v_stringer() {}", mrecv)
 		t.p("")
-		if !strings.Contains(recvBase, "[") && !t.mutRecvMethods[obj] {
+		_, fnRecv := derefType(sig.Recv().Type()).Underlying().(*types.Signature)
+		if !strings.Contains(recvBase, "[") && !t.mutRecvMethods[obj] && !fnRecv {
 			if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
 				t.keepCast("go2v.Stringer", "unsafe { &"+recvBase+"(nil) }")
 			} else {
