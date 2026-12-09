@@ -2271,6 +2271,14 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 					continue
 				}
 			}
+			if strings.HasPrefix(typ, "&go2v.PMap[") {
+				// V 0.5.3 passes &&PMap to a mut-receiver method called on a
+				// `mut m &go2v.PMap[..]` param: go through a local
+				cp := t.copyName(name)
+				parts = append(parts, "mut "+cp+" "+typ)
+				copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", name, cp))
+				continue
+			}
 			parts = append(parts, "mut "+name+" "+typ)
 		default:
 			parts = append(parts, name+" "+typ)

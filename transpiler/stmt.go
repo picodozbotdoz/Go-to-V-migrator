@@ -1578,7 +1578,13 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 			return
 		}
 		t.p("if %s !is none {", e)
-		t.p("\treturn %s", wrapErr(e))
+		re := e
+		if _, sel := ast.Unparen(errE).(*ast.SelectorExpr); sel && !partial {
+			// V 0.5.3 keeps an earlier `if x.f !is none { return }` narrowing
+			// of a field across calls that may set it (bufio.Writer.err)
+			re = "IError(" + e + ")"
+		}
+		t.p("\treturn %s", wrapErr(re))
 		t.p("}")
 		t.p("%s", retVals)
 	}
