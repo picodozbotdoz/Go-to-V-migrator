@@ -2153,7 +2153,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 		t.p("pub fn (%s) go2v_stringer() {}", mrecv)
 		t.p("")
-		if !strings.Contains(recvBase, "[") {
+		if !strings.Contains(recvBase, "[") && !t.mutRecvMethods[obj] {
 			if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
 				t.keepCast("go2v.Stringer", "unsafe { &"+recvBase+"(nil) }")
 			} else {
@@ -2636,6 +2636,10 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 		}
 		if erase && erasableTP(v.Type()) && !(sig.Variadic() && i == sig.Params().Len()-1) {
 			ty = "voidptr" // see erasedTPParam
+		}
+		if strings.HasPrefix(ty, "map[") && strings.Contains(ty, "]&") {
+			// V 0.5.3 misreads a `map[K]&T` parameter of a fn type as &T
+			ty = t.mapAlias(ty)
 		}
 		if i == 0 && mut0 {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param
@@ -3497,4 +3501,15 @@ func (t *pkgT) promotedShimMut(m *types.Func, iface *types.Interface) bool {
 	}
 	t.promShimMut[m] = res
 	return res
+}
+
+// mapAlias names map type mt by a per-module alias (see sigString2).
+func (t *pkgT) mapAlias(mt string) string {
+	name := "Go2vMap" + mangleFn(mt)
+	key := "mapalias_" + name
+	if _, done := t.helpers[key]; !done {
+		t.addHelper(key, "")
+		t.hoisted = append(t.hoisted, "pub type "+name+" = "+mt+"\n")
+	}
+	return name
 }

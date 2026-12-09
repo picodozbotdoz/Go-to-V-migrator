@@ -509,6 +509,11 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 							}
 						}
 					}
+					if ptrIdent && t.derefdIdent(s.Rhs[0]) && val == t.expr(s.Rhs[0]) {
+						// a := p for a `mut p T` param: V 0.5.3 copies the value
+						val = "unsafe { &" + val + " }"
+						skipWrap = true
+					}
 					if !skipWrap {
 						val = "unsafe { " + stripUnsafe(val) + " }" // mutable copy of a pointee
 					}
@@ -1883,16 +1888,8 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			return tmp, t.expr(e) + " = " + tmp
 		}
 		n := t.objName(obj)
-		if t.mut[obj] && !t.assigned[obj] && !t.boxed[obj] {
-			if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
-				if storesThrough(t.info, s.Body, obj) {
-					// V 0.5.3: `*p = v` on a `mut p` loop var writes the
-					// container slot, not the pointee
-					return n, ""
-				}
-				return "mut " + n, "" // mutate the pointee through a mutable reference
-			}
-		}
+		// (pointer values too: in V 0.5.3 a `mut p` loop var is a reference
+		// to the container slot, so `*p = v` and `p == nil` misbehave)
 		if t.mut[obj] {
 			tmp := n + "_"
 			return tmp, "mut " + n + " := " + t.aliasIfRef(tmp, obj.Type())
@@ -2944,7 +2941,8 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 	}
 	if _, isPtr := rt.(*types.Pointer); isPtr {
 		if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil {
-			if v, ok := t.info.Uses[id].(*types.Var); ok && t.isParamOf(v, t.fn.sig) && !t.derefdIdent(r) {
+			if v, ok := t.info.Uses[id].(*types.Var); ok && t.isParamOf(v, t.fn.sig) && (!t.derefdIdent(r) || !multi) {
+				// (a derefd `mut c T` param too: V 0.5.3 says c may be on the stack)
 				// V's escape check rejects returning a pointer param
 				// unless its type is @[heap]
 				if e := t.expr(r); !strings.HasPrefix(e, "unsafe {") {

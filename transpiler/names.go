@@ -22,7 +22,7 @@ var vKeywords = map[string]bool{
 	"union": true, "unsafe": true, "volatile": true, "__global": true, "nil": true,
 	"implements": true, "dump": true, "likely": true, "unlikely": true, "chan": true,
 	"string": true, "it": true, "err": true, "main": false, "voidptr": true, "byte": true,
-	"int": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
+	"int": true, "uint": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
 	"i8": true, "i16": true, "i32": true, "i64": true, "u8": true, "u16": true, "u32": true,
 	"u64": true, "f32": true, "f64": true, "usize": true, "isize": true, "any": true,
 	"thread": true,

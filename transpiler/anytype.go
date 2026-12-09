@@ -140,7 +140,7 @@ func (t *pkgT) ifaceTest(subj string, st, ct types.Type) string {
 			return subj + " is none"
 		}
 		if n := t.nilIface(st); n != "" {
-			return "!(" + subj + " !is " + n + ")"
+			return "(" + subj + " !is " + n + ") == false"
 		}
 		return "false"
 	}

@@ -1067,6 +1067,21 @@ func (t *pkgT) needImportsFor(v string) {
 }
 
 func (t *pkgT) unary(x *ast.UnaryExpr) string {
+	r := t.unary0(x)
+	if x.Op == token.NOT || x.Op == token.SUB || x.Op == token.XOR {
+		if n, ok := types.Unalias(t.typeOf(x)).(*types.Named); ok && n.TypeParams().Len() == 0 && t.info.Types[x].Value == nil {
+			if _, basic := n.Underlying().(*types.Basic); basic {
+				if vt := t.vType(n); !strings.HasPrefix(r, vt+"(") {
+					// V 0.5.3 types !b / -x of an aliased basic as the base type
+					return vt + "(" + r + ")"
+				}
+			}
+		}
+	}
+	return r
+}
+
+func (t *pkgT) unary0(x *ast.UnaryExpr) string {
 	switch x.Op {
 	case token.AND:
 		if t.retAddr[x] {
@@ -1152,6 +1167,19 @@ func (t *pkgT) unary(x *ast.UnaryExpr) string {
 }
 
 func (t *pkgT) binary(x *ast.BinaryExpr) string {
+	r := t.binary0(x)
+	if x.Op == token.LAND || x.Op == token.LOR {
+		if n, ok := types.Unalias(t.typeOf(x)).(*types.Named); ok && n.TypeParams().Len() == 0 && t.info.Types[x].Value == nil {
+			if vt := t.vType(n); vt != "bool" && !strings.HasPrefix(r, vt+"(") {
+				// V 0.5.3 types a && b of an aliased bool as bool
+				return vt + "(" + r + ")"
+			}
+		}
+	}
+	return r
+}
+
+func (t *pkgT) binary0(x *ast.BinaryExpr) string {
 	if tv := t.info.Types[x]; tv.Value != nil {
 		return t.constLit(tv.Value, tv.Type)
 	}
@@ -1359,7 +1387,7 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 		if n := t.nilIface(tt); n != "" {
 			if eq {
 				// not `x is N`: V would treat that as a smart cast of a mut x
-				return "!(" + s + " !is " + n + ")"
+				return "(" + s + " !is " + n + ") == false" // V 0.5.3 smart-casts through !(x !is N)
 			}
 			// (== true: a bare `x !is N` smart-casts a mut x to N in else)
 			return "(" + s + " !is " + n + ") == true"

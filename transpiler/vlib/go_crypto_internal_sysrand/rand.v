@@ -8,8 +8,5 @@ pub fn read(b_ []u8) {
 	if b.len == 0 {
 		return
 	}
-	r := rand.read(b.len) or { panic('crypto/rand: failed to read random data: ${err}') }
-	for i in 0 .. b.len {
-		b[i] = r[i]
-	}
+	rand.read(mut b) or { panic('crypto/rand: failed to read random data: ${err}') }
 }
