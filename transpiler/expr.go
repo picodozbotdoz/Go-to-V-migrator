@@ -256,6 +256,11 @@ func (t *pkgT) valueExpr(e ast.Expr, target types.Type, alias bool) string {
 					}
 				}
 			}
+			if vt == "go2v.Any" && boxNeedsPany(t.vType(st)) {
+				// V 0.5.3 emits broken C for `==` on an interface that a
+				// map or generic instance was boxed into directly
+				return "go2v.pany(" + s + ")"
+			}
 			return vt + "(" + s + ")"
 		}
 	}
@@ -3913,4 +3918,11 @@ func orVal(s string) string {
 		return "(" + s + ")"
 	}
 	return s
+}
+
+// boxNeedsPany reports a V type that must reach go2v.Any through the
+// generic go2v.pany (unnamed maps, generic struct instances).
+func boxNeedsPany(vt string) bool {
+	vt = strings.TrimPrefix(vt, "&")
+	return strings.HasPrefix(vt, "map[") || (strings.Contains(vt, "[") && !strings.HasPrefix(vt, "["))
 }

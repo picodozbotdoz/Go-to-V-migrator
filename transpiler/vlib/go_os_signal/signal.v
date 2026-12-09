@@ -10,9 +10,13 @@ import go_context
 
 const max_sig = 65
 
+struct SigCh {
+	c chan go2v.OsSignal
+}
+
 struct SigReg {
 mut:
-	chans [max_sig][]chan go2v.OsSignal
+	chans [max_sig][]SigCh // (V 0.5.3 pushed a nil into a fixed array's []chan Iface)
 	vals  [max_sig]go2v.OsSignal
 	ok    [max_sig]bool
 }
@@ -28,11 +32,11 @@ fn on_signal(s os.Signal) {
 		return
 	}
 	v := sig_reg.vals[n]
-	for c in sig_reg.chans[n] {
-		select {
-			c <- v {}
-			else {}
-		}
+	cs := sig_reg.chans[n]
+	for sc in cs {
+		// non-blocking send
+		mut sv := v
+		sc.c.try_push(&sv)
 	}
 }
 
@@ -48,8 +52,12 @@ pub fn notify(c chan go2v.OsSignal, sig ...go2v.OsSignal) {
 		if n <= 0 || n >= max_sig {
 			continue
 		}
-		if c !in sig_reg.chans[n] {
-			sig_reg.chans[n] << c
+		if !sig_reg.chans[n].any(it.c == c) {
+			if sig_reg.chans[n].len == 0 {
+				// a zeroed array has element_size 0: V 0.5.3's array_push copies nothing
+				sig_reg.chans[n] = []SigCh{}
+			}
+			sig_reg.chans[n] << SigCh{c}
 		}
 		if !sig_reg.ok[n] {
 			sig_reg.vals[n] = go2v.OsSignal(go_syscall.Signal(n))
@@ -61,7 +69,7 @@ pub fn notify(c chan go2v.OsSignal, sig ...go2v.OsSignal) {
 
 pub fn stop(c chan go2v.OsSignal) {
 	for n in 0 .. max_sig {
-		sig_reg.chans[n] = sig_reg.chans[n].filter(it != c)
+		sig_reg.chans[n] = sig_reg.chans[n].filter(it.c != c)
 	}
 }
 
