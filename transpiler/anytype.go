@@ -741,3 +741,131 @@ func (t *pkgT) regAnyEqs() {
 		t.addHelper("aeq_"+vt, "const go2v_aeq_"+strings.ToLower(mangle(vt))+" = go2v.reg_any_eq(go2v.iface_typ(go2v.Any("+t.zeroValue(named)+")), fn (a go2v.Any, b go2v.Any) bool {\n\treturn "+t.ifaceExtract("a", anyT, named)+" == "+t.ifaceExtract("b", anyT, named)+"\n})\n")
 	}
 }
+
+// structMentionsIface reports whether a struct (through nested struct and
+// array fields) holds an interface. V 0.5.3 lowers == on such a struct
+// inline over every boxed implementer of each interface, recursing through
+// their fields: one `id == other` on jsonrpc2.ID{value any} grew to ~180k
+// cases and OOM-killed picoclaw's build.
+func structMentionsIface(tt types.Type, depth int) bool {
+	if depth > 8 {
+		return false
+	}
+	switch u := tt.Underlying().(type) {
+	case *types.Interface:
+		return true
+	case *types.Array:
+		return structMentionsIface(u.Elem(), depth+1)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if structMentionsIface(u.Field(i).Type(), depth+1) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// structCompare renders Go == / != on struct values that hold interfaces
+// as a field-wise helper (go2v_seq_<T>) using the interface/error helpers.
+func (t *pkgT) structCompare(x *ast.BinaryExpr, lt, rt types.Type) (string, bool) {
+	if lt == nil || rt == nil || !types.Identical(lt, rt) {
+		return "", false
+	}
+	if _, ok := lt.Underlying().(*types.Struct); !ok {
+		return "", false
+	}
+	if _, tp := lt.(*types.TypeParam); tp {
+		return "", false
+	}
+	if !structMentionsIface(lt, 0) || hasTypeParam(lt) {
+		return "", false
+	}
+	name := t.valueEqHelper(lt)
+	if name == "" {
+		return "", false
+	}
+	s := name + "(" + t.valueExpr(x.X, lt, false) + ", " + t.valueExpr(x.Y, lt, false) + ")"
+	if x.Op == token.NEQ {
+		s = "!" + s
+	}
+	return s, true
+}
+
+// valueEq renders Go == of two V values a and b of Go type tt.
+func (t *pkgT) valueEq(tt types.Type, a, b string, depth int) string {
+	switch u := tt.Underlying().(type) {
+	case *types.Interface:
+		if isErrorType(tt) && t.vType(tt) == "IError" {
+			t.imports["go2v"] = true
+			return "go2v.ierr_eq(" + a + ", " + b + ")"
+		}
+		return t.ifaceEqHelper(tt) + "(" + a + ", " + b + ")"
+	case *types.Struct:
+		if depth < 8 && structMentionsIface(tt, 0) {
+			if h := t.valueEqHelper(tt); h != "" {
+				return h + "(" + a + ", " + b + ")"
+			}
+		}
+	case *types.Array:
+		if depth < 8 && structMentionsIface(u.Elem(), 0) {
+			return "go2v_all_eq_" + t.arrEqHelper(u) + "(" + a + ", " + b + ")"
+		}
+	}
+	return "(" + a + " == " + b + ")"
+}
+
+func (t *pkgT) arrEqHelper(u *types.Array) string {
+	m := mangle(t.vType(u))
+	name := "go2v_all_eq_" + m
+	if _, done := t.helpers[name]; done {
+		return m
+	}
+	t.addHelper(name, "")
+	vt := t.vType(u)
+	t.helpers[name] = "fn " + name + "(a " + vt + ", b " + vt + ") bool {\n\tfor i in 0 .. a.len {\n\t\tif !" + t.valueEq(u.Elem(), "a[i]", "b[i]", 1) + " {\n\t\t\treturn false\n\t\t}\n\t}\n\treturn true\n}\n"
+	return m
+}
+
+// valueEqHelper emits go2v_seq_<T> comparing a struct field by field.
+func (t *pkgT) valueEqHelper(tt types.Type) string {
+	st, ok := tt.Underlying().(*types.Struct)
+	if !ok {
+		return ""
+	}
+	vt := t.vType(tt)
+	if vt == "" || strings.HasPrefix(vt, "struct ") {
+		return ""
+	}
+	name := "go2v_seq_" + mangle(vt)
+	if _, done := t.helpers[name]; done {
+		return name
+	}
+	if hasTypeParam(tt) {
+		return ""
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		if hasTypeParam(st.Field(i).Type()) {
+			return ""
+		}
+	}
+	t.addHelper(name, "")
+	var conds []string
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if f.Name() == "_" {
+			continue
+		}
+		fn := t.objName(f)
+		if f.Embedded() {
+			fn = t.embedFieldName(f)
+		}
+		conds = append(conds, t.valueEq(f.Type(), "a."+fn, "b."+fn, 1))
+	}
+	body := "true"
+	if len(conds) > 0 {
+		body = strings.Join(conds, " && ")
+	}
+	t.helpers[name] = "fn " + name + "(a " + vt + ", b " + vt + ") bool {\n\treturn " + body + "\n}\n"
+	return name
+}

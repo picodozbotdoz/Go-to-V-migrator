@@ -1229,6 +1229,9 @@ func (t *pkgT) binary0(x *ast.BinaryExpr) string {
 		if s, ok := t.ifaceCompare(x, lt, rt); ok {
 			return s
 		}
+		if s, ok := t.structCompare(x, lt, rt); ok {
+			return s
+		}
 		if _, tp := lt.(*types.TypeParam); tp && types.Identical(lt, rt) {
 			// Go compares pointers and interfaces by identity
 			t.imports["go2v"] = true
