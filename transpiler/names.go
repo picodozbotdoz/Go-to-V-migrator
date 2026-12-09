@@ -140,12 +140,17 @@ func (t *pkgT) assignPackage() {
 			}
 			// (a non-generic type named like a generic one elsewhere: V
 			// 0.5.3 took constant.List for a generic List[T])
-			if d := t.prog.dupTypeNames[v]; (d > 1 && (hasStringMethod(o) || !isGen && t.prog.genericTypeNames[v]) || d > 2 && go2vTypeNames()[v]) && !shimTypeRefs()[t.vpkg.VMod+"."+v] {
+			if d := t.prog.dupTypeNames[v]; d > 1 && (hasStringMethod(o) || !isGen && t.prog.genericTypeNames[v]) || d > 2 && go2vTypeNames()[v] {
+				orig := v
 				v += "_S"
 				for scope.Lookup(v) != nil {
 					v += "_"
 				}
 				typeRenames.Store(o, v)
+				// hand-written shims name it by its plain name (go_bufio.Reader)
+				if shimTypeRefs()[t.vpkg.VMod+"."+orig] && !isGen {
+					t.addHelper("shimalias:"+orig, "pub type "+orig+" = "+v+"\n")
+				}
 			}
 			for typeUsed[v] {
 				v += "_"
@@ -438,7 +443,9 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			// local types are hoisted to package level
 			base := pascal(id.Name)
 			v := base
-			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil || t.pkgTypeVName(v); i++ {
+			// (nor like a type of another package: V 0.5.3 mixes up a
+			// hoisted generic local type with a same-named type elsewhere)
+			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil || t.pkgTypeVName(v) || t.prog.dupTypeNames[v] > 0; i++ {
 				v = fmt.Sprintf("%s%d", base, i)
 			}
 			t.localTypeUsed[v] = true

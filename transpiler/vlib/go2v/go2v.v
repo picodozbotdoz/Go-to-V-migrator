@@ -8,11 +8,14 @@ import strings
 import os
 import go_syscall
 import rand
-import crypto.rand as crand
 import encoding.base64 as vbase64
 
 // GC settings and GC-collected closures (go2v_gc.h)
-#include "@DIR/go2v_gc.h"
+#flag -I @DIR
+#include <go2v_gc.h>
+$if amd64 && !go2v_v_closures ? {
+	#flag @DIR/gcclo.o
+}
 
 fn C.GC_expand_hp(usize) int
 
@@ -23,7 +26,7 @@ fn C.GC_expand_hp(usize) int
 // goroutine (V's spawn).
 $if linux && amd64 && !tinyc && !go2v_no_gsched ? {
 	#flag @DIR/gsched.o
-	#include "@DIR/go2v_gsched.h"
+	#include <go2v_gsched.h>
 }
 
 fn C.go2v_gspawn(voidptr, voidptr, voidptr, voidptr) int
@@ -3276,9 +3279,28 @@ pub fn (b Go2vPtrBoxBuilder) go2v_stringer() {}
 
 // crypto_rand_read is crypto/rand.Read: fills b from the OS CSPRNG.
 pub fn crypto_rand_read(b []u8) !int {
-	mut bb := unsafe { b }
-	crand.read(mut bb)!
+	os_random(b)!
 	return b.len
+}
+
+#include <sys/random.h>
+
+fn C.getrandom(voidptr, usize, u32) isize
+
+// os_random fills b with getrandom(2) (not V's crypto.rand, whose quoted
+// C header makes V 0.5.3 compile the program as one C unit).
+pub fn os_random(b []u8) ! {
+	mut off := 0
+	for off < b.len {
+		n := C.getrandom(unsafe { &u8(b.data) + off }, usize(b.len - off), 0)
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('getrandom failed')
+		}
+		off += int(n)
+	}
 }
 
 pub struct CryptoRandReader {}

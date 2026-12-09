@@ -964,6 +964,11 @@ func (t *pkgT) selector(x *ast.SelectorExpr) string {
 				}
 			}
 		}
+		if sel.Kind() == types.MethodVal && !isCallee && t.derefdIdent(x.X) && isPlainIdent(recv) {
+			// V 0.5.3: a method value on a `mut r T` param "cannot escape
+			// its call site" (r may live on the stack); bind the pointer
+			return "(&" + recv + ")." + t.objName(sel.Obj())
+		}
 		return recv + "." + t.objName(sel.Obj())
 	}
 	return t.expr(x.X) + "." + safeIdent(snake(x.Sel.Name))
@@ -1352,6 +1357,11 @@ func (t *pkgT) nilCompare(e ast.Expr, eq bool) string {
 	tt := t.typeOf(e)
 	s := t.expr(e)
 	if isErrorType(tt) && t.vType(tt) == "IError" {
+		if !isPlainIdent(s) {
+			// V 0.5.3 narrows a field after `if x.f !is none { return }` to
+			// an empty type; checking a cast keeps the field an IError
+			s = "IError(" + s + ")"
+		}
 		if eq {
 			return s + " is none"
 		}
@@ -3592,6 +3602,19 @@ func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []str
 			t.pre = append(t.pre, "_ = go2v.new_cell["+ta+"](go2v.raw_zero["+ta+"]())")
 		}
 	}
+	// the hoisted fn lands in go2v_helpers.v, which imports every module
+	// of the package: a param named like one of them is rejected there
+	for i, hp := range hps {
+		f := strings.Fields(strings.TrimPrefix(hp, "mut "))
+		if len(f) == 0 {
+			continue
+		}
+		nm := strings.TrimPrefix(f[0], "...")
+		if t.isModName(nm) {
+			hps[i] = strings.Replace(hp, nm, nm+"_imp", 1)
+			body = renameIdent(body, nm, nm+"_imp")
+		}
+	}
 	t.gcloN++
 	name := fmt.Sprintf("go2v_gclo_%d", t.gcloN)
 	gen := "[" + strings.Join(tps, ", ") + "]"
@@ -3609,6 +3632,21 @@ func (t *pkgT) hoistGenericClosure(caps []string, objs []types.Object, tps []str
 	}
 	ind := strings.Repeat("\t", t.ind)
 	return "fn " + capList(caps) + gen + " (" + params + ")" + res + " {\n" + ind + "\t" + call + "\n" + ind + "}"
+}
+
+// isModName reports whether nm is the import name of a module that a
+// helpers file of this program may import (see importsIn).
+func (t *pkgT) isModName(nm string) bool {
+	switch nm {
+	case "strings", "strconv", "math", "os", "go2v":
+		return true
+	}
+	for _, pk := range t.prog.Pkgs {
+		if m := pk.VMod; m[strings.LastIndexByte(m, '.')+1:] == nm {
+			return true
+		}
+	}
+	return false
 }
 
 // isStringOrBytes reports a (non-generic) string or []byte type.
@@ -3844,6 +3882,9 @@ func (t *pkgT) promotedFromShim(sel *types.Selection) bool {
 	rn, ok := derefType(m.Type().(*types.Signature).Recv().Type()).(*types.Named)
 	if !ok || types.IsInterface(rn) {
 		return false
+	}
+	if bn, ok := derefType(sel.Recv()).(*types.Named); ok && bn.Obj().Pkg() != nil && !t.isTranslated(bn.Obj().Pkg().Path()) {
+		return false // a shim type (net.UDPConn) flattens its own embeds
 	}
 	_, isStruct := rn.Underlying().(*types.Struct)
 	return isStruct

@@ -2604,8 +2604,10 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 				rt = t.vType(u)
 			}
 		}
-		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.inSigType > 0 && !t.ifaceSig {
-			// V cannot parse a fn type returning an inline fn type
+		if _, isFn := r.At(i).Type().(*types.Signature); isFn && (t.inSigType > 0 || n > 1) && !t.ifaceSig {
+			// V cannot parse a fn type returning an inline fn type (and
+			// V 0.5.3 does not match the alias against the inline spelling
+			// of a func literal's multi-return)
 			rt = t.elemType(r.At(i).Type())
 		}
 		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.ifaceSig {

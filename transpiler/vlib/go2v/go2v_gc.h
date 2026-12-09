@@ -14,7 +14,7 @@
 // valid displacement, heap pages executable) keeps the object and its
 // context alive exactly as long as the function value is reachable.
 // Define GO2V_V_CLOSURES (-cflags -DGO2V_V_CLOSURES) to keep V's closures.
-#if defined(_VGCBOEHM)
+#if defined(_VGCBOEHM) || defined(CUSTOM_DEFINE_gcboehm)
 
 // Free-space divisor. V's main sets 1 (collect rarely); 2 trades ~10% more
 // GC CPU for a much smaller heap on long-running servers (picoclaw gateway
@@ -23,53 +23,45 @@
 #ifndef GO2V_GC_DIVISOR
 #define GO2V_GC_DIVISOR 2
 #endif
-#define GC_set_free_space_divisor(x) GC_set_free_space_divisor(GO2V_GC_DIVISOR)
+// V 0.5.3 includes this header before its own GC prototypes: the argument
+// is pasted so `size_t` (the prototype) stays and V's `1` becomes ours
+#define GO2V_FSD_size_t size_t
+#define GO2V_FSD_1 GO2V_GC_DIVISOR
+#define GC_set_free_space_divisor(x) GC_set_free_space_divisor(GO2V_FSD_##x)
 
 #if defined(__x86_64__) && !defined(GO2V_V_CLOSURES)
 
 // closures run from GC objects: V's main sets 0 before GC_INIT
-#define GC_set_pages_executable(x) GC_set_pages_executable(1)
+#define GO2V_PE_int int
+#define GO2V_PE_0 1
+#define GO2V_PE_1 1
+#define GC_set_pages_executable(x) GC_set_pages_executable(GO2V_PE_##x)
 
 // Every call of V's closure_create_with_data goes to go2v_gc_closure_create;
-// V's own definition (its first parameter starts with the token `voidptr`)
-// is renamed to builtin__closure__closure_create_with_data_v. The probe
-// pastes the first token of the first argument: call sites pass a plain
-// function name there.
+// V's own definition and prototype (first parameter `void* func`) keep
+// their name. Call sites pass a function name or `(void*)name`: a leading
+// paren is probed first (pasting onto `(` is invalid), then the first token.
 #define GO2V_CAT_(a, b) a##b
 #define GO2V_CAT(a, b) GO2V_CAT_(a, b)
 #define GO2V_PICK_(x, n, ...) n
 #define GO2V_PICK(...) GO2V_PICK_(__VA_ARGS__, 0, ~)
+#define GO2V_PAREN_PROBE(...) ~, 1,
+#define GO2V_PROBE_void ~, 1,
 #define GO2V_PROBE_voidptr ~, 1,
-#define GO2V_CC_1 builtin__closure__closure_create_with_data_v
+#define GO2V_CCP_1(f) 0
+#define GO2V_CCP_0(f) GO2V_PICK(GO2V_CAT(GO2V_PROBE_, f))
+#define GO2V_CC_SEL(f) GO2V_CAT(GO2V_CCP_, GO2V_PICK(GO2V_PAREN_PROBE f))(f)
+#define GO2V_CC_1 closure__closure_create_with_data
 #define GO2V_CC_0 go2v_gc_closure_create
-#define builtin__closure__closure_create_with_data(f, d, o) \
-	GO2V_CAT(GO2V_CC_, GO2V_PICK(GO2V_CAT(GO2V_PROBE_, f)))(f, d, o)
+#define closure__closure_create_with_data(f, d, o) \
+	GO2V_CAT(GO2V_CC_, GO2V_CC_SEL(f))(f, d, o)
 
 // sets up V's closure_get_data thunk, which the closure bodies call
-void builtin__closure__closure_ensure_initialized(void);
+void closure__closure_ensure_initialized(void);
 
-static void *go2v_gc_closure_create(void *func, void *data, _Bool owns_data) {
-	static volatile int inited;
-	(void)owns_data;
-	if (!inited) {
-		builtin__closure__closure_ensure_initialized();
-		// V's libgc runs without all-interior-pointers: make a pointer to
-		// the trampoline (offset 16) keep its object alive
-		GC_register_displacement(16);
-		inited = 1;
-	}
-	unsigned char *o = (unsigned char *)GC_malloc(32);
-	((void **)o)[0] = data;
-	((void **)o)[1] = func;
-	unsigned char *c = o + 16;
-	// movq xmm15, QWORD PTR [rip-25]   (rip = o+25 -> o+0: the context)
-	// jmp QWORD PTR [rip-23]           (rip = o+31 -> o+8: the function)
-	// int3
-	static const unsigned char code[16] = {0xF3, 0x44, 0x0F, 0x7E, 0x3D, 0xE7, 0xFF, 0xFF, 0xFF,
-		0xFF, 0x25, 0xE9, 0xFF, 0xFF, 0xFF, 0xCC};
-	__builtin_memcpy(c, code, 16);
-	return c;
-}
+// defined in gcclo.c: V 0.5.3 splits the program C (-parallel-cc) only
+// when the native headers hold no definitions with static storage
+void *go2v_gc_closure_create(void *func, void *data, _Bool owns_data);
 
 #endif
 #endif

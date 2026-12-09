@@ -720,7 +720,7 @@ func (t *pkgT) regAnyEqs() {
 	sc := t.pkg.Scope()
 	for _, n := range sc.Names() {
 		tn, ok := sc.Lookup(n).(*types.TypeName)
-		if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) {
+		if !ok || tn.IsAlias() || types.IsInterface(tn.Type()) || skipFuncs[t.pkg.Path()+"."+n] {
 			continue
 		}
 		named, ok := tn.Type().(*types.Named)

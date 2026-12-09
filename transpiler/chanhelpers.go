@@ -16,6 +16,9 @@ func (t *pkgT) sendValue(e ast.Expr, ch ast.Expr) string {
 	if ct, ok := t.typeOf(ch).Underlying().(*types.Chan); ok && types.IsInterface(ct.Elem()) && !types.Identical(ct.Elem(), t.typeOf(e)) {
 		return t.valueExpr(e, ct.Elem(), false) // boxed into the element interface
 	}
+	if ct, ok := t.typeOf(ch).Underlying().(*types.Chan); ok && t.info.Types[e].IsNil() {
+		return "(" + t.valueExpr(e, ct.Elem(), false) + ")" // typed nil
+	}
 	if t.derefdIdent(e) {
 		// a *T param rendered `mut p T`: send its address
 		return "unsafe { &" + t.expr(e) + " }"

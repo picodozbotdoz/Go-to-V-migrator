@@ -519,11 +519,29 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 						val = "unsafe { " + stripUnsafe(val) + " }" // mutable copy of a pointee
 					}
 				}
-				if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") && !strings.Contains(val, " or {") && !strings.HasSuffix(val, "!") {
+				if _, isPtr := obj.Type().Underlying().(*types.Pointer); (isPtr || isMapType(obj.Type())) && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") && !strings.Contains(val, " or {") && !strings.HasSuffix(val, "!") {
 					wrap := false
 					switch r := ast.Unparen(s.Rhs[0]).(type) {
 					case *ast.CallExpr:
-						_, wrap = ast.Unparen(r.Fun).(*ast.SelectorExpr)
+						if isMapType(obj.Type()) {
+							// V 0.5.3: a map returned by a generic call over an
+							// immutable map param "aliases mutable data"
+							fe := ast.Unparen(r.Fun)
+							if ix, ok := fe.(*ast.IndexExpr); ok {
+								fe = ix.X
+							} else if ix, ok := fe.(*ast.IndexListExpr); ok {
+								fe = ix.X
+							}
+							if id := selIdent(fe); id != nil {
+								_, wrap = t.info.Instances[id]
+							}
+							break
+						}
+						// (method calls only: V 0.5.3 miscompiles a package
+						// call with an interface cast inside unsafe {})
+						if sel, ok := ast.Unparen(r.Fun).(*ast.SelectorExpr); ok {
+							_, wrap = t.info.Selections[sel]
+						}
 					case *ast.IndexExpr:
 						wrap = isMapType(t.typeOf(r.X))
 					}
@@ -1583,11 +1601,16 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 			t.p("%s", retVals)
 			return
 		}
-		t.p("if %s !is none {", e)
+		if isPlainIdent(e) {
+			t.p("if %s !is none {", e)
+		} else {
+			t.p("if IError(%s) !is none {", e) // (see nilCompare)
+		}
 		re := e
-		if _, sel := ast.Unparen(errE).(*ast.SelectorExpr); sel && !partial {
+		if !partial {
 			// V 0.5.3 keeps an earlier `if x.f !is none { return }` narrowing
-			// of a field across calls that may set it (bufio.Writer.err)
+			// of a field across calls that may set it (bufio.Writer.err),
+			// and inside `if err is none {` takes err for a none value
 			re = "IError(" + e + ")"
 		}
 		t.p("\treturn %s", wrapErr(re))
@@ -2573,7 +2596,10 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	// evaluate arguments now, as Go does, by binding them to temporaries
 	nc := *call
 	nc.Args = make([]ast.Expr, len(call.Args))
-	sig, _ := t.info.Types[call.Fun].Type.(*types.Signature)
+	var sig *types.Signature
+	if ft := t.info.Types[call.Fun].Type; ft != nil {
+		sig, _ = ft.Underlying().(*types.Signature) // (also a named func type)
+	}
 	if inner, ok := ast.Unparen(call.Fun).(*ast.CallExpr); ok {
 		// defer f(x)(): Go evaluates f(x) now and defers only the call of
 		// the function it returns
@@ -2826,7 +2852,15 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			if lhs == nil {
 				head = "_ := <-" + cs + " {"
 			} else {
-				head = t.lhsName(lhs[0], tok == token.DEFINE) + " " + tok.String() + " <-" + cs + " {"
+				ln := t.lhsName(lhs[0], tok == token.DEFINE)
+				if tok == token.DEFINE && strings.HasPrefix(ln, "mut ") {
+					// V 0.5.3 drops `mut` on a select key: bind a temp
+					tmp := t.tmp("sv")
+					head = tmp + " := <-" + cs + " {"
+					armPre = ln + " := " + tmp
+				} else {
+					head = ln + " " + tok.String() + " <-" + cs + " {"
+				}
 			}
 		}
 		arms = append(arms, selArm{cc, head, armPre})
