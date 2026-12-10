@@ -707,7 +707,11 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 			vt := t.vType(types.Typ[k])
 			// explicit `as` (not the smart-cast `${k}`): V 0.5.3's markused
 			// treats str() on a smart-cast Any as reaching every boxed type.
-			cases = append(cases, "\tif k is "+vt+" {\n\t\treturn '"+strings.ToLower(vt)+"\\x1e' + (k as "+vt+").str()\n\t}\n")
+			conv := "(k as " + vt + ").str()"
+			if vt == "string" {
+				conv = "(k as string)" // V 0.5.3: .str() on an `as string` cast reads a bogus box flag
+			}
+			cases = append(cases, "\tif k is "+vt+" {\n\t\treturn '"+strings.ToLower(vt)+"\\x1e' + "+conv+"\n\t}\n")
 		}
 	} else {
 		implementers, ptrs := t.implementerTypes(iface)
