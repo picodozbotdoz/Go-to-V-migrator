@@ -244,6 +244,11 @@ func (t *pkgT) pmapArgs(m *types.Map) string {
 // fixedArgAlias names a fixed-array type argument: V does not parse
 // `f[K, [9]T](...)` as a generic call.
 func (t *pkgT) fixedArgAlias(et string) string {
+	if strings.HasPrefix(et, "chan ") && strings.Contains(et, "[") {
+		name := "Go2vChan" + mangleFn(et[5:])
+		t.addHelper("chanalias_"+name, "pub type "+name+" = "+et+"\n")
+		return name
+	}
 	if !strings.HasPrefix(et, "[") || !fixedArrRe.MatchString(et) {
 		return et
 	}
@@ -643,8 +648,13 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 				// identity, as Go compares them
 				parts = append(parts, "'${voidptr(k."+t.objName(f)+")}'+'\\x1f'")
 				continue
+			case *types.Basic:
+				parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
+				continue
 			}
-			parts = append(parts, "'${k."+t.objName(f)+"}'+'\\x1f'")
+			// not '${k.f}': V 0.5.3 expands the auto str() of the field's
+			// whole type graph (reflect.Value: >16 GB in markused)
+			parts = append(parts, "go2v.mkey(k."+t.objName(f)+")+'\\x1f'")
 		}
 		// content-key prefix: same-named types from different packages must
 		// not produce equal keys, so foreign implementers carry their full
@@ -695,7 +705,13 @@ func (t *pkgT) ifaceKeyHelper(tt types.Type) string {
 		// collide with named implementers (pascal-cased in V).
 		for _, k := range keyBasicKinds {
 			vt := t.vType(types.Typ[k])
-			cases = append(cases, "\tif k is "+vt+" {\n\t\treturn '"+strings.ToLower(vt)+"\\x1e${k}'\n\t}\n")
+			// explicit `as` (not the smart-cast `${k}`): V 0.5.3's markused
+			// treats str() on a smart-cast Any as reaching every boxed type.
+			conv := "(k as " + vt + ").str()"
+			if vt == "string" {
+				conv = "(k as string)" // V 0.5.3: .str() on an `as string` cast reads a bogus box flag
+			}
+			cases = append(cases, "\tif k is "+vt+" {\n\t\treturn '"+strings.ToLower(vt)+"\\x1e' + "+conv+"\n\t}\n")
 		}
 	} else {
 		implementers, ptrs := t.implementerTypes(iface)

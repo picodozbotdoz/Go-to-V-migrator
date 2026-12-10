@@ -49,6 +49,7 @@ type pkgT struct {
 	imports         map[string]bool // V imports of the current file
 	helpers         map[string]string
 	helperNm        []string
+	keepCasts       []string                // see keepCast
 	hoisted         []string                // hoisted local type declarations
 	rtFnN           int                     // lifted descriptor fns (liftRTFn)
 	rtFields        []string                // descriptor field of each lifted fn
@@ -84,7 +85,6 @@ type pkgT struct {
 	fileImps       map[*ast.File][]string
 	mutRecvMethods map[*types.Func]bool
 	patterns       map[ast.Stmt]*errPattern
-	genLitRanges   []posRange
 	ifaceSig       bool // rendering an interface method signature
 	hoistingTP     bool // valueExpr: rendering a type-param call to hoist // generic funcs holding closures (V checker bugs)
 	swBreak        string
@@ -207,6 +207,34 @@ func TranspileDir(dir string) (*Result, error) {
 	}
 	prog.markRefMaps()
 	ts := map[*Package]*pkgT{}
+	// V 0.5.3 qualifies the concrete type of an interface boxing against the
+	// wrong module when another module has a type of the same name, adding
+	// that type to the interface's dispatch: a str() dispatch then expands its
+	// implicit printer (go/ast.Package beside go/types.Package blew cgen past
+	// 10 GB). Types with a String method get a program-unique V name.
+	typeNameCount := map[string]int{}
+	genericTypeNames := map[string]bool{}
+	for _, pk := range prog.Pkgs {
+		if pk.Mode == modeTranslate {
+			for _, nm := range pk.Types.Scope().Names() {
+				if tn, ok := pk.Types.Scope().Lookup(nm).(*types.TypeName); ok {
+					typeNameCount[pascal(nm)]++
+					if n, ok := tn.Type().(*types.Named); ok && n.TypeParams().Len() > 0 {
+						genericTypeNames[pascal(nm)] = true
+					}
+				}
+			}
+		}
+	}
+	// go2v's own exported types collide the same way (a main `File`
+	// interface was taken for go2v.File): count them as a second package
+	for n := range go2vTypeNames() {
+		if typeNameCount[n] > 0 {
+			typeNameCount[n] += 2
+		}
+	}
+	prog.dupTypeNames = typeNameCount
+	prog.genericTypeNames = genericTypeNames
 	for _, pk := range prog.Pkgs {
 		if pk.Mode == modeTranslate {
 			ts[pk] = newPkgT(prog, pk)
@@ -557,6 +585,9 @@ func (t *pkgT) assemble() *Result {
 		hdr.WriteString("\n")
 		res.Files["0_go2v_generic_types.v"] = hdr.String() + body
 	}
+	if t.prog.byPath["context"] != nil {
+		t.regAnyEqs()
+	}
 	// helpers file
 	if t.rtFnN > 0 {
 		t.hoisted = append(t.hoisted, t.rtDispatcher())
@@ -645,7 +676,12 @@ func vFileName(name string) string {
 
 var vSpecialSuffixes = []string{"native", "nix", "bsd", "default", "darwin", "macos", "ios", "windows",
 	"freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "android", "termux", "serenity", "qnx",
-	"plan9", "vinix", "haiku", "emscripten", "js", "wasm"}
+	"plan9", "vinix", "haiku", "emscripten", "js", "wasm",
+	// V 0.5.3 arch suffixes (cpu_x86.go is amd64 code in Go, 32-bit x86 in V)
+	"amd64", "x64", "x86_64", "arm64", "aarch64", "x86", "i386", "i486", "i586", "i686", "x32",
+	"x86_32", "ia32", "arm32", "aarch32", "arm", "armv7", "armv7l", "rv32", "riscv32", "rv64",
+	"riscv", "riscv64", "ppc", "ppc32", "powerpc", "ppc64", "ppc64le", "s390x", "loongarch64",
+	"sparc64", "wasm32"}
 
 func (t *pkgT) warn(n ast.Node, format string, args ...any) {
 	pos := ""
@@ -676,10 +712,10 @@ func stmtStartFix(s string) string {
 }
 
 func (t *pkgT) p(format string, args ...any) {
-	line := stmtStartFix(fmt.Sprintf(format, args...))
+	line := flattenUnsafe(stmtStartFix(fmt.Sprintf(format, args...)))
 	for _, pre := range t.pre {
 		t.out.WriteString(strings.Repeat("\t", t.ind))
-		t.out.WriteString(stmtStartFix(pre))
+		t.out.WriteString(flattenUnsafe(stmtStartFix(pre)))
 		t.out.WriteString("\n")
 	}
 	t.pre = nil
@@ -695,6 +731,21 @@ func (t *pkgT) p(format string, args ...any) {
 	t.out.WriteString(strings.Repeat("\t", t.ind))
 	t.out.WriteString(line)
 	t.out.WriteString("\n")
+}
+
+// keepCast records an explicit cast of a value to interface iface in a
+// never-called function that a const references: V 0.5.3 dispatches an
+// interface's methods only to types that some reachable code casts to it,
+// so go2v's own dynamic checks (`a is go2v.Stringer`, then `as`) would
+// panic with "interface method not implemented" for other types.
+func (t *pkgT) keepCast(iface, v string) {
+	t.imports["go2v"] = true
+	t.keepCasts = append(t.keepCasts, "\t_ = "+iface+"("+v+")")
+	code := "fn go2v_keep_casts() {\n" + strings.Join(t.keepCasts, "\n") + "\n}\n\nconst go2v_keep_casts_ref = voidptr(go2v_keep_casts)\n"
+	if _, ok := t.helpers["keepcasts"]; !ok {
+		t.addHelper("keepcasts", code)
+	}
+	t.helpers["keepcasts"] = code
 }
 
 func (t *pkgT) addHelper(key, code string) {
@@ -1062,7 +1113,13 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 				}
 				args = append(args, a)
 			}
-			t.p("%sfn (b %s) %s(%s)%s {", pub, box, t.objName(m), strings.Join(ps, ", "), t.resultString(msig))
+			mn := t.objName(m)
+			if mn == "keys_" || mn == "values_" || mn == "clone_" {
+				// the map-only rename (V's builtin map methods) does not
+				// apply to the box struct: interfaces name it keys()
+				mn = strings.TrimSuffix(mn, "_")
+			}
+			t.p("%sfn (b %s) %s(%s)%s {", pub, box, mn, strings.Join(ps, ", "), t.resultString(msig))
 			for _, l := range pre {
 				t.p("	%s", l)
 			}
@@ -1127,6 +1184,10 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("\treturn 0")
 		t.p("}")
 		t.p("")
+		t.p("%sfn (b %s) str() string {", pub, box)
+		t.p("\treturn b.v.msg()")
+		t.p("}")
+		t.p("")
 	}
 	if named != nil && t.implementsError(named) {
 		// non-struct error types reach IError through their ErrBox: with
@@ -1137,6 +1198,16 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("\treturn 0")
 			t.p("}")
 			t.p("")
+			if st, ok := named.Underlying().(*types.Struct); ok && !hasGoString(types.NewPointer(named)) &&
+				!(tparams == "" && hasIfaceField(st) && types.Implements(types.NewPointer(named), errorIface)) {
+				// explicit str(): V 0.5.3 otherwise walks an implicit str()
+				// per IError implementer through the whole type graph
+				// (picoclaw OOM). Go prints an error value via Error().
+				t.p("pub fn (e %s%s) str() string {", name, tparams)
+				t.p("\treturn e.msg()")
+				t.p("}")
+				t.p("")
+			}
 		}
 		if st, ok := named.Underlying().(*types.Struct); ok && tparams == "" && hasIfaceField(st) &&
 			types.Implements(types.NewPointer(named), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
@@ -1957,7 +2028,15 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		if t.copyParm[rv] && isPtr {
 			cp := t.copyName(rname)
 			recv = strings.Replace(recv, rname+" ", cp+" ", 1)
-			copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", rname, cp))
+			if t.derefd[rv] {
+				// a `mut r T` receiver: V 0.5.3 copies the value on
+				// `mut r2 := r`, so the local takes its address instead
+				delete(t.derefd, rv)
+				delete(t.derefdVal, rv)
+				copies = append(copies, fmt.Sprintf("mut %s := unsafe { &%s }", rname, cp))
+			} else {
+				copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", rname, cp))
+			}
 		}
 	}
 	tparams := ""
@@ -1993,6 +2072,9 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			// Go ends the process when main returns; V would wait in exit
 			// handlers while goroutine threads still run on freed state
 			t.imports["go2v"] = true
+			// a const: V initializes consts before globals, so package-var
+			// initializers already see main's type_idx table
+			t.addHelper("tixhook", "const go2v_tix_hook_set = go2v.set_tix_hook(fn (x go2v.Any) int {\n\treturn x.type_idx()\n})\n")
 			copies = append(copies, "defer { go2v.main_exit() }")
 		}
 	}
@@ -2036,6 +2118,40 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 			name = fname
 		}
 	}
+	if recv != "" && name == "str" && params == "" && ret == " string" {
+		// V 0.5.3's recursive-str() checker is exponential in the control
+		// flow of a str() body (go_regexp_syntax Regexp.String: >13 GB):
+		// keep str() a one-line forwarder to a plain function
+		r := strings.TrimSuffix(strings.TrimPrefix(recv, "("), ") ")
+		f := strings.SplitN(r, " ", 3)
+		mutKw := ""
+		if f[0] == "mut" {
+			mutKw = "mut "
+			f = f[1:]
+		} else {
+			f = strings.SplitN(r, " ", 2)
+		}
+		rn, rty := f[0], f[len(f)-1]
+		if rn == "_" {
+			rn = "go2v_r"
+		}
+		bare := strings.TrimPrefix(recvBase, "&")
+		tps := ""
+		if i := strings.Index(bare, "["); i >= 0 {
+			tps = bare[i:]
+			bare = bare[:i]
+		}
+		fname := "go2v_strb_" + strings.ToLower(mangle(bare))
+		t.p("%sfn %sstr() string {", pub, strings.Replace(recv, "(_ ", "("+rn+" ", 1))
+		t.p("\treturn %s%s(%s%s)", fname, tps, mutKw, rn)
+		t.p("}")
+		t.p("")
+		recv = ""
+		name = fname
+		tparams = tps
+		params = mutKw + rn + " " + rty
+		pub = ""
+	}
 	t.p("%sfn %s%s%s(%s)%s {", pub, recv, name, tparams, params, ret)
 	if body, ok := funcBodyOverrides[t.pkg.Path()+"."+d.Name.Name+"@"+filepath.Base(t.fset.File(d.Pos()).Name())]; ok {
 		for _, l := range strings.Split(body, "\n") {
@@ -2045,6 +2161,7 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		t.p("")
 		return
 	}
+	bodyStart := t.out.Len()
 	t.ind++
 	ctx := &funcCtx{sig: sig, result: isResultSig(sig)}
 	t.fn = ctx
@@ -2092,7 +2209,27 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 	t.ind--
 	t.p("}")
 	t.p("")
-	if sig.Recv() != nil && name == "str" && isStringMethod(obj) {
+	if name == "msg" && sig.Recv() != nil && len(d.Recv.List) > 0 && len(d.Recv.List[0].Names) > 0 && !strings.Contains(recvBase, "[") {
+		// V 0.5.3 reports `ce.str()` inside msg() as a recursive str()
+		// call: call str()'s body function directly
+		if rn, ok := derefType(sig.Recv().Type()).(*types.Named); ok {
+			for i := 0; i < rn.NumMethods(); i++ {
+				if m := rn.Method(i); isStringMethod(m) {
+					if _, ptr := m.Type().(*types.Signature).Recv().Type().(*types.Pointer); ptr {
+						break
+					}
+					rv := t.objName(t.info.Defs[d.Recv.List[0].Names[0]])
+					fname := "go2v_strb_" + strings.ToLower(mangle(strings.TrimPrefix(recvBase, "&")))
+					body := t.out.Bytes()[bodyStart:]
+					nb := strings.ReplaceAll(string(body), " "+rv+".str()", " "+fname+"("+rv+")")
+					t.out.Truncate(bodyStart)
+					t.out.WriteString(nb)
+					break
+				}
+			}
+		}
+	}
+	if sig.Recv() != nil && (name == "str" || strings.HasPrefix(name, "go2v_strb_")) && isStringMethod(obj) {
 		// marks implementers of String-only interfaces (see stringerOnly)
 		mrecv := "_ " + recvBase
 		if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
@@ -2100,6 +2237,14 @@ func (t *pkgT) emitFunc(d *ast.FuncDecl, overrideName string) {
 		}
 		t.p("pub fn (%s) go2v_stringer() {}", mrecv)
 		t.p("")
+		_, fnRecv := derefType(sig.Recv().Type()).Underlying().(*types.Signature)
+		if !strings.Contains(recvBase, "[") && !t.mutRecvMethods[obj] && !fnRecv {
+			if _, isPtr := sig.Recv().Type().(*types.Pointer); isPtr {
+				t.keepCast("go2v.Stringer", "unsafe { &"+recvBase+"(nil) }")
+			} else {
+				t.keepCast("go2v.Stringer", t.zeroValue(sig.Recv().Type()))
+			}
+		}
 	}
 	t.fn = nil
 }
@@ -2210,6 +2355,14 @@ func (t *pkgT) paramList(sig *types.Signature, fl *ast.FieldList) (string, []str
 					copies = append(copies, fmt.Sprintf("mut %s := unsafe { &%s }", name, cp))
 					continue
 				}
+			}
+			if strings.HasPrefix(typ, "&go2v.PMap[") {
+				// V 0.5.3 passes &&PMap to a mut-receiver method called on a
+				// `mut m &go2v.PMap[..]` param: go through a local
+				cp := t.copyName(name)
+				parts = append(parts, "mut "+cp+" "+typ)
+				copies = append(copies, fmt.Sprintf("mut %s := unsafe { %s }", name, cp))
+				continue
 			}
 			parts = append(parts, "mut "+name+" "+typ)
 		default:
@@ -2491,8 +2644,10 @@ func (t *pkgT) resultString(sig *types.Signature) string {
 				rt = t.vType(u)
 			}
 		}
-		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.inSigType > 0 && !t.ifaceSig {
-			// V cannot parse a fn type returning an inline fn type
+		if _, isFn := r.At(i).Type().(*types.Signature); isFn && (t.inSigType > 0 || n > 1) && !t.ifaceSig {
+			// V cannot parse a fn type returning an inline fn type (and
+			// V 0.5.3 does not match the alias against the inline spelling
+			// of a func literal's multi-return)
 			rt = t.elemType(r.At(i).Type())
 		}
 		if _, isFn := r.At(i).Type().(*types.Signature); isFn && t.ifaceSig {
@@ -2568,6 +2723,10 @@ func (t *pkgT) sigString2(sig *types.Signature, withFn, named bool) string {
 		}
 		if erase && erasableTP(v.Type()) && !(sig.Variadic() && i == sig.Params().Len()-1) {
 			ty = "voidptr" // see erasedTPParam
+		}
+		if strings.HasPrefix(ty, "map[") && strings.Contains(ty, "]&") {
+			// V 0.5.3 misreads a `map[K]&T` parameter of a fn type as &T
+			ty = t.mapAlias(ty)
 		}
 		if i == 0 && mut0 {
 			ty = "mut " + ty // interface method implemented with a shim-forced mut param
@@ -3429,4 +3588,51 @@ func (t *pkgT) promotedShimMut(m *types.Func, iface *types.Interface) bool {
 	}
 	t.promShimMut[m] = res
 	return res
+}
+
+// mapAlias names map type mt by a per-module alias (see sigString2).
+func (t *pkgT) mapAlias(mt string) string {
+	name := "Go2vMap" + mangleFn(mt)
+	key := "mapalias_" + name
+	if _, done := t.helpers[key]; !done {
+		t.addHelper(key, "")
+		t.hoisted = append(t.hoisted, "pub type "+name+" = "+mt+"\n")
+	}
+	return name
+}
+
+// flattenUnsafe drops `unsafe { }` blocks nested in another one on the same
+// line: V 0.5.3 rejects them ("already inside `unsafe` block").
+func flattenUnsafe(line string) string {
+	const open = "unsafe { "
+	i := strings.Index(line, open)
+	if i < 0 || !strings.Contains(line[i+len(open):], open) {
+		return line
+	}
+	var b strings.Builder
+	for {
+		i := strings.Index(line, open)
+		if i < 0 {
+			b.WriteString(line)
+			return b.String()
+		}
+		depth := 1
+		j := i + len(open)
+		for ; j < len(line) && depth > 0; j++ {
+			switch line[j] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+		}
+		if depth != 0 {
+			b.WriteString(line)
+			return b.String()
+		}
+		b.WriteString(line[:i+len(open)])
+		b.WriteString(stripUnsafe(line[i+len(open) : j-1]))
+		b.WriteString("}")
+		line = line[j:]
+	}
 }

@@ -191,8 +191,8 @@ pub mut:
 // picoclaw), almost all empty. As a scanned array it was marked on every
 // collection and counted twice in Boehm's collection trigger, which let
 // the heap grow by 4 MB more; type_keep keeps the descriptors alive.
-__global type_reg = unsafe { &voidptr(nil) }
-__global type_reg_len = 0
+// V 0.5.3 type indexes are 31-bit hashes, not dense: type_reg is a map.
+__global type_reg = map[int]voidptr{}
 __global type_keep = []&RType{}
 __global type_by_name = map[string]&RType{}
 __global named_pending = []&RType{}
@@ -361,38 +361,16 @@ pub fn register(d &RType) {
 
 @[inline]
 fn reg_has(idx int) bool {
-	return idx > 0 && idx < type_reg_len && unsafe { type_reg[idx] } != unsafe { nil }
+	return idx in type_reg
 }
 
 fn reg_get(idx int) ?&RType {
-	if reg_has(idx) {
-		return unsafe { &RType(type_reg[idx]) }
-	}
-	return none
+	p := type_reg[idx] or { return none }
+	return unsafe { &RType(p) }
 }
 
 fn reg_set(idx int, d &RType) {
-	if idx >= type_reg_len {
-		// the first table has 1<<18 slots (2 MB): type indexes reach ~200k, so
-		// big programs never regrow and copy
-		mut n := if type_reg_len == 0 { 1 << 18 } else { type_reg_len }
-		for n <= idx {
-			n *= 2
-		}
-		size := n * int(sizeof(voidptr))
-		unsafe {
-			nb := &voidptr(malloc_noscan(size))
-			vmemset(nb, 0, size)
-			if type_reg_len > 0 {
-				vmemcpy(nb, type_reg, type_reg_len * int(sizeof(voidptr)))
-			}
-			type_reg = nb
-		}
-		type_reg_len = n
-	}
-	unsafe {
-		type_reg[idx] = voidptr(d)
-	}
+	type_reg[idx] = voidptr(d)
 	if type_keep.len == 0 || voidptr(type_keep.last()) != voidptr(d) {
 		type_keep << d
 	}
@@ -1037,7 +1015,7 @@ pub fn (v Value) is_zero() bool {
 			return v.int_() == 0
 		}
 		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr {
-			return v.uint() == 0
+			return v.uint_() == 0
 		}
 		k_float32, k_float64 {
 			return v.float() == 0
@@ -1097,7 +1075,7 @@ pub fn (v Value) int_() i64 {
 	}
 }
 
-pub fn (v Value) uint() u64 {
+pub fn (v Value) uint_() u64 {
 	v.must_valid('Uint')
 	match v.typ.kind {
 		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr {
@@ -1328,17 +1306,18 @@ pub fn (v Value) addr() Value {
 }
 
 pub fn (v Value) unsafe_pointer() voidptr {
-	return v.pointer()
+	return voidptr(v.pointer())
 }
 
-pub fn (v Value) pointer() voidptr {
+// pointer is Go's Value.Pointer (a uintptr: V 0.5.3 no longer assigns voidptr to usize).
+pub fn (v Value) pointer() usize {
 	match v.typ.kind {
 		k_ptr, k_func, k_chan, k_unsafe_pointer, k_map {
-			return unsafe { *(&voidptr(v.ptr)) }
+			return usize(unsafe { *(&voidptr(v.ptr)) })
 		}
 		k_slice {
 			arr := unsafe { &array(v.ptr) }
-			return arr.data
+			return usize(arr.data)
 		}
 		else {
 			panic('reflect: call of reflect.Value.Pointer on ${v.typ.kind} Value')
@@ -1768,7 +1747,7 @@ pub fn (v Value) convert(t Type) Value {
 fn (v Value) as_i64() i64 {
 	match v.typ.kind {
 		k_float32, k_float64 { return i64(v.float()) }
-		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return i64(v.uint()) }
+		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return i64(v.uint_()) }
 		else { return v.int_() }
 	}
 }
@@ -1776,7 +1755,7 @@ fn (v Value) as_i64() i64 {
 fn (v Value) as_f64() f64 {
 	match v.typ.kind {
 		k_float32, k_float64 { return v.float() }
-		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return f64(v.uint()) }
+		k_uint, k_uint8, k_uint16, k_uint32, k_uint64, k_uintptr { return f64(v.uint_()) }
 		else { return f64(v.int_()) }
 	}
 }
@@ -2077,7 +2056,7 @@ fn init() {
 	// error: reflect.TypeOf((*error)(nil)).Elem()
 	register(&RType{
 		kind:  k_interface
-		idx:   typeof[IError]().idx
+		idx:   go2v.ierror_idx()
 		name_: 'error'
 		str_:  'error'
 		size:  int(sizeof(IError))
@@ -2474,3 +2453,12 @@ pub fn type_assert[T](v Value) (T, bool) {
 		}
 	}
 }
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = go2v.Stringer(Kind(0))
+	_ = go2v.Stringer(unsafe { &RType(nil) })
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)

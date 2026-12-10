@@ -773,3 +773,11 @@ pub fn (h &DiscardHandlerT) with_group(name string) Handler {
 }
 
 pub const discard_handler = Handler(&DiscardHandlerT{})
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = go2v.Stringer(Level(0))
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)

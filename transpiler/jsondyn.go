@@ -279,10 +279,10 @@ func (t *pkgT) jsonDynCall(data string, target ast.Expr, recv string) string {
 		}
 		targets := append(append([]types.Type{}, t.prog.jsonDynTargets()...), t.prog.jsonDynAnon[t.pkg.Path()]...)
 		for _, el := range targets {
+			if t.prog.mentionsPruned(el) {
+				continue // declaration dropped as unused
+			}
 			if n, ok := el.(*types.Named); ok {
-				if t.prog.mentionsPruned(el) {
-					continue // declaration dropped as unused
-				}
 				if pk := n.Obj().Pkg(); pk != t.pkg && !vis[pk] {
 					continue // not importable from here
 				}

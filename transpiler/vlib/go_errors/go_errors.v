@@ -128,7 +128,7 @@ pub fn is_(e IError, target IError) bool {
 	for stack.len > 0 {
 		cur := stack[stack.len - 1]
 		stack.delete(stack.len - 1)
-		if cur == target {
+		if go2v.ierr_eq(cur, target) {
 			return true
 		}
 		if checker != none {
@@ -160,8 +160,20 @@ pub fn as_[T](e IError) ?T {
 		cur := stack[stack.len - 1]
 		stack.delete(stack.len - 1)
 		cc := cur
-		if cc is T {
-			return cc
+		// V 0.5.3 rejects `cc is T` / `return cc` for T = &S in a generic
+		// fn; an IError holding &S reports S's type index
+		$if T is $interface {
+			if cc is T {
+				return cc
+			}
+		} $else $if T is $pointer {
+			if cc.type_idx() == typeof[T]().idx - (1 << 16) {
+				return unsafe { T(go2v.ikey(cc)) }
+			}
+		} $else {
+			if cc.type_idx() == typeof[T]().idx {
+				return unsafe { *(&T(go2v.ikey(cc))) }
+			}
 		}
 		// push children in reverse so the stack pops them in order,
 		// matching Go's left-to-right walk of Unwrap() []error parts

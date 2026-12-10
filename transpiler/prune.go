@@ -392,6 +392,13 @@ func (p *Program) mentionsPruned(ty types.Type) bool {
 			return rec(t.Key()) || rec(t.Elem())
 		case *types.Chan:
 			return rec(t.Elem())
+		case *types.Struct:
+			// anonymous structs (json targets of pruned code)
+			for i := 0; i < t.NumFields(); i++ {
+				if rec(t.Field(i).Type()) {
+					return true
+				}
+			}
 		}
 		return false
 	}

@@ -951,11 +951,12 @@ pub fn enc_any(mut b strings.Builder, v go2v.Any, mut st EncState) ! {
 		}
 		[]map[string]go2v.Any {
 			b.write_u8(`[`)
-			for i, x in v {
+			for i, _ in v {
 				if i > 0 {
 					b.write_u8(`,`)
 				}
-				enc_any(mut b, go2v.Any(x), mut st)!
+				xm := v[i]
+				enc_any(mut b, go2v.Any(xm), mut st)!
 			}
 			b.write_u8(`]`)
 		}
@@ -1583,3 +1584,11 @@ pub fn (d &Decoder) buffered() go_io.Reader {
 		b:     d.buf[d.pos..].clone()
 	}
 }
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = go2v.Stringer(Number(''))
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)

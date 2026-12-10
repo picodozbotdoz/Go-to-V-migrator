@@ -88,7 +88,7 @@ assigns it, mutates through it, takes its address or calls a mutating method on 
 
 ## Known gaps (tracked for later milestones)
 
-- V `int` is 32-bit; Go `int` maps to V `int`. Use `int64` in Go where 64-bit range matters.
+- V `int` is 64-bit (since V 0.5.3), matching Go `int` on 64-bit targets.
 - Self-reslices (`x = x[:n]`) go through a `go2v_reslice_*` helper that extends with zero
   elements when `hi` exceeds the current length: within `cap` this matches Go, but where Go
   would panic (`hi > cap`) the helper extends silently.

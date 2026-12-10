@@ -251,19 +251,19 @@ mut:
 
 fn map_key(k go2v.Any) string {
 	if k is string {
-		return 's' + k
+		return 's' + (k as string)
 	}
 	if k is int {
-		return 'i' + k.str()
+		return 'i' + (k as int).str()
 	}
 	if k is i64 {
-		return 'I' + k.str()
+		return 'I' + (k as i64).str()
 	}
 	if k is bool {
-		return 'b' + k.str()
+		return 'b' + (k as bool).str()
 	}
 	if k is f64 {
-		return 'f' + k.str()
+		return 'f' + (k as f64).str()
 	}
 	return 'p' + u64(go2v.ikey(k)).str()
 }

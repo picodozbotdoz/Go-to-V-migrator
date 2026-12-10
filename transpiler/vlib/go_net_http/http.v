@@ -118,7 +118,8 @@ pub fn (h Header) write_subset(w go_io.Writer, exclude map[string]bool) ! {
 		if exclude[k] {
 			continue
 		}
-		for v in h[k] {
+		vals := h[k] // V 0.5.3: `for v in alias_map[k]` emits C indexing on the map
+		for v in vals {
 			line := k + ': ' + v.replace_each(['\r', ' ', '\n', ' ']).trim_space() + '\r\n'
 			ww.write(line.bytes())!
 		}
@@ -197,7 +198,7 @@ pub mut:
 	proto_major    int    = 1
 	proto_minor    int    = 1
 	header         Header = Header(map[string][]string{})
-	body           go_io.ReadCloser = no_body()
+	body           go_io.ReadCloser = go_io.ReadCloser(no_body())
 	content_length i64
 	host           string
 	remote_addr    string
@@ -219,13 +220,28 @@ pub:
 	server_name        string
 }
 
-pub fn no_body() go_io.ReadCloser {
-	return go_io.nop_closer(go_io.Reader(go2v.new_str_reader('')))
+// NoBody is http.NoBody: one shared empty body, so `body == http.NoBody`
+// holds (an interface value: compared by pointer) and boxing it into an
+// any needs no interface-to-interface cast
+pub struct NoBody {
+	_ u8
+}
+
+pub fn (mut n NoBody) read(mut p []u8) !int {
+	return go_io.eof
+}
+
+pub fn (mut n NoBody) close() ! {}
+
+__global g_http_no_body = &NoBody{}
+
+pub fn no_body() &NoBody {
+	return g_http_no_body
 }
 
 fn body_of(body go_io.Reader) (go_io.ReadCloser, i64) {
 	if go2v.ikey(body) == unsafe { nil } {
-		return no_body(), 0
+		return go_io.ReadCloser(no_body()), 0
 	}
 	data := go_io.read_all(body) or { []u8{} }
 	return go_io.nop_closer(go_io.Reader(go2v.new_str_reader(data.bytestr()))), i64(data.len)
@@ -365,7 +381,7 @@ pub mut:
 	proto_major    int    = 1
 	proto_minor    int    = 1
 	header         Header = Header(map[string][]string{})
-	body           go_io.ReadCloser = no_body()
+	body           go_io.ReadCloser = go_io.ReadCloser(no_body())
 	content_length i64
 	request        &Request = unsafe { nil }
 }
@@ -769,7 +785,8 @@ fn (mut w RespWriter) head_bytes(body_len int, chunked bool) []u8 {
 	}
 	w.hdr.set('Connection', 'close')
 	for k in w.hdr.sorted_keys() {
-		for v in w.hdr[k] {
+		hv := w.hdr[k]
+		for v in hv {
 			sb.write_string('${k}: ${v}\r\n')
 		}
 	}
@@ -1096,10 +1113,10 @@ pub fn (t &Transport) clone() &Transport {
 	}
 }
 
-__global default_transport = RoundTripper(&Transport{})
+__global g_default_transport = RoundTripper(&Transport{})
 
 pub fn go2v_g_default_transport() RoundTripper {
-	return default_transport
+	return g_default_transport
 }
 
 @[heap]
@@ -1250,12 +1267,12 @@ pub fn (c &Client) do(r &Request) !&Response {
 }
 
 pub fn (c &Client) get(url string) !&Response {
-	req := new_request('GET', url, unsafe { nil })!
+	req := new_request('GET', url, go_io.Reader(unsafe { nil }))!
 	return c.do(req)
 }
 
 pub fn (c &Client) head(url string) !&Response {
-	req := new_request('HEAD', url, unsafe { nil })!
+	req := new_request('HEAD', url, go_io.Reader(unsafe { nil }))!
 	return c.do(req)
 }
 
@@ -1561,7 +1578,8 @@ pub fn (r &Request) write(w go_io.Writer) ! {
 	mut keys := r.header.keys()
 	keys.sort()
 	for k in keys {
-		for v in r.header[k] {
+		hv := r.header[k]
+		for v in hv {
 			sb.write_string('${k}: ${v}\r\n')
 		}
 	}

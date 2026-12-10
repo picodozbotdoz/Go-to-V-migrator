@@ -1,15 +1,11 @@
-// Shim for crypto/internal/sysrand: the OS random source via V's crypto.rand.
+// Shim for crypto/internal/sysrand: the OS random source (getrandom(2)).
 module go_crypto_internal_sysrand
 
-import crypto.rand
+import go2v
 
-pub fn read(b_ []u8) {
-	mut b := unsafe { b_ }
+pub fn read(b []u8) {
 	if b.len == 0 {
 		return
 	}
-	r := rand.read(b.len) or { panic('crypto/rand: failed to read random data: ${err}') }
-	for i in 0 .. b.len {
-		b[i] = r[i]
-	}
+	go2v.os_random(b) or { panic('crypto/rand: failed to read random data: ${err}') }
 }

@@ -16,6 +16,9 @@ func (t *pkgT) sendValue(e ast.Expr, ch ast.Expr) string {
 	if ct, ok := t.typeOf(ch).Underlying().(*types.Chan); ok && types.IsInterface(ct.Elem()) && !types.Identical(ct.Elem(), t.typeOf(e)) {
 		return t.valueExpr(e, ct.Elem(), false) // boxed into the element interface
 	}
+	if ct, ok := t.typeOf(ch).Underlying().(*types.Chan); ok && t.info.Types[e].IsNil() {
+		return "(" + t.valueExpr(e, ct.Elem(), false) + ")" // typed nil
+	}
 	if t.derefdIdent(e) {
 		// a *T param rendered `mut p T`: send its address
 		return "unsafe { &" + t.expr(e) + " }"
@@ -320,14 +323,15 @@ func (t *pkgT) emitPollSelect(s *ast.SelectStmt) {
 			// explicit: V's own autoref of sv is wrong inside closures
 			// that sit in struct literals (`&(voidptr)sv`) and for array
 			// elements
-			t.p("st := %s.try_push(unsafe { voidptr(&%s) })", a.ch, a.sv)
+			t.p("st := %s.try_push(&%s)", a.ch, a.sv)
 			t.p("if st == .success { %s = %d; go2v.sel_notify() } else if st == .closed { panic('send on closed channel') }", sel, i)
 			t.ind--
 			t.p("}")
 		default:
 			t.p("if %s < 0 {", sel)
 			t.ind++
-			t.p("st := %s.try_pop(mut %s)", a.ch, a.rv)
+			// via voidptr: V 0.5.3 derefs `mut rv` of a pointer element type
+			t.p("st := go2v.chan_try_pop(voidptr(%s), voidptr(&%s))", a.ch, a.rv)
 			if a.ok != "" {
 				t.p("if st != .not_ready { %s = %d; %s = st == .success }", sel, i, a.ok)
 			} else {

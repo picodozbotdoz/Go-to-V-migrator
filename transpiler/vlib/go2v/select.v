@@ -77,3 +77,10 @@ pub fn sel_park(mut w SelWait, epoch u64, n int, has_send bool) int {
 	sel_mu.unlock()
 	return n + 1
 }
+
+// chan_try_pop is ch.try_pop(mut dst) through voidptrs: V 0.5.3 derefs a
+// `mut rv` whose type is the pointer element of the channel.
+pub fn chan_try_pop(ch voidptr, dst voidptr) ChanState {
+	mut c := unsafe { &sync.Channel(ch) }
+	return c.try_pop(dst)
+}

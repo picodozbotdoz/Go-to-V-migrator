@@ -13,7 +13,7 @@ import (
 // stdValues maps stdlib package-level variables.
 var stdValues = map[string]string{
 	"os.Args":               "os.args",
-	"strconv.IntSize":       "32", // V int is 32-bit
+	"strconv.IntSize":       "64", // V 0.5.3 int is 64-bit
 	"os.Stdin":              "go2v.stdin_file()",
 	"os.Interrupt":          "go2v.OsSignal(go_syscall.sigint)",
 	"os.Kill":               "go2v.OsSignal(go_syscall.sigkill)",
@@ -1357,6 +1357,12 @@ fn (w &Go2vWrapErr) code() int {
 	return 0
 }
 
+// explicit str(): V 0.5.3 otherwise walks an implicit str() per IError
+// implementer through the whole type graph (picoclaw OOM)
+fn (w &Go2vWrapErr) str() string {
+	return w.msg_
+}
+
 // unwrap feeds the go_errors shim's Go2vUnwrapper so errors.Is/As walk
 // Errorf chains exactly like Go's Unwrap() []error form (multi-%w).
 fn (w &Go2vWrapErr) unwrap() []IError {
@@ -1379,6 +1385,10 @@ fn (w &Go2vWrapErr1) msg() string {
 
 fn (w &Go2vWrapErr1) code() int {
 	return 0
+}
+
+fn (w &Go2vWrapErr1) str() string {
+	return w.msg_
 }
 
 // unwrap feeds Go2vUnwrapper (errors.Is/As traversal).

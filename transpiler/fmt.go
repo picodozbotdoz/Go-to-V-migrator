@@ -246,6 +246,10 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 	if tt == nil {
 		return x + ".str()"
 	}
+	if b, ok := tt.(*types.Basic); ok && b.Info()&types.IsString == 0 && genericCallRe.MatchString(x) {
+		// V 0.5.3: `'a' + f[int](x).str()` loses the .str() in C
+		x = t.vType(tt) + "(" + x + ")"
+	}
 	if _, isTP := tt.(*types.TypeParam); isTP {
 		// a type parameter's value formats by its instantiated dynamic type
 		t.imports["go2v"] = true
@@ -444,7 +448,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				vx = "i64(" + x + ")"
 			}
 			if vt == "rune" {
-				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
+				vx = "i32(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			switch verb {
 			case 'c':
@@ -481,7 +485,7 @@ func (t *pkgT) fmtOf(x string, tt types.Type, verb rune, plus bool, f fmtFlags) 
 				dig = "go2v_digpad(" + "$STR" + ", " + strings.TrimPrefix(f.prec, ".") + ")"
 			}
 			if vt == "rune" || vt == "u8" {
-				s := "int(" + x + ").str()"
+				s := "int(i32(" + x + ")).str()"
 				if dig != "" {
 					s = strings.Replace(dig, "$STR", s, 1)
 				}
@@ -954,7 +958,7 @@ func (t *pkgT) fmtHash(x string, tt types.Type, f fmtFlags) string {
 		if u.Info()&types.IsInteger != 0 {
 			vt := t.vType(tt)
 			if vt == "rune" || vt == "u8" {
-				return t.fmtFinish("int("+x+").str()", false, f)
+				return t.fmtFinish("int(i32("+x+")).str()", false, f)
 			}
 			if _, named := tt.(*types.Named); named {
 				return t.fmtFinish(t.vType(u)+"("+x+").str()", false, f)
@@ -1361,7 +1365,7 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 				vx = "i64(" + x + ")"
 			}
 			if t.vType(tt) == "rune" {
-				vx = "int(" + x + ")" // V rune is u32, Go rune is i32
+				vx = "i32(" + x + ")" // V rune is u32, Go rune is i32
 			}
 			if strings.Contains(p.flags, "+") {
 				t.addHelper("plus", "fn go2v_plus(n i64) string {\n\treturn if n >= 0 { '+' + n.str() } else { n.str() }\n}\n")
@@ -1464,6 +1468,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			vx := x
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+				if t.vType(tt) == "rune" {
+					vx = "i64(i32(" + x + "))" // V rune is u32
+				}
 			}
 			r := "'${" + vx + ":" + f.intSpec() + string(p.verb) + "}'"
 			if f.hash {
@@ -1484,6 +1491,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			vx := x
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+				if t.vType(tt) == "rune" {
+					vx = "i64(i32(" + x + "))" // V rune is u32
+				}
 			}
 			if f.plain() {
 				r := "'${" + x + ":o}'"
@@ -1504,6 +1514,9 @@ func (t *pkgT) fmtVerb2(p fmtPiece, a ast.Expr) string {
 			vx := x
 			if _, named := tt.(*types.Named); named || t.vType(tt) == "rune" || t.vType(tt) == "u8" {
 				vx = "i64(" + x + ")"
+				if t.vType(tt) == "rune" {
+					vx = "i64(i32(" + x + "))" // V rune is u32
+				}
 			}
 			if f.plain() {
 				return "'${" + x + ":b}'"
@@ -2014,3 +2027,5 @@ func (t *pkgT) fmtTabInits() []string {
 	}
 	return lines
 }
+
+var genericCallRe = regexp.MustCompile(`^[A-Za-z_][\w.]*\[[^\]]+\]\(.*\)$`)

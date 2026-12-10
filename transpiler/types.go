@@ -197,6 +197,12 @@ func (t *pkgT) elemType(tt types.Type) string {
 		t.addHelper("fnalias_"+name, "pub type "+name+" = "+v+"\n")
 		return name
 	}
+	if strings.HasPrefix(v, "chan ") && strings.Contains(v, "[") {
+		// V 0.5.3: a `chan []T` type argument instantiates `PMap_K__V`
+		name := "Go2vChan" + mangleFn(v[5:])
+		t.addHelper("chanalias_"+name, "pub type "+name+" = "+v+"\n")
+		return name
+	}
 	return v
 }
 
@@ -283,6 +289,14 @@ func (t *pkgT) anonType(tt types.Type) string {
 	t.ind = 0
 	switch u := tt.(type) {
 	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if t.prog.mentionsPruned(u.Field(i).Type()) {
+				// only pruned code uses it (V 0.5.3 checks every struct)
+				t.out = saved
+				t.ind = savedInd
+				return name
+			}
+		}
 		t.p("pub struct %s {", name) // pub: generic go2v helpers may be instantiated with it
 		t.emitStructFields(u)
 		t.p("}")

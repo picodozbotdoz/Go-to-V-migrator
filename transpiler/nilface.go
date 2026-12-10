@@ -84,6 +84,22 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 		t.p("}")
 		t.p("")
 	}
+	for i := 0; i < u.NumMethods(); i++ {
+		if m := u.Method(i); m.Name() == "Error" && t.objName(m) == "msg" {
+			// V 0.5.3 wants IError's code() on implementers of interfaces
+			// embedding it
+			t.p("%sfn (_ %s) code() int {", pub, nm)
+			t.p("\treturn 0")
+			t.p("}")
+			t.p("")
+			if !hasGoString(u) {
+				t.p("%sfn (_ %s) str() string {", pub, nm)
+				t.p("\treturn '<nil>'")
+				t.p("}")
+				t.p("")
+			}
+		}
+	}
 	hasStr := false
 	for i := 0; i < u.NumMethods(); i++ {
 		hasStr = hasStr || isStringMethod(u.Method(i))
@@ -117,7 +133,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			// hashWriter field): V's interface-to-interface `as`
 			return "(" + v + " as " + t.vType(to) + ")"
 		}
-		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
+		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isTypeParam(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
 			// explicit: V's implicit cast inside a generic instance (PMap
 			// value param) records a second, generic-flagged conversion
 			// and emits I_X_as_I_Any twice
@@ -126,7 +142,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			}
 			// direct cast: an interface needs no copy, and two interface
 			// instances of the generic pany inside one generic fn confuse V
-			return "go2v.Any(" + v + ")"
+			return "(" + v + " as go2v.Any)" // V 0.5.3: no Iface(iface) casts
 		}
 		return v
 	}
@@ -136,6 +152,9 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		if it, ok := to.Underlying().(*types.Interface); ok && !it.Empty() && types.IsInterface(from) && !isEmptyIface(from) && !isErrorType(to) {
 			// V cannot convert between unrelated interfaces
 			return t.ifaceHelper(from, to, it) + "_to(" + v + ")"
+		}
+		if types.IsInterface(from) {
+			return "(" + v + " as " + toV + ")" // V 0.5.3: no Iface(iface) casts
 		}
 		return toV + "(" + v + ")"
 	}
@@ -162,7 +181,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 		}
 		tps = "[" + strings.Join(names, ", ") + "]"
 	}
-	t.addHelper(key, "fn "+fn+tps+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn "+toV+"(x)\n}\n")
+	t.addHelper(key, "fn "+fn+tps+"(x "+t.vType(from)+") "+toV+" {\n\tif x is "+fromNil+" {\n\t\treturn "+toV+"("+toNil+"{})\n\t}\n\treturn x as "+toV+"\n}\n")
 	if tps != "" {
 		return fn + tps + "(" + v + ")" // (a result-only T is not inferable)
 	}

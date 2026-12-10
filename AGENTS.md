@@ -56,7 +56,7 @@ Multi-package goldens: copy import paths from `testdata/golden/pkgs/main.go`, ne
 
 ## Known constraints (see README "Known gaps" for the full list)
 
-- V `int` is 32-bit; Go `int` maps to V `int` (use `int64` in Go where 64-bit matters).
+- V `int` is 64-bit (since V 0.5.3); Go `int` maps to V `int`.
 - Partial results with a non-nil error survive for basic/slice values (`go2v.Partial`); `recover` returns nil (warns); forward `goto` unsupported (backward `goto` lowers to a labeled-loop wrapper under static safety checks — see README known gaps).
 - Pointers entering interfaces box into generated wrappers, so `T` and `*T` keep distinct dynamic types (`iface5_wrap` golden); shim/mapped/interface/error/type-param pointees keep the legacy representation.
 - Goroutines/channels/select are golden-tested (`chan_*`: spawn, select, close, plus real-concurrency `chan_sync`); send-on-closed panics via the `go2v_chsend` helper, select send arms hoist non-identifier values, and select receive arms cannot express comma-ok (V parser limitation — probed matrix in `chanhelpers.go`). Milestone 2 is self-hosting (go2v translates itself).

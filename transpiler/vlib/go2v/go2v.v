@@ -8,11 +8,14 @@ import strings
 import os
 import go_syscall
 import rand
-import crypto.rand as crand
 import encoding.base64 as vbase64
 
 // GC settings and GC-collected closures (go2v_gc.h)
-#include "@DIR/go2v_gc.h"
+#flag -I @DIR
+#include <go2v_gc.h>
+$if amd64 && !go2v_v_closures ? {
+	#flag @DIR/gcclo.o
+}
 
 fn C.GC_expand_hp(usize) int
 
@@ -23,7 +26,7 @@ fn C.GC_expand_hp(usize) int
 // goroutine (V's spawn).
 $if linux && amd64 && !tinyc && !go2v_no_gsched ? {
 	#flag @DIR/gsched.o
-	#include "@DIR/go2v_gsched.h"
+	#include <go2v_gsched.h>
 }
 
 fn C.go2v_gspawn(voidptr, voidptr, voidptr, voidptr) int
@@ -82,11 +85,54 @@ pub fn ikey[T](x T) voidptr {
 	return unsafe { *p }
 }
 
+// iface_typ is the dynamic type tag of interface value x (V 0.5.3 header:
+// { _object, u32 _typ:31 | _object_is_boxed:1 }); comptime field loops
+// cannot call type_idx().
+pub fn iface_typ[T](x T) u32 {
+	return unsafe { *(&u32(voidptr(u64(voidptr(&x)) + u64(sizeof(voidptr))))) } & 0x7fffffff
+}
+
+// ptrbox_typs holds the interface type tags of all go2v pointer boxes
+// (Go2vPtrBox*), registered by their modules' consts (reg_ptrbox).
+// (an open-addressing set in a plain C array: module consts run before
+// __global initializers; tags are nonzero 31-bit hashes)
+__global ptrbox_tab [8192]u32
+
+pub fn reg_ptrbox(t u32) bool {
+	mut i := int(t & 8191)
+	for _ in 0 .. 8192 {
+		if ptrbox_tab[i] == 0 || ptrbox_tab[i] == t {
+			ptrbox_tab[i] = t
+			return true
+		}
+		i = (i + 1) & 8191
+	}
+	return false
+}
+
+@[inline]
+pub fn is_ptrbox_typ(t u32) bool {
+	mut i := int(t & 8191)
+	for {
+		v := ptrbox_tab[i]
+		if v == t {
+			return true
+		}
+		if v == 0 {
+			return false
+		}
+		i = (i + 1) & 8191
+	}
+	return false
+}
+
+const go2v_pbreg_builder = reg_ptrbox(iface_typ(Any(Go2vPtrBoxBuilder{})))
+
 // iface_id is the Go identity of an interface value: the pointer a
 // go2v pointer box (Go2vPtrBox*) wraps, else the held object pointer.
 pub fn iface_id[T](x T) voidptr {
 	p := ikey(x)
-	if !isnil(p) && x.type_name().contains('Go2vPtrBox') {
+	if !isnil(p) && is_ptrbox_typ(iface_typ(x)) {
 		return unsafe { *(&voidptr(p)) }
 	}
 	return p
@@ -97,18 +143,23 @@ pub fn iface_id[T](x T) voidptr {
 // with a pointer sees the box, not &X, as the dynamic type. The box's first
 // field is the pointer, so unbox2[I, T] reads it like a held &X.
 pub fn box_of[T, I](x I) bool {
-	tn := x.type_name()
-	if !tn.contains('Go2vPtrBox') {
+	// V 0.5.3's late body check also instantiates non-interface I
+	$if I is $interface {
+		tn := x.type_name()
+		if !tn.contains('Go2vPtrBox') {
+			return false
+		}
+		mut en := typeof[T]().name
+		if !en.starts_with('&') || en.contains('[') {
+			return false
+		}
+		en = en[1..]
+		tm := if tn.contains('.') { tn.all_before_last('.') } else { '' }
+		em := if en.contains('.') { en.all_before_last('.') } else { '' }
+		return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
+	} $else {
 		return false
 	}
-	mut en := typeof[T]().name
-	if !en.starts_with('&') || en.contains('[') {
-		return false
-	}
-	en = en[1..]
-	tm := if tn.contains('.') { tn.all_before_last('.') } else { '' }
-	em := if en.contains('.') { en.all_before_last('.') } else { '' }
-	return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
 }
 
 // reint reinterprets s as D (same layout): a captured generic value
@@ -119,7 +170,13 @@ pub fn reint[D](p voidptr) D {
 
 // mkey is the PMap key of x: field values for structs, identity otherwise.
 pub fn mkey[T](x T) string {
-	$if T is $struct {
+	$if T is IError {
+		// (V 0.5.3 takes IError for a $struct)
+		return u64(iface_id(x)).str()
+	} $else $if T is $pointer {
+		// pointer keys compare by identity (V 0.5.3 takes &S for a $struct)
+		return u64(voidptr(x)).str()
+	} $else $if T is $struct {
 		mut s := ''
 		$for f in T.fields {
 			fv := x.$(f.name)
@@ -130,7 +187,14 @@ pub fn mkey[T](x T) string {
 			} $else $if f.typ is $interface {
 				// interface fields: dynamic type + identity (V's '${fv}'
 				// emits invalid C for interface fields here)
-				s += '${fv.type_idx()}:' + u64(iface_id(fv)).hex() + '\x1f'
+				// inline: V 0.5.3 miscompiles generic calls taking fv here
+				w := unsafe { &u64(voidptr(&fv)) }
+				tg := u32(unsafe { w[1] }) & 0x7fffffff
+				mut id := unsafe { w[0] }
+				if id != 0 && is_ptrbox_typ(tg) {
+					id = unsafe { *(&u64(voidptr(id))) }
+				}
+				s += '${tg}:' + id.hex() + '\x1f'
 			} $else {
 				s += mkey(fv) + '\x1f' // not '${fv}': V's str() walks every nested type
 			}
@@ -727,7 +791,7 @@ fn fmt_arg(a Any, verb u8, plus bool, prec int, width int, minus bool, zero bool
 		return fmt_int_arg(i64(unbox2[Any, i16](a)), 'int16', verb, plus, width, minus, zero)
 	}
 	if any_tix(a) == typeof[rune]().idx {
-		return fmt_int_arg(i64(unbox2[Any, rune](a)), 'int32', verb, plus, width, minus, zero)
+		return fmt_int_arg(i64(i32(unbox2[Any, rune](a))), 'int32', verb, plus, width, minus, zero)
 	}
 	if any_tix(a) == typeof[i32]().idx {
 		return fmt_int_arg(i64(unbox2[Any, i32](a)), 'int32', verb, plus, width, minus, zero)
@@ -1514,11 +1578,11 @@ fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) st
 		for mant != 0 {
 			n := int((mant >> 60) & 15)
 			if n < 10 {
-				s += byte(48 + n).ascii_str()
+				s += u8(48 + n).ascii_str()
 			} else if upper {
-				s += byte(55 + n).ascii_str()
+				s += u8(55 + n).ascii_str()
 			} else {
-				s += byte(87 + n).ascii_str()
+				s += u8(87 + n).ascii_str()
 			}
 			mant <<= 4
 		}
@@ -1527,11 +1591,11 @@ fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) st
 		for _ in 0 .. prec {
 			n := int((mant >> 60) & 15)
 			if n < 10 {
-				s += byte(48 + n).ascii_str()
+				s += u8(48 + n).ascii_str()
 			} else if upper {
-				s += byte(55 + n).ascii_str()
+				s += u8(55 + n).ascii_str()
 			} else {
-				s += byte(87 + n).ascii_str()
+				s += u8(87 + n).ascii_str()
 			}
 			mant <<= 4
 		}
@@ -1540,11 +1604,11 @@ fn fmt_hexfloat_impl(mant0 u64, exp0 int, mantbits int, prec int, upper bool) st
 	se := if exp < 0 { "-" } else { "+" }
 	ae := if exp < 0 { -exp } else { exp }
 	if ae < 100 {
-		s += pe + se + byte(48 + ae / 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+		s += pe + se + u8(48 + ae / 10).ascii_str() + u8(48 + ae % 10).ascii_str()
 	} else if ae < 1000 {
-		s += pe + se + byte(48 + ae / 100).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+		s += pe + se + u8(48 + ae / 100).ascii_str() + u8(48 + ae / 10 % 10).ascii_str() + u8(48 + ae % 10).ascii_str()
 	} else {
-		s += pe + se + byte(48 + ae / 1000).ascii_str() + byte(48 + ae / 100 % 10).ascii_str() + byte(48 + ae / 10 % 10).ascii_str() + byte(48 + ae % 10).ascii_str()
+		s += pe + se + u8(48 + ae / 1000).ascii_str() + u8(48 + ae / 100 % 10).ascii_str() + u8(48 + ae / 10 % 10).ascii_str() + u8(48 + ae % 10).ascii_str()
 	}
 	return s
 }
@@ -3220,12 +3284,28 @@ pub fn (b Go2vPtrBoxBuilder) go2v_stringer() {}
 
 // crypto_rand_read is crypto/rand.Read: fills b from the OS CSPRNG.
 pub fn crypto_rand_read(b []u8) !int {
-	r := crand.read(b.len)!
-	mut bb := unsafe { b }
-	for i in 0 .. r.len {
-		bb[i] = r[i]
-	}
+	os_random(b)!
 	return b.len
+}
+
+#include <sys/random.h>
+
+fn C.getrandom(voidptr, usize, u32) isize
+
+// os_random fills b with getrandom(2) (not V's crypto.rand, whose quoted
+// C header makes V 0.5.3 compile the program as one C unit).
+pub fn os_random(b []u8) ! {
+	mut off := 0
+	for off < b.len {
+		n := C.getrandom(unsafe { &u8(b.data) + off }, usize(b.len - off), 0)
+		if n < 0 {
+			if C.errno == C.EINTR {
+				continue
+			}
+			return error('getrandom failed')
+		}
+		off += int(n)
+	}
 }
 
 pub struct CryptoRandReader {}
@@ -3643,50 +3723,23 @@ pub fn any_ptr[T](p &T) Any {
 	return Any(p)
 }
 
-// any_tix is x.type_idx(): the V type index of the value in x. V lowers
-// x.type_idx() on an interface to a chain that compares x's interface-local
-// type number against every implementer (thousands for Any). The local
-// number sits right after the object pointer in V's interface struct
-// (`union { void* _object; ... }; u32 _typ;`), so any_tix reads it and
-// caches the global index per local number: O(1) after the first value of
-// each type. tix_layout_ok guards the layout assumption (checked once at
-// init against the slow path); without it every call takes the slow path.
-// Benign races: concurrent first lookups store the same int.
-const any_tix_cap = 1 << 16
-
-__global any_tix_tab = [any_tix_cap]int{}
-__global tix_layout_ok = tix_layout_check()
-
-fn any_local_typ(x &Any) int {
-	return int(unsafe { *(&u32(voidptr(usize(voidptr(x)) + sizeof(voidptr)))) })
-}
-
-fn tix_layout_check() bool {
-	if sizeof(Any) != 3 * sizeof(voidptr) {
-		return false
-	}
-	a, b, c := Any(Nil{}), Any(42), Any('s')
-	la, lb, lc := any_local_typ(&a), any_local_typ(&b), any_local_typ(&c)
-	return la != lb && lb != lc && la != lc && la > 0 && la < any_tix_cap && lb > 0
-		&& lb < any_tix_cap && lc > 0 && lc < any_tix_cap
-}
-
+// any_tix is x.type_idx(): the V type index of the value in x. (V 0.5.3
+// stores a global type hash in the interface and lowers type_idx() to a
+// binary search, so the old per-local-number cache is gone.)
 pub fn any_tix(x Any) int {
-	if tix_layout_ok {
-		l := any_local_typ(&x)
-		if l > 0 && l < any_tix_cap {
-			g := unsafe { any_tix_tab[l] }
-			if g != 0 {
-				return g
-			}
-			g2 := x.type_idx()
-			unsafe {
-				any_tix_tab[l] = g2
-			}
-			return g2
-		}
-	}
+	return tix_hook(x)
+}
+
+// tix_hook: V 0.5.3 qualifies implementer names of an interface's
+// type_idx() table with the calling module, so in module go2v the indexes
+// of main's types are wrong; main installs its own lookup at startup.
+__global tix_hook = fn (x Any) int {
 	return x.type_idx()
+}
+
+pub fn set_tix_hook(f fn (Any) int) bool {
+	tix_hook = f
+	return true
 }
 
 // ptr_from casts a type-erased (voidptr) field back to its pointer type.
@@ -4052,12 +4105,37 @@ pub fn str_cast[T](x T) string {
 	return unsafe { (&Cell[string](voidptr(&x))).v }
 }
 
+// ierror_idx is the one V type index go2v uses for IError: V 0.5.3's
+// typeof[IError]().idx differs from module to module.
+pub fn ierror_idx() int {
+	return typeof[IError]().idx
+}
+
+// ierr_eq is error == error (V 0.5.3 miscompiles == on IError literals).
+pub fn ierr_eq(a IError, b IError) bool {
+	if a is none || b is none {
+		return a is none && b is none
+	}
+	if a.type_idx() != b.type_idx() {
+		return false
+	}
+	// pointer-held errors (errors.New's *errorString) compare by identity,
+	// as in Go; boxed values by V's msg/code equality. V 0.5.3's interface
+	// header is { _object, u32 _typ:31 | _object_is_boxed:1 }
+	ba := unsafe { *(&u32(voidptr(u64(voidptr(&a)) + u64(sizeof(voidptr))))) } >> 31
+	bb := unsafe { *(&u32(voidptr(u64(voidptr(&b)) + u64(sizeof(voidptr))))) } >> 31
+	if ba == 0 && bb == 0 {
+		return ikey(a) == ikey(b)
+	}
+	return a == b
+}
+
 // err_any converts an error to any: a nil error becomes a nil any.
 pub fn err_any(e IError) Any {
 	if e is none {
 		return Any(Nil{})
 	}
-	return Any(e)
+	return e as Any
 }
 
 // os_read_file is os.ReadFile, with Go's error text (os.IsNotExist works).
@@ -4302,11 +4380,10 @@ pub fn os_user_current() !&OsUser {
 	return u
 }
 
-fn C.pipe2(&int, int) int
 
 // os_pipe is os.Pipe (close-on-exec pipe ends).
 pub fn os_pipe() !(&File, &File) {
-	mut fds := [2]int{}
+	mut fds := [2]i32{}
 	if C.pipe2(&fds[0], C.O_CLOEXEC) != 0 {
 		return error('pipe2: ${errno_text()}')
 	}
@@ -4533,4 +4610,98 @@ pub fn sb_slice[T](x T, lo int, hi int) T {
 		return x[lo..]
 	}
 	return x[lo..hi]
+}
+
+// V 0.5.3 dispatches interface methods only to types some reachable code
+// casts to the interface: keep go2v's dynamic Stringer checks working.
+fn go2v_keep_shim_casts() {
+	_ = Stringer(Go2vPtrBoxBuilder{})
+	_ = Stringer(go_syscall.Errno(0))
+	_ = Stringer(go_syscall.Signal(0))
+}
+
+const go2v_keep_shim_casts_ref = voidptr(go2v_keep_shim_casts)
+
+// any_key_eq is Go's == on two any values used as keys (context.Value).
+// V's own == on an interface emits broken C (V 0.5.3) once a map or a
+// generic struct instance was boxed into it, so this never uses it: each
+// translated package registers == for its comparable types (reg_any_eq,
+// keyed by the raw dynamic type tag), builtins compare typed here, and
+// anything else (pointers, uncomparable values) by identity.
+pub fn any_key_eq(a Any, b Any) bool {
+	ty := iface_typ(a)
+	if ty != iface_typ(b) {
+		return false
+	}
+	if ikey(a) == ikey(b) {
+		return true
+	}
+	if is_ptrbox_typ(ty) {
+		return iface_id(a) == iface_id(b)
+	}
+	f := find_any_eq(ty) or { return false }
+	return f(a, b)
+}
+
+__global aeq_typ [4096]u32
+__global aeq_fn [4096]fn (Any, Any) bool
+
+// reg_any_eq registers Go == for values of dynamic type tag t (a plain C
+// table: consts, which register, run before V __global initializers).
+pub fn reg_any_eq(t u32, f fn (Any, Any) bool) bool {
+	mut i := int(t & 4095)
+	for _ in 0 .. 4096 {
+		if aeq_typ[i] == 0 || aeq_typ[i] == t {
+			aeq_typ[i] = t
+			aeq_fn[i] = f
+			return true
+		}
+		i = (i + 1) & 4095
+	}
+	return false
+}
+
+fn find_any_eq(t u32) ?fn (Any, Any) bool {
+	mut i := int(t & 4095)
+	for {
+		v := aeq_typ[i]
+		if v == t {
+			return aeq_fn[i]
+		}
+		if v == 0 {
+			return none
+		}
+		i = (i + 1) & 4095
+	}
+	return none
+}
+
+const go2v_aeq_builtins = reg_builtin_eqs()
+
+fn reg_builtin_eqs() bool {
+	reg_any_eq(iface_typ(Any('')), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[string](ikey(a))).v } == unsafe { (&Cell[string](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(0)), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[int](ikey(a))).v } == unsafe { (&Cell[int](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(i64(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[i64](ikey(a))).v } == unsafe { (&Cell[i64](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(u64(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[u64](ikey(a))).v } == unsafe { (&Cell[u64](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(i32(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[i32](ikey(a))).v } == unsafe { (&Cell[i32](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(u8(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[u8](ikey(a))).v } == unsafe { (&Cell[u8](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(false)), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[bool](ikey(a))).v } == unsafe { (&Cell[bool](ikey(b))).v }
+	})
+	reg_any_eq(iface_typ(Any(f64(0))), fn (a Any, b Any) bool {
+		return unsafe { (&Cell[f64](ikey(a))).v } == unsafe { (&Cell[f64](ikey(b))).v }
+	})
+	return true
 }

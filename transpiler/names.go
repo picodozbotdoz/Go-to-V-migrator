@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"go/ast"
 	"go/types"
+	"io/fs"
+	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 )
 
@@ -22,7 +25,7 @@ var vKeywords = map[string]bool{
 	"union": true, "unsafe": true, "volatile": true, "__global": true, "nil": true,
 	"implements": true, "dump": true, "likely": true, "unlikely": true, "chan": true,
 	"string": true, "it": true, "err": true, "main": false, "voidptr": true, "byte": true,
-	"int": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
+	"int": true, "uint": true, "bool": true, "rune": true, "map": true, "array": true, "char": true,
 	"i8": true, "i16": true, "i32": true, "i64": true, "u8": true, "u16": true, "u32": true,
 	"u64": true, "f32": true, "f64": true, "usize": true, "isize": true, "any": true,
 	"thread": true,
@@ -43,6 +46,7 @@ var vReservedTypes = map[string]bool{
 	"Error": true, "IError": true, "Option": true, "Result": true, "Array": true,
 	"Map": true, "String": true, "None": true, "MessageError": true, "Any": true,
 	"Builder": true, "Duration": true, "Time": true,
+	"Channel": true, // V 0.5.3 names its chan C struct Channel
 }
 
 func snake(s string) string {
@@ -130,6 +134,19 @@ func (t *pkgT) assignPackage() {
 		switch o := obj.(type) {
 		case *types.TypeName:
 			v := pascal(nm)
+			isGen := false
+			if n, ok := o.Type().(*types.Named); ok {
+				isGen = n.TypeParams().Len() > 0
+			}
+			// (a non-generic type named like a generic one elsewhere: V
+			// 0.5.3 took constant.List for a generic List[T])
+			if d := t.prog.dupTypeNames[v]; (d > 1 && (hasStringMethod(o) || !isGen && t.prog.genericTypeNames[v]) || d > 2 && go2vTypeNames()[v]) && !shimTypeRefs()[t.vpkg.VMod+"."+v] {
+				v += "_S"
+				for scope.Lookup(v) != nil {
+					v += "_"
+				}
+				typeRenames.Store(o, v)
+			}
 			for typeUsed[v] {
 				v += "_"
 			}
@@ -172,10 +189,11 @@ func (t *pkgT) assignPackage() {
 				v += "_"
 			}
 			_, isVar := obj.(*types.Var)
-			if isVar && t.pkg.Name() != "main" {
+			if isVar {
 				// V forbids any param/receiver/local named like a __global
 				// anywhere in the program (`d` in edwards25519 vs a `d`
-				// receiver in sha3): give package vars their own namespace
+				// receiver in sha3; V 0.5.3 also checks main globals against go2v
+				// module locals): give package vars their own namespace
 				v = "g_" + v
 			}
 			// package vars may become V __globals, whose C names are not
@@ -249,6 +267,9 @@ func fieldName(f *types.Var) string {
 		// V embeds by type name.
 		t := types.Unalias(f.Type())
 		if nt, ok := t.(*types.Named); ok {
+			if v, ok := typeRenames.Load(nt.Obj()); ok {
+				return v.(string)
+			}
 			return pascal(nt.Obj().Name())
 		}
 	}
@@ -417,7 +438,9 @@ func (t *pkgT) assignLocals(fn ast.Node) {
 			// local types are hoisted to package level
 			base := pascal(id.Name)
 			v := base
-			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil || t.pkgTypeVName(v); i++ {
+			// (nor like a type of another package: V 0.5.3 mixes up a
+			// hoisted generic local type with a same-named type elsewhere)
+			for i := 2; t.localTypeUsed[v] || t.pkg.Scope().Lookup(v) != nil || t.pkgTypeVName(v) || t.prog.dupTypeNames[v] > 0; i++ {
 				v = fmt.Sprintf("%s%d", base, i)
 			}
 			t.localTypeUsed[v] = true
@@ -757,3 +780,63 @@ var helperLocals = map[string]bool{
 	"x": true, "k": true, "v": true, "a": true, "b": true, "i": true, "s": true,
 	"m": true, "p": true, "e": true, "n": true, "parts": true, "pk": true, "xs": true,
 }
+
+// typeRenames holds package types given a program-unique V name (see
+// dupTypeNames); embedded fields take the V type name.
+var typeRenames sync.Map
+
+func hasStringMethod(o *types.TypeName) bool {
+	if _, isIface := o.Type().Underlying().(*types.Interface); isIface {
+		return false
+	}
+	ms := types.NewMethodSet(types.NewPointer(o.Type()))
+	for i := 0; i < ms.Len(); i++ {
+		f := ms.At(i).Obj().(*types.Func)
+		if f.Name() == "String" && f.Type().(*types.Signature).Params().Len() == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+var go2vTypeNamesOnce = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	b, err := fs.ReadFile(vlib, "vlib/go2v/go2v.v")
+	if err != nil {
+		return m
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		f := strings.Fields(ln)
+		if len(f) >= 3 && f[0] == "pub" && (f[1] == "struct" || f[1] == "interface" || f[1] == "type") {
+			n := f[2]
+			if i := strings.IndexAny(n, "[ "); i >= 0 {
+				n = n[:i]
+			}
+			m[n] = true
+		}
+	}
+	return m
+})
+
+// go2vTypeNames are the exported type names of the go2v shim module.
+func go2vTypeNames() map[string]bool { return go2vTypeNamesOnce() }
+
+var shimTypeRefsOnce = sync.OnceValue(func() map[string]bool {
+	m := map[string]bool{}
+	re := regexp.MustCompile(`\b(go_[a-z0-9_]+)\.([A-Z][A-Za-z0-9_]*)`)
+	_ = fs.WalkDir(vlib, "vlib", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".v") {
+			return nil
+		}
+		b, _ := fs.ReadFile(vlib, p)
+		for _, sm := range re.FindAllStringSubmatch(string(b), -1) {
+			m[sm[1]+"."+sm[2]] = true
+		}
+		return nil
+	})
+	return m
+})
+
+// shimTypeRefs are the translated-module types (`go_net_url.URL`) that the
+// hand-written shims name: they keep their V name.
+func shimTypeRefs() map[string]bool { return shimTypeRefsOnce() }

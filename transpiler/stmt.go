@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
@@ -509,9 +510,49 @@ func (t *pkgT) emitAssign(s *ast.AssignStmt) {
 							}
 						}
 					}
+					if ptrIdent && t.derefdIdent(s.Rhs[0]) && val == t.expr(s.Rhs[0]) {
+						// a := p for a `mut p T` param: V 0.5.3 copies the value
+						val = "unsafe { &" + val + " }"
+						skipWrap = true
+					}
 					if !skipWrap {
 						val = "unsafe { " + stripUnsafe(val) + " }" // mutable copy of a pointee
 					}
+				}
+				if _, isPtr := obj.Type().Underlying().(*types.Pointer); (isPtr || isMapType(obj.Type())) && t.mut[obj] && !strings.HasPrefix(val, "unsafe {") && !strings.Contains(val, " or {") && !strings.HasSuffix(val, "!") {
+					wrap := false
+					switch r := ast.Unparen(s.Rhs[0]).(type) {
+					case *ast.CallExpr:
+						if isMapType(obj.Type()) {
+							// V 0.5.3: a map returned by a generic call over an
+							// immutable map param "aliases mutable data"
+							fe := ast.Unparen(r.Fun)
+							if ix, ok := fe.(*ast.IndexExpr); ok {
+								fe = ix.X
+							} else if ix, ok := fe.(*ast.IndexListExpr); ok {
+								fe = ix.X
+							}
+							if id := selIdent(fe); id != nil {
+								_, wrap = t.info.Instances[id]
+							}
+							break
+						}
+						// (method calls only: V 0.5.3 miscompiles a package
+						// call with an interface cast inside unsafe {})
+						if sel, ok := ast.Unparen(r.Fun).(*ast.SelectorExpr); ok {
+							_, wrap = t.info.Selections[sel]
+						}
+					case *ast.IndexExpr:
+						wrap = isMapType(t.typeOf(r.X))
+					}
+					if wrap {
+						// V 0.5.3: writing through a pointer read from an
+						// immutable map or receiver "aliases mutable data"
+						val = "unsafe { " + val + " }"
+					}
+				}
+				if boxReadRe.MatchString(val) {
+					val = "(" + val + ")" // V 0.5.3: `x := box.v` captured by a closure is typed int
 				}
 				t.p("%s", t.defineLine(obj, val))
 				return
@@ -914,11 +955,25 @@ func (t *pkgT) emitAppendAssign(l, r ast.Expr) bool {
 			t.p("}")
 			return true
 		}
-		t.p(format, target, t.expr(arg))
+		src := t.expr(arg)
+		if strings.Contains(src, "(") {
+			// V 0.5.3 pushes a generic []T call result (`a << view(b, i, j)`)
+			// as one element; through a temp it appends the elements
+			tmp := t.tmp("as")
+			t.p("%s := %s", tmp, src)
+			src = tmp
+		}
+		t.p(format, target, src)
 		return true
 	}
 	for _, a := range c.Args[1:] {
 		v := t.valueExpr(a, st.Elem(), false)
+		if strings.HasPrefix(v, "fn ") {
+			// V 0.5.3 frees a closure literal pushed straight into an array
+			tmp := t.tmp("cl")
+			t.p("%s := %s", tmp, v)
+			v = tmp
+		}
 		if strings.HasPrefix(format, "unsafe") && strings.Contains(v, "unsafe {") {
 			// V rejects nested unsafe blocks
 			tmp := t.tmp("av")
@@ -1301,23 +1356,6 @@ func (t *pkgT) emitPattern(pat *errPattern) {
 		t.emitTupleAssignErrV(vals, rhs, define, pos)
 		return
 	}
-	if define && t.inGenLitFunc(as) {
-		// V bug: a closure capturing a variable whose declaration
-		// propagates (`q := f()!`) re-checks that expression inside the
-		// closure when the generic function is instantiated. Declare first.
-		any := false
-		for _, v := range vals {
-			if id, ok := v.(*ast.Ident); ok && t.isNewDef(v) {
-				if obj := t.info.Defs[id]; obj != nil && !t.boxed[obj] {
-					t.p("mut %s := %s", t.objName(obj), t.zeroValue(obj.Type()))
-					any = true
-				}
-			}
-		}
-		if any {
-			define = false
-		}
-	}
 	if t.ifaceResultStore(vals, call, rhs, define) {
 		return
 	}
@@ -1563,8 +1601,19 @@ func (t *pkgT) emitReturn(s *ast.ReturnStmt) {
 			t.p("%s", retVals)
 			return
 		}
-		t.p("if %s !is none {", e)
-		t.p("\treturn %s", wrapErr(e))
+		if isPlainIdent(e) {
+			t.p("if %s !is none {", e)
+		} else {
+			t.p("if IError(%s) !is none {", e) // (see nilCompare)
+		}
+		re := e
+		if !partial {
+			// V 0.5.3 keeps an earlier `if x.f !is none { return }` narrowing
+			// of a field across calls that may set it (bufio.Writer.err),
+			// and inside `if err is none {` takes err for a none value
+			re = "IError(" + e + ")"
+		}
+		t.p("\treturn %s", wrapErr(re))
 		t.p("}")
 		t.p("%s", retVals)
 	}
@@ -1863,11 +1912,8 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 			return tmp, t.expr(e) + " = " + tmp
 		}
 		n := t.objName(obj)
-		if t.mut[obj] && !t.assigned[obj] && !t.boxed[obj] {
-			if _, isPtr := obj.Type().Underlying().(*types.Pointer); isPtr {
-				return "mut " + n, "" // mutate the pointee through a mutable reference
-			}
-		}
+		// (pointer values too: in V 0.5.3 a `mut p` loop var is a reference
+		// to the container slot, so `*p = v` and `p == nil` misbehave)
 		if t.mut[obj] {
 			tmp := n + "_"
 			return tmp, "mut " + n + " := " + t.aliasIfRef(tmp, obj.Type())
@@ -1896,6 +1942,11 @@ func (t *pkgT) emitRange(s *ast.RangeStmt, label string) {
 		rl := t.tmp("rl")
 		t.p("mut %s := %s", rl, x)
 		x = rl
+	} else if ix, ok := ast.Unparen(s.X).(*ast.IndexExpr); ok && isMapType(t.typeOf(ix.X)) {
+		// V 0.5.3: `for v in named_map[k]` emits C indexing on the map
+		ri := t.tmp("ri")
+		t.p("%s := %s", ri, x)
+		x = ri
 	} else if !isCompositeLitExpr(s.X) && hasCompositeLit(s.X) {
 		// `for v in f(T{..})`: V's parser reads `T{` as the loop body
 		// (parentheses do not help); evaluate it first
@@ -2103,6 +2154,9 @@ func (t *pkgT) emitSwitch(s *ast.SwitchStmt) {
 			tmp := t.tmp("tag")
 			t.p("%s := %s", tmp, tag)
 			tag = tmp
+		}
+		if strings.HasPrefix(tag, "(") && !isParenWrapped(tag) {
+			tag = "(" + tag + ")" // V 0.5.3 misparses `match (a << 4) | b {`
 		}
 		t.p("match %s {", tag)
 		t.ind++
@@ -2542,7 +2596,10 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	// evaluate arguments now, as Go does, by binding them to temporaries
 	nc := *call
 	nc.Args = make([]ast.Expr, len(call.Args))
-	sig, _ := t.info.Types[call.Fun].Type.(*types.Signature)
+	var sig *types.Signature
+	if ft := t.info.Types[call.Fun].Type; ft != nil {
+		sig, _ = ft.Underlying().(*types.Signature) // (also a named func type)
+	}
 	if inner, ok := ast.Unparen(call.Fun).(*ast.CallExpr); ok {
 		// defer f(x)(): Go evaluates f(x) now and defers only the call of
 		// the function it returns
@@ -2609,9 +2666,13 @@ func (t *pkgT) emitDefer(s *ast.DeferStmt) {
 	}
 	if t.fn.deferStack != "" {
 		caps := t.capturesOf(call)
-		t.p("%s << fn %s() {", t.fn.deferStack, capList(caps))
+		// through a variable: V 0.5.3 frees a closure literal pushed
+		// straight into an array at the end of its scope
+		dc := t.tmp("dc")
+		t.p("%s := fn %s() {", dc, capList(caps))
 		t.p("\t%s", callStr)
 		t.p("}")
+		t.p("%s << %s", t.fn.deferStack, dc)
 		return
 	}
 	t.p("defer {")
@@ -2708,6 +2769,9 @@ func (t *pkgT) capturesOfObjs(n ast.Node) ([]string, []types.Object) {
 			// immutable V parameter (e.g. *T written through unsafe deref)
 		} else if _, isSl := obj.Type().Underlying().(*types.Slice); isSl && isParam && t.copyParm[obj] && !t.writesIn(n, obj) {
 			// read-only capture (V mis-derefs mut slice captures in nested closures)
+		} else if _, isB := obj.Type().Underlying().(*types.Basic); isB && !t.boxed[obj] && !t.writesIn(n, obj) {
+			// read-only scalar: V 0.5.3 prints the address for x.str() of a
+			// `mut x` capture
 		} else if t.mut[obj] || t.mutParam[obj] || t.boxed[obj] || (isParam && isDuckParam(v)) {
 			// (duck params are `mut` copies: their methods may need it)
 			name = "mut " + name
@@ -2787,24 +2851,16 @@ func (t *pkgT) emitSelect(s *ast.SelectStmt) {
 			}
 			if lhs == nil {
 				head = "_ := <-" + cs + " {"
-			} else if lt := t.typeOf(lhs[0]); tok == token.DEFINE && lt != nil && !isBlank(lhs[0]) && isStructUnder(lt) {
-				// V miscompiles a select-declared @[heap] struct: receive
-				// into a predeclared temp and copy it in the arm
-				tmp := t.tmp("sv")
-				zv := t.zeroValue(lt)
-				if tps := (map[*types.TypeParam]bool{}); true {
-					if tparamsIn(lt, tps); len(tps) > 0 {
-						// V cannot render a generic struct's `= none` field
-						// default in a literal inside a generic fn
-						t.imports["go2v"] = true
-						zv = "go2v.raw_zero[" + t.vType(lt) + "]()"
-					}
-				}
-				prologue = append(prologue, "mut "+tmp+" := "+zv)
-				head = tmp + " = <-" + cs + " {"
-				armPre = t.lhsName(lhs[0], true) + " := " + tmp
 			} else {
-				head = t.lhsName(lhs[0], tok == token.DEFINE) + " " + tok.String() + " <-" + cs + " {"
+				ln := t.lhsName(lhs[0], tok == token.DEFINE)
+				if tok == token.DEFINE && strings.HasPrefix(ln, "mut ") {
+					// V 0.5.3 drops `mut` on a select key: bind a temp
+					tmp := t.tmp("sv")
+					head = tmp + " := <-" + cs + " {"
+					armPre = ln + " := " + tmp
+				} else {
+					head = ln + " " + tok.String() + " <-" + cs + " {"
+				}
 			}
 		}
 		arms = append(arms, selArm{cc, head, armPre})
@@ -2912,7 +2968,8 @@ func (t *pkgT) retValue(r ast.Expr, rt types.Type, multi bool) string {
 	}
 	if _, isPtr := rt.(*types.Pointer); isPtr {
 		if id, ok := ast.Unparen(r).(*ast.Ident); ok && t.fn != nil && t.fn.sig != nil {
-			if v, ok := t.info.Uses[id].(*types.Var); ok && t.isParamOf(v, t.fn.sig) && !t.derefdIdent(r) {
+			if v, ok := t.info.Uses[id].(*types.Var); ok && t.isParamOf(v, t.fn.sig) && (!t.derefdIdent(r) || !multi) {
+				// (a derefd `mut c T` param too: V 0.5.3 says c may be on the stack)
 				// V's escape check rejects returning a pointer param
 				// unless its type is @[heap]
 				if e := t.expr(r); !strings.HasPrefix(e, "unsafe {") {
@@ -3505,4 +3562,44 @@ func (t *pkgT) assignedIn(body ast.Node, obj types.Object) bool {
 		return true
 	})
 	return found
+}
+
+// storesThrough reports whether body assigns through *obj (`*p = v`).
+func storesThrough(info *types.Info, body ast.Node, obj types.Object) bool {
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if as, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range as.Lhs {
+				if st, ok := ast.Unparen(l).(*ast.StarExpr); ok {
+					if id, ok := ast.Unparen(st.X).(*ast.Ident); ok && info.Uses[id] == obj {
+						found = true
+					}
+				}
+			}
+		}
+		return !found
+	})
+	return found
+}
+
+var boxReadRe = regexp.MustCompile(`^[a-z_][a-z0-9_]*\.v$`)
+
+// isParenWrapped reports whether s is one parenthesized expression.
+func isParenWrapped(s string) bool {
+	if !strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
+		return false
+	}
+	d := 0
+	for i, c := range s {
+		switch c {
+		case '(':
+			d++
+		case ')':
+			d--
+			if d == 0 && i != len(s)-1 {
+				return false
+			}
+		}
+	}
+	return true
 }
