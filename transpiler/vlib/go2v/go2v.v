@@ -143,18 +143,23 @@ pub fn iface_id[T](x T) voidptr {
 // with a pointer sees the box, not &X, as the dynamic type. The box's first
 // field is the pointer, so unbox2[I, T] reads it like a held &X.
 pub fn box_of[T, I](x I) bool {
-	tn := x.type_name()
-	if !tn.contains('Go2vPtrBox') {
+	// V 0.5.3's late body check also instantiates non-interface I
+	$if I is $interface {
+		tn := x.type_name()
+		if !tn.contains('Go2vPtrBox') {
+			return false
+		}
+		mut en := typeof[T]().name
+		if !en.starts_with('&') || en.contains('[') {
+			return false
+		}
+		en = en[1..]
+		tm := if tn.contains('.') { tn.all_before_last('.') } else { '' }
+		em := if en.contains('.') { en.all_before_last('.') } else { '' }
+		return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
+	} $else {
 		return false
 	}
-	mut en := typeof[T]().name
-	if !en.starts_with('&') || en.contains('[') {
-		return false
-	}
-	en = en[1..]
-	tm := if tn.contains('.') { tn.all_before_last('.') } else { '' }
-	em := if en.contains('.') { en.all_before_last('.') } else { '' }
-	return tm == em && tn.all_after_last('.').trim_string_left('Go2vPtrBox') == en.all_after_last('.')
 }
 
 // reint reinterprets s as D (same layout): a captured generic value
