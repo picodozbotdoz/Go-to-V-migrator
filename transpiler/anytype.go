@@ -869,3 +869,14 @@ func (t *pkgT) valueEqHelper(tt types.Type) string {
 	t.helpers[name] = "fn " + name + "(a " + vt + ", b " + vt + ") bool {\n\treturn " + body + "\n}\n"
 	return name
 }
+
+// hasGoString reports whether tt has a Go String() string method.
+func hasGoString(tt types.Type) bool {
+	ms := types.NewMethodSet(tt)
+	for i := 0; i < ms.Len(); i++ {
+		if f, ok := ms.At(i).Obj().(*types.Func); ok && isStringMethod(f) {
+			return true
+		}
+	}
+	return false
+}

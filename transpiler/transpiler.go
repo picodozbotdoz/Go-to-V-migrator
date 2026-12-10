@@ -1184,6 +1184,10 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 		t.p("\treturn 0")
 		t.p("}")
 		t.p("")
+		t.p("%sfn (b %s) str() string {", pub, box)
+		t.p("\treturn b.v.msg()")
+		t.p("}")
+		t.p("")
 	}
 	if named != nil && t.implementsError(named) {
 		// non-struct error types reach IError through their ErrBox: with
@@ -1194,6 +1198,16 @@ func (t *pkgT) emitTypeSpec(ts *ast.TypeSpec) {
 			t.p("\treturn 0")
 			t.p("}")
 			t.p("")
+			if st, ok := named.Underlying().(*types.Struct); ok && !hasGoString(types.NewPointer(named)) &&
+				!(tparams == "" && hasIfaceField(st) && types.Implements(types.NewPointer(named), errorIface)) {
+				// explicit str(): V 0.5.3 otherwise walks an implicit str()
+				// per IError implementer through the whole type graph
+				// (picoclaw OOM). Go prints an error value via Error().
+				t.p("pub fn (e %s%s) str() string {", name, tparams)
+				t.p("\treturn e.msg()")
+				t.p("}")
+				t.p("")
+			}
 		}
 		if st, ok := named.Underlying().(*types.Struct); ok && tparams == "" && hasIfaceField(st) &&
 			types.Implements(types.NewPointer(named), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {

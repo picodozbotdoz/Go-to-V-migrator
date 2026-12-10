@@ -325,6 +325,10 @@ func (t *pkgT) ptrBoxName(p *types.Pointer) string {
 	if types.Implements(types.NewPointer(nt), types.Universe.Lookup("error").Type().Underlying().(*types.Interface)) {
 		// the wrapper stands in for the pointer in IError too
 		b.WriteString("fn (b " + stripMod(name) + gen + ") code() int {\n\treturn 0\n}\n")
+		if !hasGoString(types.NewPointer(nt)) {
+			// explicit str() (see go2vWrapErr): avoids V 0.5.3's per-implementer walk
+			b.WriteString("fn (b " + stripMod(name) + gen + ") str() string {\n\treturn b.msg()\n}\n")
+		}
 	}
 	owner.hoisted = append(owner.hoisted, b.String())
 	return name + gen

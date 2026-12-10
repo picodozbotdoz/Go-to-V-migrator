@@ -92,6 +92,12 @@ func (t *pkgT) emitNilStruct(pub, name string, u *types.Interface) {
 			t.p("\treturn 0")
 			t.p("}")
 			t.p("")
+			if !hasGoString(u) {
+				t.p("%sfn (_ %s) str() string {", pub, nm)
+				t.p("\treturn '<nil>'")
+				t.p("}")
+				t.p("")
+			}
 		}
 	}
 	hasStr := false
@@ -127,7 +133,7 @@ func (t *pkgT) ifaceConv(v string, from, to types.Type) string {
 			// hashWriter field): V's interface-to-interface `as`
 			return "(" + v + " as " + t.vType(to) + ")"
 		}
-		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
+		if t.vType(to) == "go2v.Any" && types.IsInterface(from) && !isTypeParam(from) && !isEmptyIface(from) && !strings.HasPrefix(v, "go2v.Any(") {
 			// explicit: V's implicit cast inside a generic instance (PMap
 			// value param) records a second, generic-flagged conversion
 			// and emits I_X_as_I_Any twice
